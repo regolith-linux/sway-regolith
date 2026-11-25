@@ -27,3 +27,4 @@
 33-swaybar-mouse-dispatch-i3bar-parity.patch
 45-click-assist.patch
 34-primary-output.patch
+40-floating-follow-output-resize.patch
