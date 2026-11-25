@@ -21,3 +21,4 @@
 30-keyboard-lock-state.patch
 14-output-mirroring.patch
 24-output-mirroring-manager.patch
+19-dbus-tray-fix-crash-and-update-storm.patch
