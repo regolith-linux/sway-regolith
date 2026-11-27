@@ -29,3 +29,5 @@
 34-primary-output.patch
 40-floating-follow-output-resize.patch
 37-workspace-assignments-by-number.patch
+28-xwayland-dock-windows.patch
+29-xwayland-map-on-late-association.patch
