@@ -107,3 +107,8 @@ Restrictions: allow-stderr
 Tests: command-failures
 Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
 Restrictions: allow-stderr
+
+
+Tests: xwayland-demands-attention
+Depends: sway-regolith, xwayland, python3, python3-xlib, fonts-dejavu-core
+Restrictions: allow-stderr
