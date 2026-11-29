@@ -21,3 +21,4 @@
 30-keyboard-lock-state.patch
 14-output-mirroring.patch
 24-output-mirroring-manager.patch
+35-mouse-binding-scope-and-workspace-clicks.patch
