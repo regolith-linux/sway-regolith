@@ -1,0 +1,257 @@
+#!/bin/sh
+# 36-launch-workspace-like-i3: windows of a launch open on the workspace the
+# launch started from, as in i3. That covers every window of the launch
+# (later windows, child processes, X11 startup IDs and client leaders,
+# activation tokens presented again, external launchers), until 30 s after
+# its first window and at most 90 s. Moving a window away ends the launch;
+# moving its whole workspace to another output doesn't.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+
+TESTS=$(pwd)/debian/tests
+FAILED=0
+CHECKS=0
+
+# Test clients: a native Wayland one (built here) and an X11 one.
+proto=/usr/share/wayland-protocols
+wayland-scanner client-header "$proto/stable/xdg-shell/xdg-shell.xml" \
+	"$WORK/xdg-shell-client-protocol.h"
+wayland-scanner private-code "$proto/stable/xdg-shell/xdg-shell.xml" \
+	"$WORK/xdg-shell-protocol.c"
+wayland-scanner client-header "$proto/staging/xdg-activation/xdg-activation-v1.xml" \
+	"$WORK/xdg-activation-v1-client-protocol.h"
+wayland-scanner private-code "$proto/staging/xdg-activation/xdg-activation-v1.xml" \
+	"$WORK/xdg-activation-v1-protocol.c"
+cc -Wall -Wextra -Wno-unused-parameter -I"$WORK" -o "$WORK/launch-client" \
+	"$TESTS/launch-client.c" "$WORK/xdg-shell-protocol.c" \
+	"$WORK/xdg-activation-v1-protocol.c" $(pkg-config --cflags --libs wayland-client)
+NATIVE="$WORK/launch-client"
+X11="python3 $TESTS/x11-launch-client"
+
+# Launched commands that need more than one process, as scripts. Without
+# the activation token, windows only belong to the launch by their process.
+cat > "$WORK/children" <<END
+#!/bin/sh
+unset XDG_ACTIVATION_TOKEN
+$NATIVE windows c 1 0.5 0 &
+sleep 2
+$NATIVE windows cc 1 0 0
+END
+# The window comes from a grandchild whose parent is named "odd (name) x".
+cat > "$WORK/odd-name" <<END
+#!/bin/sh
+unset XDG_ACTIVATION_TOKEN
+sh -c 'printf "odd (name) x" > /proc/self/comm; $NATIVE windows p 1 0.5 0; true'
+END
+# Hands the launch's startup ID, token and DISPLAY out to unrelated processes.
+cat > "$WORK/hand-out" <<'END'
+#!/bin/sh
+echo "$DESKTOP_STARTUP_ID" > "$1.id"
+echo "$XDG_ACTIVATION_TOKEN" > "$1.token"
+echo "$DISPLAY" > "$1.display"
+exec sleep 120
+END
+chmod +x "$WORK/children" "$WORK/odd-name" "$WORK/hand-out"
+
+cat > "$WORK/config" <<EOF
+xwayland force
+output HEADLESS-1 mode --custom 1024x768 position 0 0
+output HEADLESS-2 mode --custom 1024x768 position 1024 0
+workspace idle output HEADLESS-1
+assign [title="^as-1\$"] workspace as-assigned
+EOF
+export WLR_HEADLESS_OUTPUTS=2
+start_sway "$WORK/config"
+for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+	case "$socket" in *.lock) continue ;; esac
+	export WAYLAND_DISPLAY="${socket##*/}"
+done
+echo "sway under test: $(dpkg-query -W -f '${Package} ${Version}' sway-regolith 2>/dev/null || true) ($(command -v sway))"
+
+cmd() {
+	swaymsg -- "$1" > /dev/null || fail "command failed: $1"
+}
+
+# ws_of TITLE: the workspace holding the window titled TITLE, if any
+ws_of() {
+	swaymsg -t get_tree -r | jq -r --arg t "$1" 'first(.. | objects
+		| select(.type? == "workspace") | . as $w
+		| select(any(.. | objects; .name? == $t and .pid? != null))
+		| $w.name) // empty'
+}
+
+focused_ws() {
+	swaymsg -t get_workspaces -r | jq -r '.[] | select(.focused) | .name'
+}
+
+wait_file() {
+	i=0
+	until [ -s "$1" ]; do
+		i=$((i + 1))
+		[ "$i" -le 50 ] || fail "$1 was not written"
+		sleep 0.2
+	done
+}
+
+wait_window() {
+	i=0
+	while [ -z "$(ws_of "$1")" ]; do
+		i=$((i + 1))
+		[ "$i" -le 150 ] || { echo "window $1 did not appear"; return 1; }
+		sleep 0.2
+	done
+}
+
+# check NAME GOT WANT
+check() {
+	CHECKS=$((CHECKS + 1))
+	if [ "$2" = "$3" ]; then
+		echo "PASS: $1 ($2)"
+	else
+		echo "FAIL: $1: got '$2', want '$3'"
+		FAILED=$((FAILED + 1))
+	fi
+}
+
+# expect TITLE WORKSPACE: the window opens on WORKSPACE
+expect() {
+	wait_window "$1" || true
+	check "$1 opens on $2" "$(ws_of "$1")" "$2"
+}
+
+# launch WORKSPACE AWAY COMMAND: exec COMMAND from WORKSPACE, then go to AWAY
+launch() {
+	cmd "workspace $1"
+	cmd "exec $3"
+	cmd "workspace $2"
+}
+
+# Slow launches run in the background while the other cases go on.
+# Windows at 1 s, 25 s and 49 s: the third is 48 s after the first one.
+launch life-origin life-away "$NATIVE windows life 3 1 24"
+# First window after 70 s, the second one after 96 s, past the 90 s cap.
+launch cap-origin cap-away "$NATIVE windows cap 2 70 26"
+T0=$(date +%s)
+
+# Native windows of the started process.
+launch n-origin n-away "$NATIVE windows n 2 1 1.5"
+expect n-1 n-origin
+expect n-2 n-origin
+check "focus stays on the workspace in use" "$(focused_ws)" n-away
+
+# Windows of child processes.
+launch c-origin c-away "$WORK/children"
+expect c-1 c-origin
+expect cc-1 c-origin
+
+# A descendant through a process whose name has spaces and parentheses.
+launch p-origin p-away "$WORK/odd-name"
+expect p-1 p-origin
+
+# X11 windows: the second one only shares the process of the first one.
+launch x-origin x-away "$X11 x 2 1 1.5"
+expect x-1 x-origin
+expect x-2 x-origin
+
+# assign keeps its precedence and the launch stays live.
+launch as-origin as-away "$NATIVE windows as 2 0.5 1.5"
+expect as-1 as-assigned
+expect as-2 as-origin
+
+# Moving a window to another workspace ends the launch.
+launch m-origin m-away "$NATIVE windows m 2 0.5 3"
+wait_window m-1 || fail "m-1 did not appear"
+cmd '[title="^m-1$"] move to workspace m-elsewhere'
+cmd "workspace m-focused"
+expect m-2 m-focused
+
+# Away and back within one command still ends it.
+launch ab-origin ab-away "$NATIVE windows ab 2 0.5 3"
+wait_window ab-1 || fail "ab-1 did not appear"
+cmd '[title="^ab-1$"] move to workspace ab-elsewhere; [title="^ab-1$"] move to workspace ab-origin'
+expect ab-2 ab-away
+
+# So does a trip through the scratchpad.
+launch sp-origin sp-away "$NATIVE windows sp 2 0.5 3"
+wait_window sp-1 || fail "sp-1 did not appear"
+cmd '[title="^sp-1$"] move scratchpad; workspace sp-origin; [title="^sp-1$"] scratchpad show; [title="^sp-1$"] floating disable; workspace sp-away'
+expect sp-2 sp-away
+
+# And taking the place of a scratchpad window shown on the same workspace.
+$NATIVE windows sws 1 0 0 > /dev/null 2>&1 &
+wait_window sws-1 || fail "sws-1 did not appear"
+cmd '[title="^sws-1$"] move scratchpad'
+launch sw-origin sw-away "$NATIVE windows sw 2 0.5 3"
+wait_window sw-1 || fail "sw-1 did not appear"
+scratch=$(swaymsg -t get_tree -r | jq '.. | objects | select(.name? == "sws-1") | .id')
+cmd "workspace sw-origin; [title=\"^sws-1\$\"] scratchpad show; [title=\"^sw-1\$\"] swap container with con_id $scratch; workspace sw-away"
+check "sw-1 is in the scratchpad, shown on sw-origin" "$(swaymsg -t get_tree -r | jq -r '.. | objects | select(.name? == "sw-1") | .scratchpad_state')/$(ws_of sw-1)" fresh/sw-origin
+expect sw-2 sw-away
+
+# Moving it to another output too.
+launch o-origin o-away "$X11 o 2 0.5 3"
+wait_window o-1 || fail "o-1 did not appear"
+cmd '[title="^o-1$"] move to output HEADLESS-2'
+cmd "workspace o-focused"
+expect o-2 o-focused
+
+# Moves within the workspace don't end it.
+launch w-origin w-away "$NATIVE windows w 3 0.5 3"
+wait_window w-2 || fail "w-2 did not appear"
+cmd '[title="^w-1$"] floating enable; [title="^w-1$"] floating disable; [title="^w-1$"] move right; [title="^w-2$"] splitv'
+expect w-3 w-origin
+
+# Moving the whole workspace to another output doesn't end it either.
+launch ow-origin ow-away "$NATIVE windows ow 2 0.5 3"
+wait_window ow-1 || fail "ow-1 did not appear"
+cmd "workspace ow-origin; move workspace to output HEADLESS-2; workspace ow-away"
+expect ow-2 ow-origin
+check "ow-origin is on HEADLESS-2" "$(swaymsg -t get_workspaces -r | jq -r '.[] | select(.name == "ow-origin") | .output')" HEADLESS-2
+
+# An X11 window of an unrelated process whose client leader carries the
+# launch's startup ID.
+launch ld-origin ld-away "$WORK/hand-out $WORK/ld"
+wait_file "$WORK/ld.display"
+DESKTOP_STARTUP_ID=$(cat "$WORK/ld.id") LAUNCH_STARTUP_ID=leader DISPLAY=$(cat "$WORK/ld.display") \
+	$X11 ld 1 0 0 > /dev/null 2>&1 &
+expect ld-1 ld-origin
+
+# Two unrelated processes presenting the same activation token.
+launch t-origin t-away "$WORK/hand-out $WORK/t"
+wait_file "$WORK/t.display"
+XDG_ACTIVATION_TOKEN=$(cat "$WORK/t.token") $NATIVE windows t 1 0 0 > /dev/null 2>&1 &
+expect t-1 t-origin
+XDG_ACTIVATION_TOKEN=$(cat "$WORK/t.token") $NATIVE windows tt 1 0 0 > /dev/null 2>&1 &
+expect tt-1 t-origin
+
+# A token obtained by a launcher: the program, its child and its grandchild.
+cmd "workspace e-origin"
+token=$($NATIVE token)
+cmd "workspace e-away"
+XDG_ACTIVATION_TOKEN=$token $NATIVE windows e 1 0 0 \
+	$NATIVE windows ec 1 0.5 0 sh -c "$NATIVE windows eg 1 0.5 0; true" > /dev/null 2>&1 &
+expect e-1 e-origin
+expect ec-1 e-origin
+expect eg-1 e-origin
+
+# The slow launches.
+cmd "workspace slow-away"
+expect life-1 life-origin
+expect life-2 life-origin
+wait_window life-3 || true
+ws=$(ws_of life-3)
+check "life-3 (48 s after the first window) opens off life-origin" \
+	"$([ -n "$ws" ] && [ "$ws" != life-origin ] && echo yes || echo "no ($ws)")" yes
+sleep $((T0 + 75 - $(date +%s))) 2> /dev/null || true
+expect cap-1 cap-origin
+wait_window cap-2 || true
+ws=$(ws_of cap-2)
+check "cap-2 (96 s after the launch) opens off cap-origin" \
+	"$([ -n "$ws" ] && [ "$ws" != cap-origin ] && echo yes || echo "no ($ws)")" yes
+
+grep -E '\[ERROR\]|assert' "$WORK/sway.log" || true
+kill -0 "$SWAY_PID" || fail "sway exited"
+echo "$((CHECKS - FAILED))/$CHECKS checks passed"
+[ "$FAILED" = 0 ] || fail "$FAILED checks failed"
