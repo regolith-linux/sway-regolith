@@ -52,3 +52,4 @@
 61-font-scale.patch
 50-output-split.patch
 21-exec-quoting-parity.patch
+36-launch-workspace-like-i3.patch
