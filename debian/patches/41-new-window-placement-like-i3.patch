@@ -1,0 +1,478 @@
+Description: Place and focus new windows like i3
+ The same window rules gave different results in the i3 and the sway
+ session for windows that were just opened:
+ .
+  - A window assigned to a workspace that no output shows opened there
+    silently. i3 marks it, and with it the workspace, urgent.
+  - With a workspace and an output assignment matching one window, the
+    line that came first in the config won. i3 applies the workspace
+    assignment first and then moves the window to the output.
+  - assign ... output left|right|up|down|current didn't work: the names
+    were only looked up as output names.
+  - assign ... next (or prev, current, back_and_forth, ...) went to the
+    workspace that name designates in the workspace command. i3 takes the
+    name literally.
+  - A window opened on a workspace without focus was put next to the
+    split that last had the focus there, not inside it.
+  - no_focus caught the first window of an empty workspace when the
+    workspace layout is tabbed or stacking (the window is wrapped in a
+    container, which the check didn't expect), so nothing had the focus
+    (https://github.com/swaywm/sway/issues/7322).
+  - An X11 window mapped with _NET_WM_USER_TIME 0 still took the focus.
+ .
+ With this patch, assignments are applied before a fullscreen request
+ on a given output (which is used only when no assignment matches). The
+ first matching workspace assignment is applied, taking the name
+ literally (assign ... number N keeps its meaning), and the window is
+ marked urgent if no output shows that workspace. Then the first
+ matching output assignment moves it to the workspace the output shows,
+ and the assigned workspace is closed if that left it empty and hidden.
+ Directions are resolved as in i3's get_output_next_wrap(): the nearest
+ output in that direction that shares part of the other axis with the
+ reference output, else the farthest one on the opposite side, else the
+ reference output itself. The reference is the assigned workspace's
+ output, or the focused one.
+ .
+ On a workspace without focus, the window is inserted after the most
+ recently focused child of the deepest split in the focus chain. A
+ window that would be the only one of the focused workspace is focused
+ whatever no_focus says. X11 windows with _NET_WM_USER_TIME 0 aren't
+ focused unless they are opened fullscreen, as in i3. sway(5) is
+ updated, including the new meaning of back_and_forth in assign.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Bug: https://github.com/swaywm/sway/issues/9384
+Forwarded: no
+Applied-Upstream: no
+Last-Update: 2026-11-30
+---
+--- a/include/sway/tree/workspace.h
++++ b/include/sway/tree/workspace.h
+@@ -88,6 +88,12 @@ struct sway_workspace *workspace_by_number(const char* name);
+ 
+ struct sway_workspace *workspace_by_name(const char*);
+ 
++/**
++ * Find a workspace by its name, without interpreting special names such as
++ * "next" or "back_and_forth".
++ */
++struct sway_workspace *workspace_by_literal_name(const char *name);
++
+ struct sway_workspace *workspace_output_next(struct sway_workspace *current);
+ 
+ struct sway_workspace *workspace_next(struct sway_workspace *current);
+--- a/include/sway/xwayland.h
++++ b/include/sway/xwayland.h
+@@ -16,6 +16,7 @@ enum atom_name {
+ 	NET_WM_WINDOW_TYPE_TOOLTIP,
+ 	NET_WM_WINDOW_TYPE_NOTIFICATION,
+ 	NET_WM_STATE_MODAL,
++	NET_WM_USER_TIME,
+ 	ATOM_LAST,
+ };
+ 
+@@ -28,4 +29,10 @@ struct sway_xwayland {
+ 
+ void handle_xwayland_ready(struct wl_listener *listener, void *data);
+ 
++/**
++ * Whether the X11 window has _NET_WM_USER_TIME set to 0, meaning that it
++ * wasn't opened as the result of a user action and should not take focus.
++ */
++bool xwayland_surface_has_zero_user_time(struct wlr_xwayland_surface *xsurface);
++
+ #endif
+--- a/sway/desktop/xwayland.c
++++ b/sway/desktop/xwayland.c
+@@ -33,6 +33,7 @@ static const char *atom_map[ATOM_LAST] = {
+ 	[NET_WM_WINDOW_TYPE_TOOLTIP] = "_NET_WM_WINDOW_TYPE_TOOLTIP",
+ 	[NET_WM_WINDOW_TYPE_NOTIFICATION] = "_NET_WM_WINDOW_TYPE_NOTIFICATION",
+ 	[NET_WM_STATE_MODAL] = "_NET_WM_STATE_MODAL",
++	[NET_WM_USER_TIME] = "_NET_WM_USER_TIME",
+ };
+ 
+ static void unmanaged_handle_request_configure(struct wl_listener *listener,
+@@ -970,3 +971,24 @@ void handle_xwayland_ready(struct wl_listener *listener, void *data) {
+ 
+ 	xcb_disconnect(xcb_conn);
+ }
++
++bool xwayland_surface_has_zero_user_time(struct wlr_xwayland_surface *xsurface) {
++	xcb_atom_t atom = server.xwayland.atoms[NET_WM_USER_TIME];
++	xcb_connection_t *xcb_conn =
++		wlr_xwayland_get_xwm_connection(server.xwayland.wlr_xwayland);
++	if (atom == XCB_ATOM_NONE || xcb_conn == NULL) {
++		return false;
++	}
++
++	xcb_get_property_cookie_t cookie = xcb_get_property(xcb_conn, 0,
++		xsurface->window_id, atom, XCB_ATOM_CARDINAL, 0, 1);
++	xcb_generic_error_t *error = NULL;
++	xcb_get_property_reply_t *reply =
++		xcb_get_property_reply(xcb_conn, cookie, &error);
++	free(error);
++	bool zero = reply != NULL && reply->format == 32 &&
++		xcb_get_property_value_length(reply) >= (int)sizeof(uint32_t) &&
++		*(uint32_t *)xcb_get_property_value(reply) == 0;
++	free(reply);
++	return zero;
++}
+--- a/sway/sway.5.scd
++++ b/sway/sway.5.scd
+@@ -450,17 +450,28 @@ runtime.
+ 
+ *assign* <criteria> [→] [workspace] [number] <workspace>
+ 	Assigns windows matching _criteria_ (see *CRITERIA* for details) to
+-	_workspace_. The → (U+2192) is optional and cosmetic. This command is
+-	equivalent to:
+-
+-		for_window <criteria> move container to workspace <workspace>
+-
+-*assign* <criteria> [→] output left|right|up|down|<name>
++	_workspace_ when they are opened. The → (U+2192) is optional and cosmetic.
++	The workspace name is taken literally: special names such as _next_,
++	_prev_, _current_ or _back_and_forth_ name a workspace called that. With
++	_number_, an existing workspace with that number is used, otherwise a
++	workspace with the given name is created. A window assigned to a workspace
++	that isn't shown on any output is marked urgent.
++
++*assign* <criteria> [→] output left|right|up|down|current|<name>
+ 	Assigns windows matching _criteria_ (see *CRITERIA* for details) to the
+-	specified output. The → (U+2192) is optional and cosmetic. This command is
+-	equivalent to:
+-
+-		for_window <criteria> move container to output <output>
++	workspace shown on the specified output when they are opened. The →
++	(U+2192) is optional and cosmetic. _left_, _right_, _up_ and _down_ select
++	the nearest output in that direction that shares part of the other axis
++	with the reference output, or else the farthest such output on the
++	opposite side, and _current_ selects the focused output. The reference
++	output is the output of the assigned workspace when a workspace assignment
++	also matches the window, and the focused output otherwise.
++
++	If both a workspace and an output assignment match a window, the workspace
++	assignment is applied first and the window is then moved to the output.
++	When several assignments of the same kind match, the first one is used.
++	Assignments also apply to windows that ask to be opened fullscreen on a
++	given output; that output is only used when no assignment matches.
+ 
+ *bindsym* [--whole-window] [--border] [--exclude-titlebar] [--release] [--locked] \
+ [--to-code] [--input-device=<device>] [--no-warn] [--no-repeat] [--inhibited] \
+@@ -935,7 +946,9 @@ The default colors are:
+ 
+ *no_focus* <criteria>
+ 	Prevents windows matching <criteria> from being focused automatically when
+-	they're created. This has no effect on the first window in a workspace.
++	they're created. This has no effect on the only window in a workspace.
++	Independently of this, an X11 window that has _\_NET\_WM\_USER\_TIME_ set to 0
++	when it is mapped isn't focused, unless it is opened fullscreen.
+ 
+ *output* <output_name> <output-subcommands...>
+ 	For details on output subcommands, see *sway-output*(5).
+--- a/sway/tree/view.c
++++ b/sway/tree/view.c
+@@ -564,47 +564,175 @@ void view_assign_ctx(struct sway_view *view, struct launcher_ctx *ctx) {
+ 	view->ctx = ctx;
+ }
+ 
+-static struct sway_workspace *select_workspace(struct sway_view *view) {
++/**
++ * Distance from the reference box to the box along the given direction, or -1
++ * when the box doesn't lie in that direction or doesn't share any stretch of
++ * the perpendicular axis with the reference box, like i3 does.
++ */
++static int output_distance_in_direction(struct wlr_box *reference,
++		struct wlr_box *box, enum wlr_direction direction) {
++	int distance;
++	bool overlaps;
++	switch (direction) {
++	case WLR_DIRECTION_LEFT:
++	case WLR_DIRECTION_RIGHT:
++		distance = direction == WLR_DIRECTION_RIGHT ?
++			box->x - reference->x : reference->x - box->x;
++		overlaps = box->y < reference->y + reference->height &&
++			reference->y < box->y + box->height;
++		break;
++	case WLR_DIRECTION_UP:
++	case WLR_DIRECTION_DOWN:
++		distance = direction == WLR_DIRECTION_DOWN ?
++			box->y - reference->y : reference->y - box->y;
++		overlaps = box->x < reference->x + reference->width &&
++			reference->x < box->x + box->width;
++		break;
++	default:
++		return -1;
++	}
++	return distance > 0 && overlaps ? distance : -1;
++}
++
++/**
++ * The nearest (or farthest) output in the given direction that shares some
++ * stretch of the perpendicular axis with the reference output.
++ */
++static struct sway_output *assignment_output_in_direction(
++		struct sway_output *reference, enum wlr_direction direction,
++		bool farthest) {
++	struct wlr_box reference_box;
++	wlr_output_layout_get_box(root->output_layout, reference->wlr_output,
++			&reference_box);
++	struct sway_output *best = NULL;
++	int best_distance = -1;
++	for (int i = 0; i < root->outputs->length; ++i) {
++		struct sway_output *output = root->outputs->items[i];
++		struct wlr_box box;
++		wlr_output_layout_get_box(root->output_layout, output->wlr_output, &box);
++		int distance =
++			output_distance_in_direction(&reference_box, &box, direction);
++		if (distance < 0) {
++			continue;
++		}
++		if (!best || (farthest ? distance > best_distance :
++					distance < best_distance)) {
++			best = output;
++			best_distance = distance;
++		}
++	}
++	return best;
++}
++
++static struct sway_output *output_for_assignment(const char *target,
++		struct sway_output *reference) {
++	if (strcasecmp(target, "current") == 0) {
++		struct sway_seat *seat = input_manager_current_seat();
++		struct sway_workspace *focused = seat_get_focused_workspace(seat);
++		return focused ? focused->output : NULL;
++	}
++
++	struct {
++		const char *name;
++		enum wlr_direction direction;
++	} names[] = {
++		{ "up", WLR_DIRECTION_UP },
++		{ "down", WLR_DIRECTION_DOWN },
++		{ "left", WLR_DIRECTION_LEFT },
++		{ "right", WLR_DIRECTION_RIGHT },
++	};
++	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
++		if (strcasecmp(names[i].name, target) != 0) {
++			continue;
++		}
++		if (!reference) {
++			return NULL;
++		}
++		struct sway_output *output = assignment_output_in_direction(
++				reference, names[i].direction, false);
++		if (!output) {
++			// Wrap around to the output on the far side, like i3 does
++			output = assignment_output_in_direction(reference,
++					opposite_direction(names[i].direction), true);
++		}
++		return output ? output : reference;
++	}
++
++	return output_by_name_or_id(target);
++}
++
++static struct sway_workspace *select_assigned_workspace(struct sway_view *view,
++		bool *urgent) {
+ 	struct sway_seat *seat = input_manager_current_seat();
+ 
+-	// Check if there's any `assign` criteria for the view
++	// Check if there's any `assign` criteria for the view. As in i3, the first
++	// matching workspace assignment is applied first, regardless of the order
++	// in the config, and the first matching output assignment then moves the
++	// view to the workspace that output is showing.
+ 	list_t *criterias = criteria_for_view(view,
+ 			CT_ASSIGN_WORKSPACE | CT_ASSIGN_WORKSPACE_NUMBER | CT_ASSIGN_OUTPUT);
+-	struct sway_workspace *ws = NULL;
++	struct criteria *ws_criteria = NULL;
++	struct criteria *output_criteria = NULL;
+ 	for (int i = 0; i < criterias->length; ++i) {
+ 		struct criteria *criteria = criterias->items[i];
+ 		if (criteria->type == CT_ASSIGN_OUTPUT) {
+-			struct sway_output *output = output_by_name_or_id(criteria->target);
+-			if (output) {
+-				ws = output_get_active_workspace(output);
+-				break;
++			if (!output_criteria) {
++				output_criteria = criteria;
+ 			}
++		} else if (!ws_criteria) {
++			ws_criteria = criteria;
++		}
++	}
++	list_free(criterias);
++
++	struct sway_workspace *ws = NULL;
++	if (ws_criteria) {
++		// The workspace is taken literally: an assignment to "next" goes to a
++		// workspace called "next"
++		if (ws_criteria->type == CT_ASSIGN_WORKSPACE_NUMBER) {
++			ws = workspace_by_number(ws_criteria->target);
+ 		} else {
+-			// CT_ASSIGN_WORKSPACE(_NUMBER)
+-			ws = criteria->type == CT_ASSIGN_WORKSPACE_NUMBER ?
+-				workspace_by_number(criteria->target) :
+-				workspace_by_name(criteria->target);
+-
+-			if (!ws) {
+-				if (strcasecmp(criteria->target, "back_and_forth") == 0) {
+-					if (seat->prev_workspace_name) {
+-						ws = workspace_create(NULL, seat->prev_workspace_name);
+-					}
+-				} else {
+-					ws = workspace_create(NULL, criteria->target);
+-				}
++			ws = workspace_by_literal_name(ws_criteria->target);
++		}
++		if (!ws) {
++			ws = workspace_create(NULL, ws_criteria->target);
++		}
++		// A view assigned to a workspace that no output shows is urgent
++		*urgent = ws && !workspace_is_visible(ws);
++	}
++
++	if (output_criteria) {
++		struct sway_output *reference = NULL;
++		if (ws) {
++			reference = ws->output;
++		} else {
++			struct sway_workspace *focused = seat_get_focused_workspace(seat);
++			reference = focused ? focused->output : NULL;
++		}
++		struct sway_output *output =
++			output_for_assignment(output_criteria->target, reference);
++		struct sway_workspace *output_ws =
++			output ? output_get_active_workspace(output) : NULL;
++		if (output_ws) {
++			if (ws && ws != output_ws) {
++				workspace_consider_destroy(ws);
+ 			}
+-			break;
++			ws = output_ws;
+ 		}
+ 	}
+-	list_free(criterias);
++
+ 	if (ws) {
+ 		view_assign_ctx(view, NULL);
+-		return ws;
+ 	}
++	return ws;
++}
++
++static struct sway_workspace *select_workspace(struct sway_view *view) {
++	struct sway_seat *seat = input_manager_current_seat();
+ 
+ 	// Check if there's a PID mapping
+-	ws = view->ctx ? launcher_ctx_get_workspace(view->ctx) : NULL;
++	struct sway_workspace *ws =
++		view->ctx ? launcher_ctx_get_workspace(view->ctx) : NULL;
+ 	if (ws) {
+ 		view_assign_ctx(view, NULL);
+ 		return ws;
+@@ -632,9 +760,12 @@ static void update_ext_foreign_toplevel(struct sway_view *view) {
+ 	wlr_ext_foreign_toplevel_handle_v1_update_state(view->ext_foreign_toplevel, &toplevel_state);
+ }
+ 
++static bool find_other_view(struct sway_container *con, void *data) {
++	return con->view && con->view != data;
++}
++
+ static bool should_focus(struct sway_view *view) {
+ 	struct sway_seat *seat = input_manager_current_seat();
+-	struct sway_container *prev_con = seat_get_focused_container(seat);
+ 	struct sway_workspace *prev_ws = seat_get_focused_workspace(seat);
+ 	struct sway_workspace *map_ws = view->container->pending.workspace;
+ 
+@@ -654,12 +785,8 @@ static bool should_focus(struct sway_view *view) {
+ 
+ 	// If the view is the only one in the focused workspace, it'll get focus
+ 	// regardless of any no_focus criteria.
+-	if (!view->container->pending.parent && !prev_con) {
+-		size_t num_children = view->container->pending.workspace->tiling->length +
+-			view->container->pending.workspace->floating->length;
+-		if (num_children == 1) {
+-			return true;
+-		}
++	if (!workspace_find_container(map_ws, find_other_view, view)) {
++		return true;
+ 	}
+ 
+ 	// Check no_focus criteria
+@@ -764,11 +891,12 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+ 		}
+ 	}
+ 
+-	// If there is a request to be opened fullscreen on a specific output, try
+-	// to honor that request. Otherwise, fallback to assigns, pid mappings,
+-	// focused workspace, etc
+-	struct sway_workspace *ws = NULL;
+-	if (fullscreen_output && fullscreen_output->data) {
++	// Assigns come first. If none matches and there is a request to be opened
++	// fullscreen on a specific output, try to honor that request. Otherwise,
++	// fallback to pid mappings, focused workspace, etc
++	bool urgent = false;
++	struct sway_workspace *ws = select_assigned_workspace(view, &urgent);
++	if (!ws && fullscreen_output && fullscreen_output->data) {
+ 		struct sway_output *output = fullscreen_output->data;
+ 		ws = output_get_active_workspace(output);
+ 	}
+@@ -806,6 +934,18 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+ 			}
+ 		} else {
+ 			target_sibling = node->sway_container;
++			// On a workspace without focus, open the view next to the most
++			// recently focused child of the deepest split, like i3 does
++			if (ws && ws != seat_get_focused_workspace(seat)) {
++				while (!target_sibling->view) {
++					struct sway_node *child = seat_get_active_tiling_child(
++							seat, &target_sibling->node);
++					if (!child || child->type != N_CONTAINER) {
++						break;
++					}
++					target_sibling = child->sway_container;
++				}
++			}
+ 		}
+ 	}
+ 
+@@ -877,6 +1017,10 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+ 		}
+ 	}
+ 
++	if (urgent) {
++		view_set_urgent(view, true);
++	}
++
+ 	view_execute_criteria(view);
+ 
+ 	bool set_focus = should_focus(view);
+@@ -886,6 +1030,10 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+ 	if ((xsurface = wlr_xwayland_surface_try_from_wlr_surface(wlr_surface))) {
+ 		set_focus &= wlr_xwayland_surface_icccm_input_model(xsurface) !=
+ 				WLR_ICCCM_INPUT_MODEL_NONE;
++		// Like i3, don't focus windows that say they weren't opened by the
++		// user. Only ask the X server when the answer matters.
++		set_focus = set_focus &&
++			!xwayland_surface_has_zero_user_time(xsurface);
+ 	}
+ #endif
+ 
+--- a/sway/tree/workspace.c
++++ b/sway/tree/workspace.c
+@@ -512,10 +512,14 @@ struct sway_workspace *workspace_by_name(const char *name) {
+ 		return root_find_workspace(_workspace_by_name,
+ 				(void*)seat->prev_workspace_name);
+ 	} else {
+-		return root_find_workspace(_workspace_by_name, (void*)name);
++		return workspace_by_literal_name(name);
+ 	}
+ }
+ 
++struct sway_workspace *workspace_by_literal_name(const char *name) {
++	return root_find_workspace(_workspace_by_name, (void *)name);
++}
++
+ static int workspace_get_number(struct sway_workspace *workspace) {
+ 	char *endptr = NULL;
+ 	errno = 0;

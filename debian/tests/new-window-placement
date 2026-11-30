@@ -1,0 +1,7 @@
+#!/bin/sh
+# 41-new-window-placement-like-i3: where a new window opens and whether it
+# takes the focus, as in i3 4.25 (assign urgency, workspace before output
+# assignments, directional output names, literal workspace names, background
+# split placement, no_focus on the only window, _NET_WM_USER_TIME 0).
+set -eu
+exec dbus-run-session -- python3 debian/tests/new-window-placement.py
