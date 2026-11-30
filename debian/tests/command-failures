@@ -1,0 +1,139 @@
+#!/bin/sh
+# 42-command-failures-like-i3: a command that parses but can't be carried out
+# reports a failure (parse_error false) and the rest of the list still runs,
+# as in i3; text the grammar rejects is a parse error in every state and
+# still ends the list.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+
+cat > "$WORK/config" <<-EOF
+xwayland disable
+default_border normal
+focus_follows_mouse no
+mouse_warping none
+output HEADLESS-1 mode --custom 1280x800
+EOF
+export WLR_HEADLESS_OUTPUTS=1
+start_sway "$WORK/config"
+for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+	case "$socket" in *.lock) continue ;; esac
+	export WAYLAND_DISPLAY="${socket##*/}"
+done
+
+cmd() {
+	swaymsg "$1" > /dev/null || fail "command failed: $1"
+}
+
+# open NAME: open a foot window whose app_id is NAME and mark it NAME.
+open() {
+	foot --app-id "$1" sleep 100000 > /dev/null 2>&1 &
+	i=0
+	until swaymsg -t get_tree -r | jq -e --arg n "$1" \
+			'.. | objects | select(.app_id? == $n and .focused)' > /dev/null; do
+		i=$((i + 1))
+		[ "$i" -le 50 ] || fail "window $1 did not appear"
+		sleep 0.2
+	done
+	cmd "mark --add $1"
+}
+
+# reply COMMANDS: one word per reply object: ok, fail (with an error
+# message) or PARSE.
+reply() {
+	swaymsg -r "$1" | jq -r '[.[] | if .success then "ok"
+		elif .parse_error then "PARSE"
+		elif (.error // "") != "" then "fail" else "fail-without-error" end]
+		| join(",")'
+}
+
+# window MARK FILTER: run a jq filter on the window marked MARK.
+window() {
+	swaymsg -t get_tree -r | jq -r --arg m "$1" \
+		"first(.. | objects | select(.marks? and (.marks | index(\$m)))) | $2"
+}
+
+# expect NAME GOT WANT
+expect() {
+	echo "$1: $2"
+	[ "$2" = "$3" ] || fail "$1: expected $3"
+}
+
+# next_marker sets m to a new file name for a trailing 'exec touch'; ran
+# FILE tells whether that exec ran (waits up to 3 s).
+n=0
+next_marker() {
+	n=$((n + 1))
+	m="$WORK/ran-$n"
+}
+ran() {
+	i=0
+	while [ ! -e "$1" ]; do
+		i=$((i + 1))
+		[ "$i" -le 30 ] || { echo no; return; }
+		sleep 0.1
+	done
+	echo yes
+}
+
+cmd "workspace 1"
+cmd "layout splitv"
+open a1
+open a2
+cmd '[con_mark="^a1$"] focus'
+
+# The width can't grow in a vertical stack; the height still does.
+h=$(window a1 .rect.height)
+expect "resize grow width, resize grow height" \
+	"$(reply 'resize grow width 50 px, resize grow height 50 px')" "fail,ok"
+[ "$(window a1 .rect.height)" -gt "$h" ] || fail "a1 did not grow in height"
+
+expect "[criteria] resize, mark" \
+	"$(reply '[con_mark="^a2$"] resize grow width 40 px, mark --add term')" "fail,ok"
+expect "  a2 marks" "$(window a2 '.marks | sort | join(" ")')" "a2 term"
+
+expect "scratchpad show (empty), mark" \
+	"$(reply 'scratchpad show, mark --add s')" "fail,ok"
+expect "rename missing workspace, mark" \
+	"$(reply 'rename workspace nosuch to other, mark --add r')" "fail,ok"
+expect "focus missing output, mark" \
+	"$(reply 'focus output nosuch, mark --add f')" "fail,ok"
+expect "  a1 marks" "$(window a1 '.marks | sort | join(" ")')" "a1 f r s"
+
+# Opacity: a step larger than the whole range, an absolute value outside it
+# and NaN are parse errors; a sensible step that overshoots is a failure.
+for text in "opacity 1.5" "opacity plus 2" "opacity minus -1.5" "opacity nan"; do
+	expect "$text" "$(reply "$text")" "PARSE"
+done
+expect "opacity plus 0.5 (at 1)" "$(reply 'opacity plus 0.5')" "fail"
+
+# Parse errors end the list with a tiled window focused, on an empty
+# workspace and with no output connected.
+check_parse_errors() {
+	for text in "split sideways" "layout nosuchlayout" "focus nowhere" \
+			"resize grow sideways 10 px" "move position nowhere 10" \
+			"border nosuchstyle" "nosuchcommand"; do
+		next_marker
+		expect "$1: $text; exec" "$(reply "$text; exec touch $m")" "PARSE"
+		expect "  exec ran" "$(ran "$m")" "no"
+	done
+}
+check_parse_errors tiled
+cmd "workspace 2"
+next_marker
+expect "floating enable (empty workspace); exec" \
+	"$(reply "floating enable; exec touch $m")" "fail,ok"
+expect "  exec ran" "$(ran "$m")" "yes"
+check_parse_errors empty-workspace
+
+cmd "workspace 1"
+cmd "output HEADLESS-1 disable"
+next_marker
+expect "no output: resize, split v; exec" \
+	"$(reply "resize grow width 10 px, split v; exec touch $m")" "fail,fail,ok"
+expect "  exec ran" "$(ran "$m")" "yes"
+check_parse_errors no-output
+cmd "output HEADLESS-1 enable"
+
+echo "PASS: command-failures"
