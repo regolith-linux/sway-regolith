@@ -1,0 +1,757 @@
+Description: Share tiled resize space with all siblings, as i3 does
+ resize grow|shrink width|height and resize set took space only from the
+ neighbouring column or row, so with three or more columns the Wayland and
+ X11 sessions ended up with different layouts from the same key bindings.
+ Like i3's cmd_resize_tiling_width_height, the amount a column or row gains
+ or gives up is now shared equally by every one of its siblings, and
+ resize set goes through the same rules.
+ .
+ The container that resizes is the target or its closest ancestor that has
+ siblings in a split along the axis; a container in a tabbed or stacked
+ parent passes the resize on to that parent, and a tabbed or stacked
+ container that is itself the target resizes as a whole. The climb stops at
+ a floating container, whose siblings are the other floating containers.
+ A grow or shrink in ppt changes that container by the share of its
+ parent's size, a set in ppt makes it that share of the space its parent's
+ children divide (the inner gaps come out of every share alike), and px
+ are pixels on screen. Shares are whole pixels; pixels that do not divide
+ evenly go to the smallest siblings when they gain and come from the
+ largest when they give. Like i3's percent, the IPC percent of a tiled
+ container in a split is now its share of the parent rather than its
+ on-screen fraction, which differs once inner gaps are configured.
+ .
+ As in i3, the resize is refused on an axis that would leave the resized
+ container or one of its siblings with less than 1 px of window: a view
+ keeps a pixel below its title bar, a split, tabbed or stacked container
+ counts its whole size. Containers nested inside them are not measured and
+ shrink with their parent, so tiled layout no longer zeroes containers
+ narrower or lower than 10 px.
+ .
+ A container that is fullscreen, or hidden by a fullscreen container,
+ resizes in the tiled layout it returns to when fullscreen ends, as in i3:
+ that layout is arranged for the resize and fullscreen is arranged again
+ afterwards, so the fullscreen size never mixes into the tiled shares. As
+ in i3, resize set in px measures the difference from the size on screen,
+ which for a fullscreen container is its fullscreen size.
+ .
+ With criteria, resize handles the matched containers in the order they
+ were created and stops at the first one that cannot be resized, as i3's
+ cmd_resize does; the earlier matches keep their new size.
+ .
+ Replies are honest: a resize applied from inside a nested column replies
+ success, a refused one (no such container, the 1 px floor, a hidden
+ scratchpad container, either axis of a two-axis resize set) replies a
+ failure instead of a parse error, and resize set no longer reports success
+ when nothing moved. The two axes of resize set are independent. sway(5)
+ describes the new rules.
+ .
+ Directional resizes (left, right, up, down), mouse resizing and floating
+ containers keep their behaviour; directional resizes reply success when
+ they applied and a failure when refused.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-11-30
+---
+--- a/include/sway/commands.h
++++ b/include/sway/commands.h
+@@ -92,7 +92,7 @@ char *cmd_results_to_json(list_t *res_li
+ /**
+  * TODO: Move this function and its dependent functions to container.c.
+  */
+-void container_resize_tiled(struct sway_container *parent, uint32_t axis,
++bool container_resize_tiled(struct sway_container *parent, uint32_t axis,
+ 		int amount);
+ 
+ struct sway_container *container_find_resize_parent(struct sway_container *con,
+--- a/include/sway/tree/arrange.h
++++ b/include/sway/tree/arrange.h
+@@ -10,6 +10,12 @@ void arrange_container(struct sway_conta
+ 
+ void arrange_workspace(struct sway_workspace *workspace);
+ 
++/**
++ * Arrange the tiled containers of a workspace in the workspace's area, even
++ * while a fullscreen container covers it.
++ */
++void arrange_workspace_tiling_layout(struct sway_workspace *workspace);
++
+ void arrange_output(struct sway_output *output);
+ 
+ void arrange_root(void);
+--- a/sway/commands.c
++++ b/sway/commands.c
+@@ -179,6 +179,15 @@ static const struct cmd_handler *find_co
+ 			handlers, sizeof(handlers));
+ }
+ 
++/**
++ * Order containers by creation: node ids are handed out in creation order.
++ */
++static int container_cmp_creation(const void *a, const void *b) {
++	const struct sway_container *con_a = *(struct sway_container * const *)a;
++	const struct sway_container *con_b = *(struct sway_container * const *)b;
++	return (con_a->node.id > con_b->node.id) - (con_a->node.id < con_b->node.id);
++}
++
+ static void set_config_node(struct sway_node *node, bool node_overridden) {
+ 	config->handler_context.node = node;
+ 	config->handler_context.container = NULL;
+@@ -315,9 +324,18 @@ list_t *execute_command(char *_exec, str
+ 			list_add(res_list,
+ 					cmd_results_new(CMD_FAILURE, "No matching node."));
+ 		} else {
++			// As in i3, resize handles the matches in the order they were
++			// created and stops at the first one it cannot resize
++			bool stop_at_failure = handler->handle == cmd_resize;
++			list_t *matches = containers;
++			if (stop_at_failure) {
++				matches = create_list();
++				list_cat(matches, containers);
++				list_stable_sort(matches, container_cmp_creation);
++			}
+ 			struct cmd_results *fail_res = NULL;
+-			for (int i = 0; i < containers->length; ++i) {
+-				struct sway_container *container = containers->items[i];
++			for (int i = 0; i < matches->length; ++i) {
++				struct sway_container *container = matches->items[i];
+ 				set_config_node(&container->node, true);
+ 				struct cmd_results *res = handler->handle(argc-1, argv+1);
+ 				if (res->status == CMD_SUCCESS) {
+@@ -331,10 +349,19 @@ list_t *execute_command(char *_exec, str
+ 					if (res->status == CMD_INVALID) {
+ 						list_add(res_list, fail_res);
+ 						free_argv(argc, argv);
++						if (matches != containers) {
++							list_free(matches);
++						}
+ 						goto cleanup;
+ 					}
++					if (stop_at_failure) {
++						break;
++					}
+ 				}
+ 			}
++			if (matches != containers) {
++				list_free(matches);
++			}
+ 			list_add(res_list,
+ 					fail_res ? fail_res : cmd_results_new(CMD_SUCCESS, NULL));
+ 		}
+--- a/sway/commands/resize.c
++++ b/sway/commands/resize.c
+@@ -8,6 +8,7 @@
+ #include <wlr/util/edges.h>
+ #include "sway/commands.h"
+ #include "sway/tree/arrange.h"
++#include "sway/tree/root.h"
+ #include "sway/tree/view.h"
+ #include "sway/tree/workspace.h"
+ #include "log.h"
+@@ -49,7 +50,9 @@ struct sway_container *container_find_re
+ 	bool allow_first = axis != WLR_EDGE_TOP && axis != WLR_EDGE_LEFT;
+ 	bool allow_last = axis != WLR_EDGE_RIGHT && axis != WLR_EDGE_BOTTOM;
+ 
+-	while (con) {
++	// The siblings of a floating container are the other floating
++	// containers, which do not share space with it
++	while (con && !container_is_floating(con)) {
+ 		list_t *siblings = container_get_siblings(con);
+ 		int index = container_sibling_index(con);
+ 		if (container_parent_layout(con) == parallel_layout &&
+@@ -63,20 +66,20 @@ struct sway_container *container_find_re
+ 	return NULL;
+ }
+ 
+-void container_resize_tiled(struct sway_container *con,
++bool container_resize_tiled(struct sway_container *con,
+ 		uint32_t axis, int amount) {
+ 	if (!con) {
+-		return;
++		return false;
+ 	}
+ 
+ 	con = container_find_resize_parent(con, axis);
+ 	if (!con) {
+ 		// Can't resize in this direction
+-		return;
++		return false;
+ 	}
+ 
+ 	if (container_is_scratchpad_hidden_or_child(con)) {
+-		return;
++		return false;
+ 	}
+ 
+ 	// For HORIZONTAL or VERTICAL, we are growing in two directions so select
+@@ -102,7 +105,7 @@ void container_resize_tiled(struct sway_
+ 		}
+ 	} else if (axis == WLR_EDGE_TOP || axis == WLR_EDGE_LEFT) {
+ 		if (!sway_assert(index > 0, "Didn't expect first child")) {
+-			return;
++			return false;
+ 		}
+ 		next = con;
+ 		con = siblings->items[index - 1];
+@@ -110,7 +113,7 @@ void container_resize_tiled(struct sway_
+ 	} else {
+ 		if (!sway_assert(index < siblings->length - 1,
+ 					"Didn't expect last child")) {
+-			return;
++			return false;
+ 		}
+ 		next = siblings->items[index + 1];
+ 	}
+@@ -120,16 +123,16 @@ void container_resize_tiled(struct sway_
+ 
+ 	if (is_horizontal(axis)) {
+ 		if (con->pending.width + amount < MIN_SANE_W) {
+-			return;
++			return false;
+ 		}
+ 		if (next->pending.width - sibling_amount < MIN_SANE_W) {
+-			return;
++			return false;
+ 		}
+ 		if (prev && prev->pending.width - sibling_amount < MIN_SANE_W) {
+-			return;
++			return false;
+ 		}
+ 		if (con->child_total_width <= 0) {
+-			return;
++			return false;
+ 		}
+ 
+ 		// We're going to resize so snap all the width fractions to full pixels
+@@ -151,16 +154,16 @@ void container_resize_tiled(struct sway_
+ 		}
+ 	} else {
+ 		if (con->pending.height + amount < MIN_SANE_H) {
+-			return;
++			return false;
+ 		}
+ 		if (next->pending.height - sibling_amount < MIN_SANE_H) {
+-			return;
++			return false;
+ 		}
+ 		if (prev && prev->pending.height - sibling_amount < MIN_SANE_H) {
+-			return;
++			return false;
+ 		}
+ 		if (con->child_total_height <= 0) {
+-			return;
++			return false;
+ 		}
+ 
+ 		// We're going to resize so snap all the height fractions to full pixels
+@@ -187,6 +190,207 @@ void container_resize_tiled(struct sway_
+ 	} else {
+ 		arrange_workspace(con->pending.workspace);
+ 	}
++	return true;
++}
++
++/**
++ * The size, along the axis, of the area a container shares with its
++ * siblings: its parent's, or its workspace's for a top-level container.
++ */
++static double container_parent_size(struct sway_container *con,
++		bool horizontal) {
++	struct sway_container *parent = con->pending.parent;
++	if (parent) {
++		return horizontal ? parent->pending.width : parent->pending.height;
++	}
++	struct sway_workspace *ws = con->pending.workspace;
++	return horizontal ? ws->width : ws->height;
++}
++
++static double container_size(struct sway_container *con, bool horizontal) {
++	return horizontal ? con->pending.width : con->pending.height;
++}
++
++/**
++ * Whether a container and its siblings are laid out behind a fullscreen
++ * container: it is fullscreen itself or hidden by one. Their geometry is
++ * then not the tiled layout they return to when fullscreen ends. Containers
++ * inside a fullscreen or a floating container keep their real geometry.
++ */
++static bool container_behind_fullscreen(struct sway_container *con) {
++	struct sway_container *parent = con->pending.parent;
++	if (container_is_floating_or_child(con) ||
++			(parent && container_is_fullscreen_or_child(parent))) {
++		return false;
++	}
++	struct sway_workspace *ws = con->pending.workspace;
++	return root->fullscreen_global || (ws && ws->fullscreen);
++}
++
++/**
++ * The smallest size, along the axis, a tiled resize may leave a container
++ * with: 1 px of window. A view keeps its title bar above that pixel; split,
++ * tabbed and stacked containers have no title bar of their own.
++ */
++static int resize_floor(struct sway_container *con, bool horizontal) {
++	if (horizontal || !con->view || con->pending.border != B_NORMAL) {
++		return 1;
++	}
++	return 1 + container_titlebar_height();
++}
++
++/**
++ * Change the size of con along the axis by px pixels and take the difference
++ * from, or give it to, every sibling in equal shares, as i3 does. Sizes stay
++ * whole pixels: the pixels that do not divide evenly come one each from the
++ * largest siblings when they give up space, and go one each to the smallest
++ * when they gain it.
++ *
++ * If con or a sibling would be left with less than 1 px of window, nothing
++ * changes and false is returned. Containers nested in them are not measured:
++ * they follow their parent's size, however small. Only the fractions are
++ * updated; the caller arranges.
++ */
++static bool resize_tiled_share(struct sway_container *con, bool horizontal,
++		double px) {
++	if (fabs(px) > INT_MAX / 2) {
++		// Far beyond any output, and the sums below would overflow
++		return false;
++	}
++	int delta = round(px);
++	if (delta == 0) {
++		return true;
++	}
++	double total = horizontal ? con->child_total_width : con->child_total_height;
++	if (total <= 0) {
++		return false;
++	}
++
++	list_t *siblings = container_get_siblings(con);
++	int count = siblings->length;
++	int index = container_sibling_index(con);
++	int *sizes = calloc(count, sizeof(*sizes));
++	bool *evened = calloc(count, sizeof(*evened));
++	bool fits = sizes && evened;
++	if (!fits) {
++		sway_log(SWAY_ERROR, "Unable to allocate resize sizes");
++		goto cleanup;
++	}
++
++	int share = delta / (count - 1);
++	for (int i = 0; i < count; ++i) {
++		sizes[i] = container_size(siblings->items[i], horizontal);
++		sizes[i] += i == index ? delta : -share;
++	}
++
++	// The remainder has the sign of delta: siblings that give up space give
++	// one more pixel each, largest first; siblings that gain space gain one
++	// more pixel each, smallest first.
++	int rest = delta % (count - 1);
++	int step = rest > 0 ? 1 : -1;
++	for (; rest != 0; rest -= step) {
++		int pick = -1;
++		for (int i = 0; i < count; ++i) {
++			if (i == index || evened[i]) {
++				continue;
++			}
++			if (pick < 0 || (step > 0 ? sizes[i] >= sizes[pick] :
++						sizes[i] <= sizes[pick])) {
++				pick = i;
++			}
++		}
++		evened[pick] = true;
++		sizes[pick] -= step;
++	}
++
++	for (int i = 0; i < count; ++i) {
++		if (sizes[i] < resize_floor(siblings->items[i], horizontal)) {
++			fits = false;
++			goto cleanup;
++		}
++	}
++
++	// Fractions are shares of the space left once the inner gaps are taken
++	// out, so con changes by px on screen whatever the gaps
++	for (int i = 0; i < count; ++i) {
++		struct sway_container *sibling = siblings->items[i];
++		if (horizontal) {
++			sibling->width_fraction = sizes[i] / total;
++		} else {
++			sibling->height_fraction = sizes[i] / total;
++		}
++	}
++
++cleanup:
++	free(sizes);
++	free(evened);
++	return fits;
++}
++
++/**
++ * Resize a tiled container along the axis, as i3 does. The container that
++ * resizes is con or its closest ancestor with a sibling in a split along the
++ * axis. It grows by amount (shrinks when amount is negative) or, for set, is
++ * set to amount. For grow and shrink, ppt are a share of the size of its
++ * parent; for set, ppt are its share of the space the children divide once
++ * the inner gaps are taken out. px are pixels on screen.
++ *
++ * A container that is fullscreen, or hidden by a fullscreen container,
++ * resizes in the tiled layout it returns to when fullscreen ends. As in i3,
++ * set in px measures from the size on screen, which for a fullscreen
++ * container is its fullscreen size.
++ *
++ * Returns NULL when the resize was applied, or why it was refused.
++ */
++static const char *resize_tiled_shared(struct sway_container *con,
++		uint32_t axis, bool set, struct movement_amount *amount) {
++	bool horizontal = is_horizontal(axis);
++	con = container_find_resize_parent(con, axis);
++	if (!con) {
++		return horizontal ?
++			"Cannot resize the width: no sibling in a horizontal split" :
++			"Cannot resize the height: no sibling in a vertical split";
++	}
++
++	struct sway_workspace *ws = con->pending.workspace;
++	bool behind_fullscreen = container_behind_fullscreen(con);
++	double on_screen = container_size(con, horizontal);
++	if (behind_fullscreen) {
++		arrange_workspace_tiling_layout(ws);
++	}
++
++	double px = amount->amount;
++	if (amount->unit == MOVEMENT_UNIT_PPT ||
++			amount->unit == MOVEMENT_UNIT_DEFAULT) {
++		double base = container_parent_size(con, horizontal);
++		if (set) {
++			base = horizontal ? con->child_total_width : con->child_total_height;
++		}
++		px = base * amount->amount / 100.0;
++	}
++	if (set) {
++		bool from_screen = amount->unit == MOVEMENT_UNIT_PX &&
++			con->pending.fullscreen_mode != FULLSCREEN_NONE;
++		px -= from_screen ? on_screen : container_size(con, horizontal);
++	}
++	bool applied = resize_tiled_share(con, horizontal, px);
++
++	if (behind_fullscreen) {
++		// Lay the tiles out in the sizes they return to, then put the
++		// fullscreen container back over them
++		arrange_workspace_tiling_layout(ws);
++		arrange_workspace(ws);
++		if (root->fullscreen_global) {
++			arrange_root();
++		}
++	} else if (applied) {
++		if (con->pending.parent) {
++			arrange_container(con->pending.parent);
++		} else {
++			arrange_workspace(ws);
++		}
++	}
++	return applied ? NULL : "Cannot resize any further";
+ }
+ 
+ /**
+@@ -260,6 +464,15 @@ static struct cmd_results *resize_adjust
+ 	if (amount->unit == MOVEMENT_UNIT_DEFAULT) {
+ 		amount->unit = MOVEMENT_UNIT_PPT;
+ 	}
++
++	if (axis == AXIS_HORIZONTAL || axis == AXIS_VERTICAL) {
++		const char *error = resize_tiled_shared(current, axis, false, amount);
++		if (error) {
++			return cmd_results_new(CMD_FAILURE, "%s", error);
++		}
++		return cmd_results_new(CMD_SUCCESS, NULL);
++	}
++
+ 	if (amount->unit == MOVEMENT_UNIT_PPT) {
+         struct sway_container *parent = current->pending.parent;
+ 		float pct = amount->amount / 100.0f;
+@@ -285,12 +498,8 @@ static struct cmd_results *resize_adjust
+ 		}
+ 	}
+ 
+-	double old_width = current->width_fraction;
+-	double old_height = current->height_fraction;
+-	container_resize_tiled(current, axis, amount->amount);
+-	if (current->width_fraction == old_width &&
+-			current->height_fraction == old_height) {
+-		return cmd_results_new(CMD_INVALID, "Cannot resize any further");
++	if (!container_resize_tiled(current, axis, amount->amount)) {
++		return cmd_results_new(CMD_FAILURE, "Cannot resize any further");
+ 	}
+ 	return cmd_results_new(CMD_SUCCESS, NULL);
+ }
+@@ -305,48 +514,23 @@ static struct cmd_results *resize_set_ti
+ 		return cmd_results_new(CMD_FAILURE, "Cannot resize a hidden scratchpad container");
+ 	}
+ 
+-	if (width->amount) {
+-		if (width->unit == MOVEMENT_UNIT_PPT ||
+-				width->unit == MOVEMENT_UNIT_DEFAULT) {
+-			// Convert to px
+-			struct sway_container *parent = con->pending.parent;
+-			while (parent && parent->pending.layout != L_HORIZ) {
+-				parent = parent->pending.parent;
+-			}
+-			if (parent) {
+-				width->amount = parent->pending.width * width->amount / 100;
+-			} else {
+-				width->amount = con->pending.workspace->width * width->amount / 100;
+-			}
+-			width->unit = MOVEMENT_UNIT_PX;
+-		}
+-		if (width->unit == MOVEMENT_UNIT_PX) {
+-			container_resize_tiled(con, AXIS_HORIZONTAL,
+-					width->amount - con->pending.width);
++	// A size of 0 leaves that axis alone. The axes are independent: a
++	// refused width does not keep the height from being set, and the
++	// other way round.
++	const char *error = NULL;
++	if (width->amount > 0) {
++		error = resize_tiled_shared(con, AXIS_HORIZONTAL, true, width);
++	}
++	if (height->amount > 0) {
++		const char *height_error =
++			resize_tiled_shared(con, AXIS_VERTICAL, true, height);
++		if (!error) {
++			error = height_error;
+ 		}
+ 	}
+-
+-	if (height->amount) {
+-		if (height->unit == MOVEMENT_UNIT_PPT ||
+-				height->unit == MOVEMENT_UNIT_DEFAULT) {
+-			// Convert to px
+-			struct sway_container *parent = con->pending.parent;
+-			while (parent && parent->pending.layout != L_VERT) {
+-				parent = parent->pending.parent;
+-			}
+-			if (parent) {
+-				height->amount = parent->pending.height * height->amount / 100;
+-			} else {
+-				height->amount = con->pending.workspace->height * height->amount / 100;
+-			}
+-			height->unit = MOVEMENT_UNIT_PX;
+-		}
+-		if (height->unit == MOVEMENT_UNIT_PX) {
+-			container_resize_tiled(con, AXIS_VERTICAL,
+-					height->amount - con->pending.height);
+-		}
++	if (error) {
++		return cmd_results_new(CMD_FAILURE, "%s", error);
+ 	}
+-
+ 	return cmd_results_new(CMD_SUCCESS, NULL);
+ }
+ 
+@@ -462,16 +646,18 @@ static struct cmd_results *cmd_resize_se
+ 		}
+ 	}
+ 
+-	// If 0, don't resize that dimension
+ 	struct sway_container *con = config->handler_context.container;
+-	if (width.amount <= 0) {
+-		width.amount = con->pending.width;
+-	}
+-	if (height.amount <= 0) {
+-		height.amount = con->pending.height;
++	if (!con) {
++		return cmd_results_new(CMD_FAILURE, "Cannot resize nothing");
+ 	}
+-
+ 	if (container_is_floating(con)) {
++		// If 0, don't resize that dimension
++		if (width.amount <= 0) {
++			width.amount = con->pending.width;
++		}
++		if (height.amount <= 0) {
++			height.amount = con->pending.height;
++		}
+ 		return resize_set_floating(con, &width, &height);
+ 	}
+ 	return resize_set_tiled(con, &width, &height);
+@@ -535,6 +721,9 @@ static struct cmd_results *cmd_resize_ad
+ 	second_amount.amount *= multiplier;
+ 
+ 	struct sway_container *con = config->handler_context.container;
++	if (!con) {
++		return cmd_results_new(CMD_FAILURE, "Cannot resize nothing");
++	}
+ 	if (container_is_floating(con)) {
+ 		// Floating containers can only resize in px. Choose an amount which
+ 		// uses px, with fallback to an amount that specified no unit.
+@@ -546,6 +735,9 @@ static struct cmd_results *cmd_resize_ad
+ 			return resize_adjust_floating(axis, &first_amount);
+ 		} else if (second_amount.unit == MOVEMENT_UNIT_DEFAULT) {
+ 			return resize_adjust_floating(axis, &second_amount);
++		} else if (container_is_scratchpad_hidden(con)) {
++			return cmd_results_new(CMD_FAILURE,
++					"Cannot resize a hidden scratchpad container by ppt");
+ 		} else {
+ 			return cmd_results_new(CMD_INVALID,
+ 					"Floating containers cannot use ppt measurements");
+@@ -571,11 +763,6 @@ struct cmd_results *cmd_resize(int argc,
+ 		return cmd_results_new(CMD_INVALID,
+ 				"Can't run this command while there's no outputs connected.");
+ 	}
+-	struct sway_container *current = config->handler_context.container;
+-	if (!current) {
+-		return cmd_results_new(CMD_INVALID, "Cannot resize nothing");
+-	}
+-
+ 	struct cmd_results *error;
+ 	if ((error = checkarg(argc, "resize", EXPECTED_AT_LEAST, 2))) {
+ 		return error;
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -751,6 +751,18 @@ static void ipc_json_describe_container(
+ 	if (parent_box.width != 0 && parent_box.height != 0) {
+ 		double percent = ((double)c->pending.width / parent_box.width)
+ 				* ((double)c->pending.height / parent_box.height);
++		// A tiled container in a split reports its share of the parent, as
++		// i3 does: the inner gaps come out of every share alike, so the
++		// share is not its on-screen fraction of the parent. A fullscreen
++		// container keeps reporting what it covers.
++		enum sway_container_layout layout = container_parent_layout(c);
++		bool tiled = !container_is_floating(c) &&
++			c->pending.fullscreen_mode == FULLSCREEN_NONE;
++		if (tiled && layout == L_HORIZ) {
++			percent = c->width_fraction;
++		} else if (tiled && layout == L_VERT) {
++			percent = c->height_fraction;
++		}
+ 		json_object_object_add(object, "percent", json_object_new_double(percent));
+ 	}
+ 
+--- a/sway/sway.5.scd
++++ b/sway/sway.5.scd
+@@ -325,24 +325,80 @@ set|plus|minus|toggle <amount>
+ 	percentage points. If the units are omitted, floating containers are resized
+ 	in px and tiled containers by ppt. _amount_ will default to 10 if omitted.
+ 
++	A tiled resize acts on the participant: the container itself or,
++	climbing from it towards the workspace, the first ancestor that has at
++	least one sibling in a parent split along the axis (horizontally for
++	width, vertically for height). While climbing, a container whose parent is
++	tabbed or stacked is passed over in favour of that tabbed or stacked
++	container; a tabbed or stacked container that is itself focused, for
++	example through *focus parent*, resizes as a whole. When no container
++	qualifies, the resize is refused.
++
++	The participant gains or gives up _amount_, and every one of its siblings
++	gives up or gains an equal share of it: _amount_ divided by the number of
++	siblings, whatever their sizes. Shares are whole pixels; the pixels left
++	over are taken from the largest siblings, or given to the smallest. The
++	order of the containers and the focus do not change. ppt are percentage
++	points of the size of the participant's parent; px are pixels of the
++	participant on screen, its title bar included. Gaps do not change either
++	conversion. A fullscreen container, or one hidden by a fullscreen
++	container, resizes in the tiled layout it returns to when fullscreen ends.
++
++	A tiled resize is refused if it would leave the participant or any of its
++	siblings with less than 1 px of window along the axis: a window keeps 1
++	pixel below its title bar, while a split, tabbed or stacked container
++	counts its whole size. Containers nested inside them are not measured and
++	shrink along with their parent. A refused resize changes nothing and
++	replies with a failure. Growing or shrinking by 0 changes nothing and
++	succeeds.
++
++	When criteria match several containers, they are resized one after the
++	other in the order they were created, each on the layout left by the ones
++	before. The first refused resize stops the command: it and the later
++	matches keep their size, the earlier ones keep their new size, and the
++	command replies with a failure. Focus does not move.
++
++	Directional resizes (*resize* shrink|grow up|down|left|right) still take
++	space only from the neighbour on that side.
++
+ *resize* set height <height> [px|ppt]
+ 	Sets the height of the container to _height_, specified in pixels or
+ 	percentage points. If the units are omitted, floating containers are
+ 	resized in px and tiled containers by ppt. If _height_ is 0, the container
+ 	will not be resized.
+ 
++	For a tiled container, the height of the participant chosen as for
++	*resize* grow height is set: ppt as its share of the height of its parent,
++	gaps between the children taken out of every share alike, and px as its
++	height on screen, title bar included. The difference is taken from, or
++	given to, every sibling in equal shares, under the same 1 px rule and
++	criteria order as *resize* grow.
++
+ *resize* set [width] <width> [px|ppt]
+ 	Sets the width of the container to _width_, specified in pixels or
+ 	percentage points. If the units are omitted, floating containers are
+ 	resized in px and tiled containers by ppt. If _width_ is 0, the container
+ 	will not be resized.
+ 
++	For a tiled container, the width of the participant chosen as for
++	*resize* grow width is set: ppt as its share of the width of its parent,
++	gaps between the children taken out of every share alike, and px as its
++	width on screen. The difference is taken from, or given to, every sibling
++	in equal shares, under the same 1 px rule and criteria order as *resize*
++	grow.
++
+ *resize* set [width] <width> [px|ppt] [height] <height> [px|ppt]
+ 	Sets the width and height of the container to _width_ and _height_,
+ 	specified in pixels or percentage points. If the units are omitted,
+ 	floating containers are resized in px and tiled containers by ppt. If
+ 	_width_ or _height_ is 0, the container will not be resized on that axis.
+ 
++	For a tiled container each axis is converted by its own unit and set as
++	above, independently: when one axis is refused, the other is still
++	applied, and the command replies with a failure. Setting the size the
++	participant already has succeeds. A width of 100 ppt with siblings
++	present is always refused, since it would leave them no pixel.
++
+ *scratchpad* show
+ 	Shows a window from the scratchpad. Repeatedly using this command will
+ 	cycle through the windows in the scratchpad.
+--- a/sway/tree/arrange.c
++++ b/sway/tree/arrange.c
+@@ -88,11 +88,9 @@ static void apply_horiz_layout(list_t *c
+ 			child->pending.width = parent->x + parent->width - child->pending.x;
+ 		}
+ 
+-		// Arbitrary lower bound for window size
+-		if (child->pending.width < 10 || child->pending.height < 10) {
+-			child->pending.width = 0;
+-			child->pending.height = 0;
+-		}
++		// A tiled resize may leave a container only a few pixels, as in i3
++		child->pending.width = fmax(child->pending.width, 0);
++		child->pending.height = fmax(child->pending.height, 0);
+ 		child_x += child->pending.width + inner_gap;
+ 	}
+ }
+@@ -173,11 +171,9 @@ static void apply_vert_layout(list_t *ch
+ 			child->pending.height = parent->y + parent->height - child->pending.y;
+ 		}
+ 
+-		// Arbitrary lower bound for window size
+-		if (child->pending.width < 10 || child->pending.height < 10) {
+-			child->pending.width = 0;
+-			child->pending.height = 0;
+-		}
++		// A tiled resize may leave a container only a few pixels, as in i3
++		child->pending.width = fmax(child->pending.width, 0);
++		child->pending.height = fmax(child->pending.height, 0);
+ 		child_y += child->pending.height + inner_gap;
+ 	}
+ }
+@@ -326,6 +322,15 @@ void arrange_workspace(struct sway_works
+ 	}
+ }
+ 
++void arrange_workspace_tiling_layout(struct sway_workspace *workspace) {
++	if (config->reloading || !workspace->output) {
++		return;
++	}
++	struct wlr_box box;
++	workspace_get_box(workspace, &box);
++	arrange_children(workspace->tiling, workspace->layout, &box);
++}
++
+ void arrange_output(struct sway_output *output) {
+ 	if (config->reloading) {
+ 		return;
