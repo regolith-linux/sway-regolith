@@ -1,0 +1,859 @@
+Description: Keep a launch's windows on its workspace while it starts up, like i3
+ Sway only placed the first window of an exec launch on the workspace the
+ command ran from. Later windows (a main window after a splash screen, a
+ second window, windows of helper processes) opened on whatever workspace
+ was focused by then, and so did the first window of a program that took
+ more than 30 s to appear. i3 keeps every window of a launch on its
+ workspace until 30 s after the program has started and at most 90 s.
+ .
+ With this patch a launch lives until 30 s after its first window has been
+ mapped, and at most 90 s. Its windows are those of the launched process
+ and its descendants, windows presenting its activation token (again and
+ again, from any process), X11 windows with its startup ID directly or
+ through their client leader, and further windows of any process that has
+ already opened one of them, which also covers programs started by an
+ external launcher. Moving one of its windows to another workspace or
+ output, or to the scratchpad, ends the launch, even when the window is
+ moved back in the same command; moving the whole workspace doesn't.
+ assign rules keep precedence. Parent pids of processes whose name holds
+ spaces or parentheses are now read correctly.
+ .
+ The three commits of the upstream branch, applied to 1.11 with only the
+ context changed.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Origin: https://github.com/cfsmp3/sway-regolith/compare/master...ubuntu/launch-workspace-like-i3 (commits e2f4c78d, 595d36a1, 97900bca)
+Bug: https://github.com/swaywm/sway/issues/3234
+Forwarded: no
+Applied-Upstream: no
+Last-Update: 2026-11-29
+---
+--- a/include/sway/desktop/launcher.h
++++ b/include/sway/desktop/launcher.h
+@@ -5,16 +5,39 @@
+ #include <wayland-server-core.h>
+ #include "sway/input/seat.h"
+ 
++/**
++ * How long a launch context lives after it was created, at most.
++ */
++#define LAUNCHER_CTX_TIMEOUT_MS 90000
++
++/**
++ * How long a launch context lives after its first window has been mapped.
++ */
++#define LAUNCHER_CTX_MAPPED_TIMEOUT_MS 30000
++
++struct sway_container;
++struct sway_view;
++
+ struct launcher_ctx {
+ 	pid_t pid;
+ 	char *fallback_name;
+ 	struct wlr_xdg_activation_token_v1 *token;
+ 	struct wl_listener token_destroy;
++	char *token_name;
+ 	struct sway_seat *seat;
+ 	struct wl_listener seat_destroy;
+ 
+ 	bool activated;
+ 	bool had_focused_surface;
++	bool mapped; // at least one window of this launch has been mapped
++
++	uint32_t created_msec;
++	struct wl_event_source *timer;
++
++	// Processes which have mapped a window for this launch
++	struct wl_array pids; // pid_t
++
++	struct wl_list views; // sway_view::launcher_link
+ 
+ 	struct sway_node *node;
+ 	struct wl_listener node_destroy;
+@@ -24,9 +47,28 @@ struct launcher_ctx {
+ 
+ struct launcher_ctx *launcher_ctx_find_pid(pid_t pid);
+ 
++struct launcher_ctx *launcher_ctx_find_token(const char *token_name);
++
+ struct sway_workspace *launcher_ctx_get_workspace(struct launcher_ctx *ctx);
+ 
+-void launcher_ctx_consume(struct launcher_ctx *ctx);
++/**
++ * Called when a view that belongs to the launch has been placed on a
++ * workspace.
++ */
++void launcher_ctx_handle_map(struct launcher_ctx *ctx, struct sway_view *view);
++
++/**
++ * Returns true if the activation token of this context can still be used to
++ * activate an already mapped view.
++ */
++bool launcher_ctx_can_activate(struct launcher_ctx *ctx);
++
++/**
++ * Called when the container has been attached to a workspace or sent to the
++ * scratchpad. Ends the launch of every view in it which has left the workspace
++ * it was placed on.
++ */
++void launcher_ctx_handle_reparent(struct sway_container *con);
+ 
+ void launcher_ctx_destroy(struct launcher_ctx *ctx);
+ 
+--- a/include/sway/tree/view.h
++++ b/include/sway/tree/view.h
+@@ -75,6 +75,9 @@ struct sway_view {
+ 
+ 	pid_t pid;
+ 	struct launcher_ctx *ctx;
++	struct wl_list launcher_link; // launcher_ctx::views
++	// The workspace the view was placed on while its launch is live
++	struct sway_workspace *launcher_workspace;
+ 
+ 	// The size the view would want to be if it weren't tiled.
+ 	// Used when changing a view from tiled to floating.
+--- a/include/sway/xwayland.h
++++ b/include/sway/xwayland.h
+@@ -16,6 +16,8 @@ enum atom_name {
+ 	NET_WM_WINDOW_TYPE_TOOLTIP,
+ 	NET_WM_WINDOW_TYPE_NOTIFICATION,
+ 	NET_WM_STATE_MODAL,
++	NET_STARTUP_ID,
++	WM_CLIENT_LEADER,
+ 	ATOM_LAST,
+ };
+ 
+--- a/sway/desktop/launcher.c
++++ b/sway/desktop/launcher.c
+@@ -1,5 +1,6 @@
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ #include <wlr/types/wlr_xdg_activation_v1.h>
+ #include "sway/input/seat.h"
+ #include "sway/output.h"
+@@ -9,33 +10,40 @@
+ #include "sway/tree/container.h"
+ #include "sway/tree/workspace.h"
+ #include "sway/tree/root.h"
++#include "sway/tree/view.h"
+ #include "log.h"
+ 
++static uint32_t get_current_time_msec(void) {
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
+ /**
+  * Get the pid of a parent process given the pid of a child process.
+  *
+  * Returns the parent pid or NULL if the parent pid cannot be determined.
+  */
+ static pid_t get_parent_pid(pid_t child) {
+-	pid_t parent = -1;
++	int parent = -1;
+ 	char file_name[100];
+-	char *buffer = NULL;
+-	const char *sep = " ";
++	char buffer[1024];
+ 	FILE *stat = NULL;
+-	size_t buf_size = 0;
+ 
+ 	snprintf(file_name, sizeof(file_name), "/proc/%d/stat", child);
+ 
+ 	if ((stat = fopen(file_name, "r"))) {
+-		if (getline(&buffer, &buf_size, stat) != -1) {
+-			strtok(buffer, sep); // pid
+-			strtok(NULL, sep);   // executable name
+-			strtok(NULL, sep);   // state
+-			char *token = strtok(NULL, sep);   // parent pid
+-			parent = strtol(token, NULL, 10);
+-		}
+-		free(buffer);
++		size_t len = fread(buffer, 1, sizeof(buffer) - 1, stat);
++		buffer[len] = '\0';
+ 		fclose(stat);
++
++		// The executable name is enclosed in parentheses and may contain
++		// spaces and parentheses itself: the state and the parent pid follow
++		// the last closing parenthesis
++		char *fields = strrchr(buffer, ')');
++		if (!fields || sscanf(fields + 1, " %*c %d", &parent) != 1) {
++			parent = -1;
++		}
+ 	}
+ 
+ 	if (parent) {
+@@ -45,60 +53,79 @@ static pid_t get_parent_pid(pid_t child) {
+ 	return -1;
+ }
+ 
+-void launcher_ctx_consume(struct launcher_ctx *ctx) {
+-	// The view is now responsible for destroying this ctx
+-	wl_list_remove(&ctx->token_destroy.link);
+-	wl_list_init(&ctx->token_destroy.link);
+-
+-	if (!ctx->activated) {
+-		// An unactivated token hasn't been destroyed yet
+-		wlr_xdg_activation_token_v1_destroy(ctx->token);
+-	}
+-	ctx->token = NULL;
+-
+-	// Prevent additional matches
+-	wl_list_remove(&ctx->link);
+-	wl_list_init(&ctx->link);
+-}
+-
+ void launcher_ctx_destroy(struct launcher_ctx *ctx) {
+ 	if (ctx == NULL) {
+ 		return;
+ 	}
++	struct sway_view *view, *tmp_view;
++	wl_list_for_each_safe(view, tmp_view, &ctx->views, launcher_link) {
++		view_assign_ctx(view, NULL);
++	}
+ 	wl_list_remove(&ctx->node_destroy.link);
+ 	wl_list_remove(&ctx->token_destroy.link);
+ 	if (ctx->seat) {
+ 		wl_list_remove(&ctx->seat_destroy.link);
+ 	}
+ 	wl_list_remove(&ctx->link);
++	wl_event_source_remove(ctx->timer);
+ 	wlr_xdg_activation_token_v1_destroy(ctx->token);
++	wl_array_release(&ctx->pids);
++	free(ctx->token_name);
+ 	free(ctx->fallback_name);
+ 	free(ctx);
+ }
+ 
++static bool ctx_has_pid(struct launcher_ctx *ctx, pid_t pid) {
++	pid_t *ctx_pid;
++	wl_array_for_each(ctx_pid, &ctx->pids) {
++		if (*ctx_pid == pid) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ struct launcher_ctx *launcher_ctx_find_pid(pid_t pid) {
+-	if (wl_list_empty(&server.pending_launcher_ctxs)) {
++	if (pid <= 0 || wl_list_empty(&server.pending_launcher_ctxs)) {
+ 		return NULL;
+ 	}
+ 
+-	struct launcher_ctx *ctx = NULL;
+ 	sway_log(SWAY_DEBUG, "Looking up workspace for pid %d", pid);
+ 
++	// The closest process among the pid and its ancestors which is known to
++	// a launch: the launched process, or a process which has already mapped a
++	// window for it
++	struct launcher_ctx *ctx = NULL;
+ 	do {
+-		struct launcher_ctx *_ctx = NULL;
+-		wl_list_for_each(_ctx, &server.pending_launcher_ctxs, link) {
+-			if (pid == _ctx->pid) {
+-				ctx = _ctx;
++		wl_list_for_each(ctx, &server.pending_launcher_ctxs, link) {
++			if (pid == ctx->pid || ctx_has_pid(ctx, pid)) {
+ 				sway_log(SWAY_DEBUG,
+ 					"found %s match for pid %d: %s",
+ 					node_type_to_str(ctx->node->type), pid, node_get_name(ctx->node));
+-				break;
++				return ctx;
+ 			}
+ 		}
+ 		pid = get_parent_pid(pid);
+ 	} while (pid > 1);
+ 
+-	return ctx;
++	return NULL;
++}
++
++struct launcher_ctx *launcher_ctx_find_token(const char *token_name) {
++	struct launcher_ctx *ctx;
++	wl_list_for_each(ctx, &server.pending_launcher_ctxs, link) {
++		if (strcmp(ctx->token_name, token_name) == 0) {
++			return ctx;
++		}
++	}
++	return NULL;
++}
++
++static void ctx_set_workspace(struct launcher_ctx *ctx,
++		struct sway_workspace *ws) {
++	wl_list_remove(&ctx->node_destroy.link);
++	ctx->node = &ws->node;
++	wl_signal_add(&ctx->node->events.destroy, &ctx->node_destroy);
+ }
+ 
+ struct sway_workspace *launcher_ctx_get_workspace(
+@@ -132,13 +159,100 @@ struct sway_workspace *launcher_ctx_get_workspace(
+ 		}
+ 		break;
+ 	case N_ROOT:
+-		ws = workspace_create(NULL, ctx->fallback_name);
++		ws = workspace_by_name(ctx->fallback_name);
++		if (!ws) {
++			ws = workspace_create(NULL, ctx->fallback_name);
++		}
+ 		break;
+ 	}
+ 
++	// Follow the (re)created workspace for the rest of the launch
++	if (ws && ctx->node != &ws->node) {
++		ctx_set_workspace(ctx, ws);
++	}
++
+ 	return ws;
+ }
+ 
++static int ctx_handle_timeout(void *data) {
++	struct launcher_ctx *ctx = data;
++	sway_log(SWAY_DEBUG, "Launch context for pid %d has expired", ctx->pid);
++	launcher_ctx_destroy(ctx);
++	return 0;
++}
++
++void launcher_ctx_handle_map(struct launcher_ctx *ctx, struct sway_view *view) {
++	view->launcher_workspace = view->container->pending.workspace;
++
++	// Later windows of the same process belong to the launch, even if the
++	// process was not started by sway
++	if (view->pid > 0 && view->pid != ctx->pid && !ctx_has_pid(ctx, view->pid)) {
++		pid_t *pid = wl_array_add(&ctx->pids, sizeof(*pid));
++		if (pid) {
++			*pid = view->pid;
++		}
++	}
++
++	if (ctx->mapped) {
++		return;
++	}
++	ctx->mapped = true;
++
++	// The launch ends some time after its first window has been mapped, but
++	// no later than its maximum lifetime
++	uint32_t elapsed = get_current_time_msec() - ctx->created_msec;
++	uint32_t timeout = 0;
++	if (elapsed < LAUNCHER_CTX_TIMEOUT_MS) {
++		timeout = LAUNCHER_CTX_TIMEOUT_MS - elapsed;
++	}
++	if (timeout > LAUNCHER_CTX_MAPPED_TIMEOUT_MS) {
++		timeout = LAUNCHER_CTX_MAPPED_TIMEOUT_MS;
++	}
++	// A timeout of 0 would disarm the timer
++	wl_event_source_timer_update(ctx->timer, timeout > 0 ? timeout : 1);
++}
++
++bool launcher_ctx_can_activate(struct launcher_ctx *ctx) {
++	// Tokens could not be used for activation once they had been used, once
++	// a window of the launch had been mapped, or after the usual token timeout
++	return !ctx->activated && !ctx->mapped &&
++		get_current_time_msec() - ctx->created_msec <
++		LAUNCHER_CTX_MAPPED_TIMEOUT_MS;
++}
++
++static void check_view_moved(struct sway_container *con, void *data) {
++	bool scratchpad = *(bool *)data;
++	struct sway_view *view = con->view;
++	if (!view || !view->ctx || !view->launcher_workspace) {
++		return;
++	}
++	struct sway_workspace *ws = con->pending.workspace;
++	if (!scratchpad && (!ws || ws == view->launcher_workspace)) {
++		// Still on its workspace, or only detached for a moment while the
++		// tree is being rearranged
++		return;
++	}
++	sway_log(SWAY_DEBUG, "Ending launch context for pid %d: one of its "
++		"windows has left its workspace", view->ctx->pid);
++	launcher_ctx_destroy(view->ctx);
++}
++
++void launcher_ctx_handle_reparent(struct sway_container *con) {
++	if (wl_list_empty(&server.pending_launcher_ctxs)) {
++		return;
++	}
++	struct sway_container *toplevel = con;
++	while (toplevel->pending.parent) {
++		toplevel = toplevel->pending.parent;
++	}
++	bool scratchpad = toplevel->scratchpad;
++
++	// A window that leaves its workspace ends its launch right away, even if
++	// it is moved back afterwards
++	check_view_moved(con, &scratchpad);
++	container_for_each_child(con, check_view_moved, &scratchpad);
++}
++
+ static void ctx_handle_node_destroy(struct wl_listener *listener, void *data) {
+ 	struct launcher_ctx *ctx = wl_container_of(listener, ctx, node_destroy);
+ 	switch (ctx->node->type) {
+@@ -177,8 +291,25 @@ static void ctx_handle_node_destroy(struct wl_listener *listener, void *data) {
+ 
+ static void token_handle_destroy(struct wl_listener *listener, void *data) {
+ 	struct launcher_ctx *ctx = wl_container_of(listener, ctx, token_destroy);
++	wl_list_remove(&ctx->token_destroy.link);
++	wl_list_init(&ctx->token_destroy.link);
+ 	ctx->token = NULL;
+-	launcher_ctx_destroy(ctx);
++	if (!ctx->activated) {
++		launcher_ctx_destroy(ctx);
++		return;
++	}
++
++	// wlroots destroys a token once it has been used. Add it again while the
++	// launch is live, so that every window presenting it belongs to the launch.
++	struct wlr_xdg_activation_token_v1 *token =
++		wlr_xdg_activation_v1_add_token(server.xdg_activation_v1,
++			ctx->token_name);
++	if (token == NULL) {
++		return;
++	}
++	ctx->token = token;
++	token->data = ctx;
++	wl_signal_add(&token->events.destroy, &ctx->token_destroy);
+ }
+ 
+ struct launcher_ctx *launcher_ctx_create(struct wlr_xdg_activation_token_v1 *token,
+@@ -213,9 +344,21 @@ struct launcher_ctx *launcher_ctx_create(struct wlr_xdg_activation_token_v1 *tok
+ 		return NULL;
+ 	}
+ 
++	ctx->timer = wl_event_loop_add_timer(server.wl_event_loop,
++		ctx_handle_timeout, ctx);
++	if (!ctx->timer) {
++		free(ctx);
++		return NULL;
++	}
++	wl_event_source_timer_update(ctx->timer, LAUNCHER_CTX_TIMEOUT_MS);
++	ctx->created_msec = get_current_time_msec();
++
+ 	ctx->fallback_name = strdup(fallback_name);
+ 	ctx->token = token;
++	ctx->token_name = strdup(wlr_xdg_activation_token_v1_get_name(token));
+ 	ctx->node = node;
++	wl_array_init(&ctx->pids);
++	wl_list_init(&ctx->views);
+ 	// Having surface set means that the focus check in wlroots has passed
+ 	ctx->had_focused_surface = token->surface != NULL;
+ 
+@@ -263,6 +406,5 @@ struct launcher_ctx *launcher_ctx_create_internal(void) {
+ }
+ 
+ const char *launcher_ctx_get_token_name(struct launcher_ctx *ctx) {
+-	const char *token = wlr_xdg_activation_token_v1_get_name(ctx->token);
+-	return token;
++	return ctx->token_name;
+ }
+--- a/sway/desktop/xwayland.c
++++ b/sway/desktop/xwayland.c
+@@ -1,14 +1,15 @@
+ #include <float.h>
+ #include <stdbool.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <wayland-server-core.h>
+ #include <wlr/types/wlr_output_layout.h>
+ #include <wlr/types/wlr_output.h>
+-#include <wlr/types/wlr_xdg_activation_v1.h>
+ #include <wlr/types/wlr_scene.h>
+ #include <wlr/xwayland.h>
+ #include <xcb/xcb_icccm.h>
+ #include "log.h"
++#include "sway/desktop/launcher.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/input-manager.h"
+@@ -33,6 +34,8 @@ static const char *atom_map[ATOM_LAST] = {
+ 	[NET_WM_WINDOW_TYPE_TOOLTIP] = "_NET_WM_WINDOW_TYPE_TOOLTIP",
+ 	[NET_WM_WINDOW_TYPE_NOTIFICATION] = "_NET_WM_WINDOW_TYPE_NOTIFICATION",
+ 	[NET_WM_STATE_MODAL] = "_NET_WM_STATE_MODAL",
++	[NET_STARTUP_ID] = "_NET_STARTUP_ID",
++	[WM_CLIENT_LEADER] = "WM_CLIENT_LEADER",
+ };
+ 
+ static void unmanaged_handle_request_configure(struct wl_listener *listener,
+@@ -511,6 +514,53 @@ static void handle_surface_tree_destroy(struct wl_listener *listener, void *data
+ 	xwayland_view->surface_tree = NULL;
+ }
+ 
++/**
++ * Returns the startup notification id of the client leader of the window, or
++ * NULL. The leader is usually an unmapped window, which wlroots does not track
++ * the properties of, so they are read directly.
++ */
++static char *get_leader_startup_id(struct wlr_xwayland_surface *xsurface) {
++	struct sway_xwayland *xwayland = &server.xwayland;
++	xcb_connection_t *xcb_conn =
++		wlr_xwayland_get_xwm_connection(xwayland->wlr_xwayland);
++	if (xcb_conn == NULL || xwayland->atoms[WM_CLIENT_LEADER] == XCB_ATOM_NONE ||
++			xwayland->atoms[NET_STARTUP_ID] == XCB_ATOM_NONE) {
++		return NULL;
++	}
++
++	xcb_get_property_cookie_t cookie = xcb_get_property(xcb_conn, 0,
++		xsurface->window_id, xwayland->atoms[WM_CLIENT_LEADER],
++		XCB_ATOM_WINDOW, 0, 1);
++	xcb_get_property_reply_t *reply =
++		xcb_get_property_reply(xcb_conn, cookie, NULL);
++	if (reply == NULL) {
++		return NULL;
++	}
++	xcb_window_t leader = XCB_WINDOW_NONE;
++	if (reply->type == XCB_ATOM_WINDOW && reply->format == 32 &&
++			xcb_get_property_value_length(reply) >= (int)sizeof(leader)) {
++		leader = *(xcb_window_t *)xcb_get_property_value(reply);
++	}
++	free(reply);
++	if (leader == XCB_WINDOW_NONE || leader == xsurface->window_id) {
++		return NULL;
++	}
++
++	cookie = xcb_get_property(xcb_conn, 0, leader,
++		xwayland->atoms[NET_STARTUP_ID], XCB_ATOM_ANY, 0, 2048);
++	reply = xcb_get_property_reply(xcb_conn, cookie, NULL);
++	if (reply == NULL) {
++		return NULL;
++	}
++	char *startup_id = NULL;
++	int len = xcb_get_property_value_length(reply);
++	if (reply->format == 8 && len > 0) {
++		startup_id = strndup(xcb_get_property_value(reply), len);
++	}
++	free(reply);
++	return startup_id;
++}
++
+ static void handle_map(struct wl_listener *listener, void *data) {
+ 	struct sway_xwayland_view *xwayland_view =
+ 		wl_container_of(listener, xwayland_view, map);
+@@ -520,6 +570,20 @@ static void handle_map(struct wl_listener *listener, void *data) {
+ 	view->natural_width = xsurface->width;
+ 	view->natural_height = xsurface->height;
+ 
++	if (view->ctx == NULL && xsurface->startup_id == NULL &&
++			!wl_list_empty(&server.pending_launcher_ctxs)) {
++		// A window without a startup id of its own belongs to the launch
++		// of the startup id of its client leader
++		char *startup_id = get_leader_startup_id(xsurface);
++		if (startup_id) {
++			struct launcher_ctx *ctx = launcher_ctx_find_token(startup_id);
++			if (ctx) {
++				view_assign_ctx(view, ctx);
++			}
++			free(startup_id);
++		}
++	}
++
+ 	// Wire up the commit listener here, because xwayland map/unmap can change
+ 	// the underlying wlr_surface
+ 	wl_signal_add(&xsurface->surface->events.commit, &xwayland_view->commit);
+@@ -715,18 +779,14 @@ static void handle_set_startup_id(struct wl_listener *listener, void *data) {
+ 	if (xsurface->startup_id == NULL) {
+ 		return;
+ 	}
+-
+-	struct wlr_xdg_activation_token_v1 *token =
+-		wlr_xdg_activation_v1_find_token(
+-				server.xdg_activation_v1, xsurface->startup_id);
+-	if (token == NULL) {
+-		// Tried to activate with an unknown or expired token
++	if (xsurface->surface && xsurface->surface->mapped) {
++		// The startup id only places windows when they are mapped
+ 		return;
+ 	}
+ 
+-	struct launcher_ctx *ctx = token->data;
+-	if (token->data == NULL) {
+-		// TODO: support external launchers in X
++	struct launcher_ctx *ctx = launcher_ctx_find_token(xsurface->startup_id);
++	if (ctx == NULL) {
++		// Tried to activate with an unknown or expired token
+ 		return;
+ 	}
+ 	view_assign_ctx(view, ctx);
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -54,6 +54,7 @@
+ #include "log.h"
+ #include "sway/config.h"
+ #include "sway/desktop/idle_inhibit_v1.h"
++#include "sway/desktop/launcher.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/output.h"
+ #include "sway/server.h"
+@@ -408,6 +409,8 @@ bool server_init(struct sway_server *server) {
+ 	wlr_xdg_foreign_v2_create(server->wl_display, foreign_registry);
+ 
+ 	server->xdg_activation_v1 = wlr_xdg_activation_v1_create(server->wl_display);
++	// Launch contexts end earlier when their program has mapped a window
++	server->xdg_activation_v1->token_timeout_msec = LAUNCHER_CTX_TIMEOUT_MS;
+ 	server->xdg_activation_v1_request_activate.notify =
+ 		xdg_activation_v1_handle_request_activate;
+ 	wl_signal_add(&server->xdg_activation_v1->events.request_activate,
+@@ -468,6 +471,11 @@ bool server_init(struct sway_server *server) {
+ }
+ 
+ void server_fini(struct sway_server *server) {
++	struct launcher_ctx *ctx, *ctx_tmp;
++	wl_list_for_each_safe(ctx, ctx_tmp, &server->pending_launcher_ctxs, link) {
++		launcher_ctx_destroy(ctx);
++	}
++
+ 	// remove listeners
+ 	wl_list_remove(&server->renderer_lost.link);
+ 	wl_list_remove(&server->new_output.link);
+--- a/sway/sway.5.scd
++++ b/sway/sway.5.scd
+@@ -716,6 +716,20 @@ The default colors are:
+ *exec* <shell command>
+ 	Executes _shell command_ with sh.
+ 
++	While the program starts up, the windows it opens are placed on the
++	workspace that was focused when the command ran, as in i3. This covers
++	windows of the started process and of the processes it spawns, windows
++	presenting its activation token or, for X11 windows, its startup
++	notification ID (directly or through their client leader), and further
++	windows of any process that has already opened one of them. It lasts
++	until 30 seconds after the first window has been mapped, and at most 90
++	seconds after the command ran. Moving one of these windows to another
++	workspace or output, or to the scratchpad, ends it at once. _assign_ rules
++	take precedence, and a request to be mapped fullscreen on a particular
++	output doesn't override the workspace. Programs that another client starts
++	with an activation token, such as an application launcher, are placed in
++	the same way, on the workspace that was focused when the token was issued.
++
+ *exec_always* <shell command>
+ 	Like *exec*, but the shell command will be executed _again_ after *reload*.
+ 
+--- a/sway/tree/container.c
++++ b/sway/tree/container.c
+@@ -9,6 +9,7 @@
+ #include <wlr/types/wlr_subcompositor.h>
+ #include "linux-dmabuf-unstable-v1-protocol.h"
+ #include "sway/config.h"
++#include "sway/desktop/launcher.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/input/seat.h"
+@@ -1468,6 +1469,7 @@ void container_insert_child(struct sway_container *parent,
+ 	child->pending.workspace = parent->pending.workspace;
+ 	container_for_each_child(child, set_workspace, NULL);
+ 	container_handle_fullscreen_reparent(child);
++	launcher_ctx_handle_reparent(child);
+ 	container_update_representation(parent);
+ }
+ 
+@@ -1483,6 +1485,7 @@ void container_add_sibling(struct sway_container *fixed,
+ 	active->pending.workspace = fixed->pending.workspace;
+ 	container_for_each_child(active, set_workspace, NULL);
+ 	container_handle_fullscreen_reparent(active);
++	launcher_ctx_handle_reparent(active);
+ 	container_update_representation(active);
+ }
+ 
+@@ -1496,6 +1499,7 @@ void container_add_child(struct sway_container *parent,
+ 	child->pending.workspace = parent->pending.workspace;
+ 	container_for_each_child(child, set_workspace, NULL);
+ 	container_handle_fullscreen_reparent(child);
++	launcher_ctx_handle_reparent(child);
+ 	container_update_representation(parent);
+ 	node_set_dirty(&child->node);
+ 	node_set_dirty(&parent->node);
+--- a/sway/tree/root.c
++++ b/sway/tree/root.c
+@@ -4,6 +4,7 @@
+ #include <wlr/types/wlr_output_layout.h>
+ #include <wlr/types/wlr_scene.h>
+ #include <wlr/util/transform.h>
++#include "sway/desktop/launcher.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/seat.h"
+ #include "sway/ipc-server.h"
+@@ -124,6 +125,7 @@ void root_scratchpad_add_container(struct sway_container *con, struct sway_works
+ 	if (ws) {
+ 		workspace_add_floating(ws, con);
+ 	}
++	launcher_ctx_handle_reparent(con);
+ 
+ 	if (!ws) {
+ 		struct sway_seat *seat = input_manager_current_seat();
+@@ -225,6 +227,7 @@ void root_scratchpad_hide(struct sway_container *con) {
+ 	disable_fullscreen(con, NULL);
+ 	container_for_each_child(con, disable_fullscreen, NULL);
+ 	container_detach(con);
++	launcher_ctx_handle_reparent(con);
+ 	arrange_workspace(ws);
+ 	if (&con->node == focus || node_has_ancestor(focus, &con->node)) {
+ 		seat_set_focus(seat, seat_get_focus_inactive(seat, &ws->node));
+--- a/sway/tree/view.c
++++ b/sway/tree/view.c
+@@ -60,6 +60,7 @@ bool view_init(struct sway_view *view, enum sway_view_type type,
+ 	view->allow_request_urgent = true;
+ 	view->shortcuts_inhibit = SHORTCUTS_INHIBIT_DEFAULT;
+ 	view->tearing_mode = TEARING_WINDOW_HINT;
++	wl_list_init(&view->launcher_link);
+ 	wl_signal_init(&view->events.unmap);
+ 	return true;
+ }
+@@ -552,16 +553,16 @@ static void view_populate_pid(struct sway_view *view) {
+ 
+ void view_assign_ctx(struct sway_view *view, struct launcher_ctx *ctx) {
+ 	if (view->ctx) {
+-		// This ctx has been replaced
+-		launcher_ctx_destroy(view->ctx);
++		wl_list_remove(&view->launcher_link);
++		wl_list_init(&view->launcher_link);
++		view->launcher_workspace = NULL;
+ 		view->ctx = NULL;
+ 	}
+ 	if (ctx == NULL) {
+ 		return;
+ 	}
+-	launcher_ctx_consume(ctx);
+-
+ 	view->ctx = ctx;
++	wl_list_insert(&ctx->views, &view->launcher_link);
+ }
+ 
+ static struct sway_workspace *select_workspace(struct sway_view *view) {
+@@ -599,14 +600,12 @@ static struct sway_workspace *select_workspace(struct sway_view *view) {
+ 	}
+ 	list_free(criterias);
+ 	if (ws) {
+-		view_assign_ctx(view, NULL);
+ 		return ws;
+ 	}
+ 
+-	// Check if there's a PID mapping
++	// Check if the view belongs to a live launch
+ 	ws = view->ctx ? launcher_ctx_get_workspace(view->ctx) : NULL;
+ 	if (ws) {
+-		view_assign_ctx(view, NULL);
+ 		return ws;
+ 	}
+ 
+@@ -766,9 +765,11 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+ 
+ 	// If there is a request to be opened fullscreen on a specific output, try
+ 	// to honor that request. Otherwise, fallback to assigns, pid mappings,
+-	// focused workspace, etc
++	// focused workspace, etc. A view of a live launch opens on the launch
++	// workspace (or where it is assigned) instead: the requested output is
++	// only a preference.
+ 	struct sway_workspace *ws = NULL;
+-	if (fullscreen_output && fullscreen_output->data) {
++	if (fullscreen_output && fullscreen_output->data && !view->ctx) {
+ 		struct sway_output *output = fullscreen_output->data;
+ 		ws = output_get_active_workspace(output);
+ 	}
+@@ -837,6 +838,9 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+ 	} else if (ws) {
+ 		container = workspace_add_tiling(ws, container);
+ 	}
++	if (view->ctx && view->container->pending.workspace) {
++		launcher_ctx_handle_map(view->ctx, view);
++	}
+ 	ipc_event_window(view->container, "new");
+ 
+ 	if (decoration) {
+@@ -910,6 +914,7 @@ void view_unmap(struct sway_view *view) {
+ 	wl_signal_emit_mutable(&view->events.unmap, view);
+ 
+ 	view->executed_criteria->length = 0;
++	view->launcher_workspace = NULL;
+ 
+ 	if (view->urgent_timer) {
+ 		wl_event_source_remove(view->urgent_timer);
+--- a/sway/tree/workspace.c
++++ b/sway/tree/workspace.c
+@@ -5,6 +5,7 @@
+ #include <stdio.h>
+ #include <strings.h>
+ #include "stringop.h"
++#include "sway/desktop/launcher.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/seat.h"
+@@ -742,6 +743,7 @@ static void workspace_attach_tiling(struct sway_workspace *ws,
+ 	con->pending.workspace = ws;
+ 	container_for_each_child(con, set_workspace, NULL);
+ 	container_handle_fullscreen_reparent(con);
++	launcher_ctx_handle_reparent(con);
+ 	workspace_update_representation(ws);
+ 	node_set_dirty(&ws->node);
+ 	node_set_dirty(&con->node);
+@@ -804,6 +806,7 @@ struct sway_container *workspace_add_tiling(struct sway_workspace *workspace,
+ 	con->pending.workspace = workspace;
+ 	container_for_each_child(con, set_workspace, NULL);
+ 	container_handle_fullscreen_reparent(con);
++	launcher_ctx_handle_reparent(con);
+ 	workspace_update_representation(workspace);
+ 	node_set_dirty(&workspace->node);
+ 	node_set_dirty(&con->node);
+@@ -819,6 +822,7 @@ void workspace_add_floating(struct sway_workspace *workspace,
+ 	con->pending.workspace = workspace;
+ 	container_for_each_child(con, set_workspace, NULL);
+ 	container_handle_fullscreen_reparent(con);
++	launcher_ctx_handle_reparent(con);
+ 	node_set_dirty(&workspace->node);
+ 	node_set_dirty(&con->node);
+ }
+@@ -829,6 +833,7 @@ void workspace_insert_tiling_direct(struct sway_workspace *workspace,
+ 	con->pending.workspace = workspace;
+ 	container_for_each_child(con, set_workspace, NULL);
+ 	container_handle_fullscreen_reparent(con);
++	launcher_ctx_handle_reparent(con);
+ 	workspace_update_representation(workspace);
+ 	node_set_dirty(&workspace->node);
+ 	node_set_dirty(&con->node);
+--- a/sway/xdg_activation_v1.c
++++ b/sway/xdg_activation_v1.c
+@@ -8,6 +8,16 @@ void xdg_activation_v1_handle_request_activate(struct wl_listener *listener,
+ 		void *data) {
+ 	const struct wlr_xdg_activation_v1_request_activate_event *event = data;
+ 
++	struct launcher_ctx *ctx = event->token->data;
++	if (ctx == NULL) {
++		return;
++	}
++
++	// The token is used up by this request, but the launch stays live for
++	// the program's other windows
++	bool can_activate = launcher_ctx_can_activate(ctx);
++	ctx->activated = true;
++
+ 	struct wlr_xdg_surface *xdg_surface =
+ 		wlr_xdg_surface_try_from_wlr_surface(event->surface);
+ 	if (xdg_surface == NULL) {
+@@ -18,22 +28,15 @@ void xdg_activation_v1_handle_request_activate(struct wl_listener *listener,
+ 		return;
+ 	}
+ 
+-	struct launcher_ctx *ctx = event->token->data;
+-	if (ctx == NULL) {
+-		return;
+-	}
+-
+ 	if (!xdg_surface->surface->mapped) {
+ 		// This is a startup notification. If we are tracking it, the data
+ 		// field is a launcher_ctx.
+-		if (ctx->activated) {
+-			// This ctx has already been activated and cannot be used again
+-			// for a startup notification. It will be destroyed
+-			return;
+-		} else {
+-			ctx->activated = true;
+-			view_assign_ctx(view, ctx);
+-		}
++		view_assign_ctx(view, ctx);
++		return;
++	}
++
++	if (!can_activate) {
++		// The token is kept for the launch, not for activation
+ 		return;
+ 	}
+ 
