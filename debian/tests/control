@@ -71,3 +71,7 @@ Restrictions: allow-stderr
 Tests: output-mirroring-manager
 Depends: sway-regolith, dbus, jq, wlr-randr
 Restrictions: allow-stderr
+
+Tests: xwayland-demands-attention
+Depends: sway-regolith, xwayland, python3, python3-xlib, fonts-dejavu-core
+Restrictions: allow-stderr
