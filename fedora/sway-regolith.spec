@@ -84,5 +84,5 @@ supports trawl integration.
 %files -f sway-regolith.files
 
 %changelog
-* Fri Nov 20 2026 Joseph Moon <joemoonmeta@meta.com> - 1.11.2-2
+* Wed Dec 02 2026 Joseph Moon <joemoonmeta@meta.com> - 1.11.2-2
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
