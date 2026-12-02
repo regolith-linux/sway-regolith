@@ -47,10 +47,11 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/30-keyboard-lock-state.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/14-output-mirroring.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/24-output-mirroring-manager.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/25-libinput-scroll-circular.patch
 	touch $@
 
 build: .fedora-patched
-	test -f $(BUILDDIR)/build.ninja || meson setup $(BUILDDIR) --prefix=$(PREFIX) --libdir=$(LIBDIR) --sysconfdir=$(SYSCONFDIR) $(MESON_FLAGS) -Dwerror=false -Ddefault-wallpaper=false -Da11y=enabled
+	test -f $(BUILDDIR)/build.ninja || meson setup $(BUILDDIR) --prefix=$(PREFIX) --libdir=$(LIBDIR) --sysconfdir=$(SYSCONFDIR) $(MESON_FLAGS) -Ddefault-wallpaper=false -Da11y=enabled
 	meson compile -C $(BUILDDIR)
 
 .PHONY: check
