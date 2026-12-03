@@ -31,3 +31,4 @@
 40-floating-follow-output-resize.patch
 37-workspace-assignments-by-number.patch
 19-dbus-tray-fix-crash-and-update-storm.patch
+39-swaybar-tray-menu-keyboard.patch
