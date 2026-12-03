@@ -23,3 +23,5 @@
 24-output-mirroring-manager.patch
 27-swaybar-font-height-freeze.patch
 25-tiling-drag-i3-modes.patch
+28-xwayland-dock-windows.patch
+29-xwayland-map-on-late-association.patch
