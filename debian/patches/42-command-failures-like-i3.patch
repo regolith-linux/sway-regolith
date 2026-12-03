@@ -1,0 +1,1117 @@
+Description: Don't treat commands that can't be carried out as parse errors, like i3
+ A command that parses fine but can't be carried out in the current state
+ returned CMD_INVALID. The cases are: no output connected, a workspace or a
+ hidden scratchpad window where a window is needed, csd on an X11 window,
+ an empty scratchpad, no previous workspace, an unknown output or
+ workspace name, no room left to grow or shrink, ppt for a floating
+ window, a workspace name already taken. CMD_INVALID stops the command
+ list, and the IPC reply flags it as parse_error. So
+ "resize grow width 50 px, resize grow height 50 px" never grew the height
+ when the width couldn't grow, a for_window rule or a binding lost
+ everything after such a command, and with no output connected even a
+ trailing exec never ran.
+ .
+ Those cases now return CMD_FAILURE, as i3 does: the command reports a
+ failure (parse_error false) and the rest of the list still runs. For
+ real syntax errors to keep ending the list in every state, the affected
+ handlers check their arguments before they look at the outputs or the
+ focused container. A few argument errors that were reported as plain
+ failures are now parse errors too: an unknown split direction, a bad
+ distance for move left/right/up/down, a bad position for move position
+ and a bad workspace gaps amount, an opacity value or step that the 0..1
+ range rules out, and NaN. Error messages are unchanged, and so are config
+ file errors and sway -C.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Bug: https://github.com/swaywm/sway/issues/8798
+Forwarded: no
+Applied-Upstream: no
+Last-Update: 2026-11-29
+---
+--- a/sway/commands/allow_tearing.c
++++ b/sway/commands/allow_tearing.c
+@@ -11,7 +11,7 @@ struct cmd_results *cmd_allow_tearing(int argc, char **argv) {
+ 
+ 	struct sway_container *container = config->handler_context.container;
+ 	if (!container || !container->view) {
+-		return cmd_results_new(CMD_INVALID, "Tearing can only be allowed on views");
++		return cmd_results_new(CMD_FAILURE, "Tearing can only be allowed on views");
+ 	}
+ 
+ 	bool wants_tearing = parse_boolean(argv[0], true);
+--- a/sway/commands/border.c
++++ b/sway/commands/border.c
+@@ -62,31 +62,39 @@ struct cmd_results *cmd_border(int argc, char **argv) {
+ 		return error;
+ 	}
+ 
+-	struct sway_container *container = config->handler_context.container;
+-	if (!container || !container->view) {
+-		return cmd_results_new(CMD_INVALID, "Only views can have borders");
+-	}
+-	struct sway_view *view = container->view;
+-
++	enum sway_container_border border = B_NONE;
++	bool toggle = false;
+ 	if (strcmp(argv[0], "none") == 0) {
+-		set_border(container, B_NONE);
++		border = B_NONE;
+ 	} else if (strcmp(argv[0], "normal") == 0) {
+-		set_border(container, B_NORMAL);
++		border = B_NORMAL;
+ 	} else if (strcmp(argv[0], "pixel") == 0) {
+-		set_border(container, B_PIXEL);
++		border = B_PIXEL;
+ 	} else if (strcmp(argv[0], "csd") == 0) {
+-		if (!view->xdg_decoration) {
+-			return cmd_results_new(CMD_INVALID,
+-					"This window doesn't support client side decorations");
+-		}
+-		set_border(container, B_CSD);
++		border = B_CSD;
+ 	} else if (strcmp(argv[0], "toggle") == 0) {
+-		border_toggle(container);
++		toggle = true;
+ 	} else {
+ 		return cmd_results_new(CMD_INVALID,
+ 				"Expected 'border <none|normal|pixel|csd|toggle>' "
+ 				"or 'border pixel <px>'");
+ 	}
++
++	struct sway_container *container = config->handler_context.container;
++	if (!container || !container->view) {
++		return cmd_results_new(CMD_FAILURE, "Only views can have borders");
++	}
++	struct sway_view *view = container->view;
++
++	if (toggle) {
++		border_toggle(container);
++	} else {
++		if (border == B_CSD && !view->xdg_decoration) {
++			return cmd_results_new(CMD_FAILURE,
++					"This window doesn't support client side decorations");
++		}
++		set_border(container, border);
++	}
+ 	if (argc == 2) {
+ 		container->pending.border_thickness = atoi(argv[1]);
+ 	}
+--- a/sway/commands/floating.c
++++ b/sway/commands/floating.c
+@@ -17,13 +17,13 @@ struct cmd_results *cmd_floating(int argc, char **argv) {
+ 		return error;
+ 	}
+ 	if (!root->outputs->length) {
+-		return cmd_results_new(CMD_INVALID,
++		return cmd_results_new(CMD_FAILURE,
+ 				"Can't run this command while there's no outputs connected.");
+ 	}
+ 	struct sway_container *container = config->handler_context.container;
+ 	struct sway_workspace *workspace = config->handler_context.workspace;
+ 	if (!container && workspace->tiling->length == 0) {
+-		return cmd_results_new(CMD_INVALID, "Can't float an empty workspace");
++		return cmd_results_new(CMD_FAILURE, "Can't float an empty workspace");
+ 	}
+ 	if (!container) {
+ 		// Wrap the workspace's children in a container so we can float it
+@@ -33,7 +33,7 @@ struct cmd_results *cmd_floating(int argc, char **argv) {
+ 	}
+ 
+ 	if (container_is_scratchpad_hidden(container)) {
+-		return cmd_results_new(CMD_INVALID,
++		return cmd_results_new(CMD_FAILURE,
+ 				"Can't change floating on hidden scratchpad container");
+ 	}
+ 
+--- a/sway/commands/focus.c
++++ b/sway/commands/focus.c
+@@ -304,7 +304,7 @@ static struct cmd_results *focus_output(struct sway_seat *seat,
+ 		enum wlr_direction direction;
+ 		if (!parse_direction(identifier, &direction)) {
+ 			free(identifier);
+-			return cmd_results_new(CMD_INVALID,
++			return cmd_results_new(CMD_FAILURE,
+ 				"There is no output with that name.");
+ 		}
+ 		struct sway_workspace *ws = seat_get_focused_workspace(seat);
+@@ -361,12 +361,33 @@ static struct cmd_results *focus_child(void) {
+ 	return cmd_results_new(CMD_SUCCESS, NULL);
+ }
+ 
++static const char expected_syntax[] =
++	"Expected 'focus <direction|next|prev|parent|child|mode_toggle|floating|tiling>' "
++	"or 'focus output <direction|name>'";
++
++// Whether the first argument names one of the forms of focus.
++static bool is_focus_argument(const char *arg) {
++	enum wlr_direction direction;
++	return strcmp(arg, "floating") == 0 || strcmp(arg, "tiling") == 0 ||
++		strcmp(arg, "mode_toggle") == 0 || strcmp(arg, "output") == 0 ||
++		strcasecmp(arg, "parent") == 0 || strcasecmp(arg, "child") == 0 ||
++		strcasecmp(arg, "next") == 0 || strcasecmp(arg, "prev") == 0 ||
++		parse_direction(arg, &direction);
++}
++
+ struct cmd_results *cmd_focus(int argc, char **argv) {
+ 	if (config->reading || !config->active) {
+ 		return cmd_results_new(CMD_DEFER, NULL);
+ 	}
+-	if (!root->outputs->length) {
++	if (argc > 0 && !is_focus_argument(argv[0])) {
++		return cmd_results_new(CMD_INVALID, "%s", expected_syntax);
++	}
++	if (argc == 1 && strcmp(argv[0], "output") == 0) {
+ 		return cmd_results_new(CMD_INVALID,
++			"Expected 'focus output <direction|name>'.");
++	}
++	if (!root->outputs->length) {
++		return cmd_results_new(CMD_FAILURE,
+ 				"Can't run this command while there's no outputs connected.");
+ 	}
+ 	struct sway_node *node = config->handler_context.node;
+@@ -424,9 +445,7 @@ struct cmd_results *cmd_focus(int argc, char **argv) {
+ 	bool descend = true;
+ 	if (!parse_direction(argv[0], &direction)) {
+ 		if (!get_direction_from_next_prev(container, seat, argv[0], &direction)) {
+-			return cmd_results_new(CMD_INVALID,
+-				"Expected 'focus <direction|next|prev|parent|child|mode_toggle|floating|tiling>' "
+-				"or 'focus output <direction|name>'");
++			return cmd_results_new(CMD_INVALID, "%s", expected_syntax);
+ 		} else if (argc == 2 && strcasecmp(argv[1], "sibling") == 0) {
+ 			descend = false;
+ 		}
+--- a/sway/commands/gaps.c
++++ b/sway/commands/gaps.c
+@@ -145,10 +145,6 @@ static struct cmd_results *gaps_set_runtime(int argc, char **argv) {
+ 	if (error) {
+ 		return error;
+ 	}
+-	if (!root->outputs->length) {
+-		return cmd_results_new(CMD_INVALID,
+-				"Can't run this command while there's no outputs connected.");
+-	}
+ 
+ 	struct gaps_data data = {0};
+ 
+@@ -196,6 +192,11 @@ static struct cmd_results *gaps_set_runtime(int argc, char **argv) {
+ 		return cmd_results_new(CMD_INVALID, "Expected %s", expected_runtime);
+ 	}
+ 
++	if (!root->outputs->length) {
++		return cmd_results_new(CMD_FAILURE,
++				"Can't run this command while there's no outputs connected.");
++	}
++
+ 	if (all) {
+ 		root_for_each_workspace(configure_gaps, &data);
+ 	} else {
+--- a/sway/commands/inhibit_idle.c
++++ b/sway/commands/inhibit_idle.c
+@@ -11,12 +11,6 @@ struct cmd_results *cmd_inhibit_idle(int argc, char **argv) {
+ 		return error;
+ 	}
+ 
+-	struct sway_container *con = config->handler_context.container;
+-	if (!con || !con->view) {
+-		return cmd_results_new(CMD_INVALID,
+-				"Only views can have idle inhibitors");
+-	}
+-
+ 	bool clear = false;
+ 	enum sway_idle_inhibit_mode mode;
+ 	if (strcmp(argv[0], "focus") == 0) {
+@@ -34,6 +28,12 @@ struct cmd_results *cmd_inhibit_idle(int argc, char **argv) {
+ 				"Expected `inhibit_idle focus|fullscreen|open|none|visible`");
+ 	}
+ 
++	struct sway_container *con = config->handler_context.container;
++	if (!con || !con->view) {
++		return cmd_results_new(CMD_FAILURE,
++				"Only views can have idle inhibitors");
++	}
++
+ 	struct sway_idle_inhibitor_v1 *inhibitor =
+ 		sway_idle_inhibit_v1_user_inhibitor_for_view(con->view);
+ 	if (inhibitor) {
+--- a/sway/commands/kill.c
++++ b/sway/commands/kill.c
+@@ -14,7 +14,7 @@ static void close_container_iterator(struct sway_container *con, void *data) {
+ 
+ struct cmd_results *cmd_kill(int argc, char **argv) {
+ 	if (!root->outputs->length) {
+-		return cmd_results_new(CMD_INVALID,
++		return cmd_results_new(CMD_FAILURE,
+ 				"Can't run this command while there's no outputs connected.");
+ 	}
+ 	struct sway_container *con = config->handler_context.container;
+--- a/sway/commands/layout.c
++++ b/sway/commands/layout.c
+@@ -93,6 +93,32 @@ static enum sway_container_layout get_layout_toggle(int argc, char **argv,
+ 	return L_NONE;
+ }
+ 
++// Whether the arguments can form a layout command at all, whatever the
++// current layout is. Words after a layout name or "default" are ignored.
++static bool is_layout_syntax(int argc, char **argv) {
++	if (parse_layout_string(argv[0]) != L_NONE ||
++			strcasecmp(argv[0], "default") == 0) {
++		return true;
++	}
++	if (strcasecmp(argv[0], "toggle") != 0) {
++		return false;
++	}
++	if (argc == 1) {
++		return true;
++	}
++	if (argc == 2) {
++		return strcasecmp(argv[1], "split") == 0 ||
++			strcasecmp(argv[1], "all") == 0;
++	}
++	for (int i = 1; i < argc; ++i) {
++		if (parse_layout_string(argv[i]) != L_NONE ||
++				strcmp(argv[i], "split") == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ static enum sway_container_layout get_layout(int argc, char **argv,
+ 		enum sway_container_layout layout,
+ 		enum sway_container_layout prev_split_layout,
+@@ -119,8 +145,11 @@ struct cmd_results *cmd_layout(int argc, char **argv) {
+ 	if ((error = checkarg(argc, "layout", EXPECTED_AT_LEAST, 1))) {
+ 		return error;
+ 	}
++	if (!is_layout_syntax(argc, argv)) {
++		return cmd_results_new(CMD_INVALID, "%s", expected_syntax);
++	}
+ 	if (!root->outputs->length) {
+-		return cmd_results_new(CMD_INVALID,
++		return cmd_results_new(CMD_FAILURE,
+ 				"Can't run this command while there's no outputs connected.");
+ 	}
+ 	struct sway_container *container = config->handler_context.container;
+@@ -153,7 +182,9 @@ struct cmd_results *cmd_layout(int argc, char **argv) {
+ 				workspace->output);
+ 	}
+ 	if (new_layout == L_NONE) {
+-		return cmd_results_new(CMD_INVALID, "%s", expected_syntax);
++		// The syntax is valid, so this is "layout default" without a
++		// remembered split layout to go back to.
++		return cmd_results_new(CMD_FAILURE, "%s", expected_syntax);
+ 	}
+ 	if (new_layout != old_layout) {
+ 		if (container) {
+--- a/sway/commands/mark.c
++++ b/sway/commands/mark.c
+@@ -17,11 +17,6 @@ struct cmd_results *cmd_mark(int argc, char **argv) {
+ 	if ((error = checkarg(argc, "mark", EXPECTED_AT_LEAST, 1))) {
+ 		return error;
+ 	}
+-	struct sway_container *container = config->handler_context.container;
+-	if (!container) {
+-		return cmd_results_new(CMD_INVALID, "Only containers can have marks");
+-	}
+-
+ 	bool add = false, toggle = false;
+ 	while (argc > 0 && has_prefix(*argv, "--")) {
+ 		if (strcmp(*argv, "--add") == 0) {
+@@ -43,6 +38,11 @@ struct cmd_results *cmd_mark(int argc, char **argv) {
+ 				"Expected '[--add|--replace] [--toggle] <identifier>'");
+ 	}
+ 
++	struct sway_container *container = config->handler_context.container;
++	if (!container) {
++		return cmd_results_new(CMD_FAILURE, "Only containers can have marks");
++	}
++
+ 	char *mark = join_args(argv, argc);
+ 	bool had_mark = container_has_mark(container, mark);
+ 
+--- a/sway/commands/max_render_time.c
++++ b/sway/commands/max_render_time.c
+@@ -21,7 +21,7 @@ struct cmd_results *cmd_max_render_time(int argc, char **argv) {
+ 
+ 	struct sway_container *container = config->handler_context.container;
+ 	if (!container || !container->view) {
+-		return cmd_results_new(CMD_INVALID,
++		return cmd_results_new(CMD_FAILURE,
+ 				"Only views can have a max_render_time");
+ 	}
+ 
+--- a/sway/commands/move.c
++++ b/sway/commands/move.c
+@@ -518,6 +518,20 @@ static struct cmd_results *cmd_move_container(bool no_auto_back_and_forth,
+ 				EXPECTED_AT_LEAST, 2))) {
+ 		return error;
+ 	}
++	if (strcasecmp(argv[0], "workspace") == 0 &&
++			strcasecmp(argv[1], "number") == 0) {
++		if (argc < 3) {
++			return cmd_results_new(CMD_INVALID, "%s", expected_syntax);
++		}
++		if (!isdigit(argv[2][0])) {
++			return cmd_results_new(CMD_INVALID,
++					"Invalid workspace number '%s'", argv[2]);
++		}
++	}
++	if (!root->outputs->length) {
++		return cmd_results_new(CMD_FAILURE,
++				"Can't run this command while there's no outputs connected.");
++	}
+ 
+ 	struct sway_node *node = config->handler_context.node;
+ 	struct sway_workspace *workspace = config->handler_context.workspace;
+@@ -564,13 +578,6 @@ static struct cmd_results *cmd_move_container(bool no_auto_back_and_forth,
+ 		} else {
+ 			if (strcasecmp(argv[1], "number") == 0) {
+ 				// move [window|container] [to] "workspace number x"
+-				if (argc < 3) {
+-					return cmd_results_new(CMD_INVALID, "%s", expected_syntax);
+-				}
+-				if (!isdigit(argv[2][0])) {
+-					return cmd_results_new(CMD_INVALID,
+-							"Invalid workspace number '%s'", argv[2]);
+-				}
+ 				ws_name = join_args(argv + 2, argc - 2);
+ 				ws = workspace_by_number(ws_name);
+ 			} else {
+@@ -770,6 +777,10 @@ static struct cmd_results *cmd_move_workspace(int argc, char **argv) {
+ 		return cmd_results_new(CMD_INVALID,
+ 				"Expected 'move workspace to [output] <output>'");
+ 	}
++	if (!root->outputs->length) {
++		return cmd_results_new(CMD_FAILURE,
++				"Can't run this command while there's no outputs connected.");
++	}
+ 
+ 	struct sway_workspace *workspace = config->handler_context.workspace;
+ 	if (!workspace) {
+@@ -806,12 +817,16 @@ static struct cmd_results *cmd_move_in_direction(
+ 		if (strcasecmp(inv, "ppt") == 0) {
+ 			is_ppt = true;
+ 		} else if (*inv != '\0' && strcasecmp(inv, "px") != 0) {
+-			return cmd_results_new(CMD_FAILURE, "Invalid distance specified");
++			return cmd_results_new(CMD_INVALID, "Invalid distance specified");
+ 		}
+ 		if (argc > 1 && strcasecmp(argv[1], "ppt") == 0) {
+ 			is_ppt = true;
+ 		}
+ 	}
++	if (!root->outputs->length) {
++		return cmd_results_new(CMD_FAILURE,
++				"Can't run this command while there's no outputs connected.");
++	}
+ 
+ 	struct sway_container *container = config->handler_context.container;
+ 	if (!container) {
+@@ -926,12 +941,6 @@ static const char expected_position_syntax[] =
+ 	"'move position cursor|mouse|pointer'";
+ 
+ static struct cmd_results *cmd_move_to_position(int argc, char **argv) {
+-	struct sway_container *container = config->handler_context.container;
+-	if (!container || !container_is_floating(container)) {
+-		return cmd_results_new(CMD_FAILURE, "Only floating containers "
+-				"can be moved to an absolute position");
+-	}
+-
+ 	if (!argc) {
+ 		return cmd_results_new(CMD_INVALID, "%s", expected_position_syntax);
+ 	}
+@@ -952,57 +961,57 @@ static struct cmd_results *cmd_move_to_position(int argc, char **argv) {
+ 	if (!argc) {
+ 		return cmd_results_new(CMD_INVALID, "%s", expected_position_syntax);
+ 	}
+-	if (strcmp(argv[0], "cursor") == 0 || strcmp(argv[0], "mouse") == 0 ||
+-			strcmp(argv[0], "pointer") == 0) {
+-		if (absolute) {
++
++	bool pointer = strcmp(argv[0], "cursor") == 0 ||
++		strcmp(argv[0], "mouse") == 0 || strcmp(argv[0], "pointer") == 0;
++	bool center = strcmp(argv[0], "center") == 0;
++	if (pointer && absolute) {
++		return cmd_results_new(CMD_INVALID, "%s", expected_position_syntax);
++	}
++
++	struct movement_amount lx = { .amount = 0, .unit = MOVEMENT_UNIT_INVALID };
++	struct movement_amount ly = { .amount = 0, .unit = MOVEMENT_UNIT_INVALID };
++	if (!pointer && !center) {
++		if (argc < 2) {
+ 			return cmd_results_new(CMD_INVALID, "%s", expected_position_syntax);
+ 		}
+-		return cmd_move_to_position_pointer(container);
+-	} else if (strcmp(argv[0], "center") == 0) {
+-		double lx, ly;
+-		if (absolute) {
+-			lx = root->x + (root->width - container->pending.width) / 2;
+-			ly = root->y + (root->height - container->pending.height) / 2;
+-		} else {
+-			struct sway_workspace *ws = container->pending.workspace;
+-			if (!ws) {
+-				struct sway_seat *seat = config->handler_context.seat;
+-				ws = seat_get_focused_workspace(seat);
+-			}
+-			lx = ws->x + (ws->width - container->pending.width) / 2;
+-			ly = ws->y + (ws->height - container->pending.height) / 2;
++
++		// X direction
++		int num_consumed_args = parse_movement_amount(argc, argv, &lx);
++		argc -= num_consumed_args;
++		argv += num_consumed_args;
++		if (lx.unit == MOVEMENT_UNIT_INVALID) {
++			return cmd_results_new(CMD_INVALID, "Invalid x position specified");
+ 		}
+-		container_floating_move_to(container, lx, ly);
+-		return cmd_results_new(CMD_SUCCESS, NULL);
+-	}
+ 
+-	if (argc < 2) {
+-		return cmd_results_new(CMD_FAILURE, "%s", expected_position_syntax);
+-	}
++		if (argc < 1) {
++			return cmd_results_new(CMD_INVALID, "%s", expected_position_syntax);
++		}
+ 
+-	struct movement_amount lx = { .amount = 0, .unit = MOVEMENT_UNIT_INVALID };
+-	// X direction
+-	int num_consumed_args = parse_movement_amount(argc, argv, &lx);
+-	argc -= num_consumed_args;
+-	argv += num_consumed_args;
+-	if (lx.unit == MOVEMENT_UNIT_INVALID) {
+-		return cmd_results_new(CMD_INVALID, "Invalid x position specified");
++		// Y direction
++		num_consumed_args = parse_movement_amount(argc, argv, &ly);
++		argc -= num_consumed_args;
++		argv += num_consumed_args;
++		if (argc > 0) {
++			return cmd_results_new(CMD_INVALID, "%s", expected_position_syntax);
++		}
++		if (ly.unit == MOVEMENT_UNIT_INVALID) {
++			return cmd_results_new(CMD_INVALID, "Invalid y position specified");
++		}
+ 	}
+ 
+-	if (argc < 1) {
+-		return cmd_results_new(CMD_FAILURE, "%s", expected_position_syntax);
++	if (!root->outputs->length) {
++		return cmd_results_new(CMD_FAILURE,
++				"Can't run this command while there's no outputs connected.");
+ 	}
+-
+-	struct movement_amount ly = { .amount = 0, .unit = MOVEMENT_UNIT_INVALID };
+-	// Y direction
+-	num_consumed_args = parse_movement_amount(argc, argv, &ly);
+-	argc -= num_consumed_args;
+-	argv += num_consumed_args;
+-	if (argc > 0) {
+-		return cmd_results_new(CMD_INVALID, "%s", expected_position_syntax);
++	struct sway_container *container = config->handler_context.container;
++	if (!container || !container_is_floating(container)) {
++		return cmd_results_new(CMD_FAILURE, "Only floating containers "
++				"can be moved to an absolute position");
+ 	}
+-	if (ly.unit == MOVEMENT_UNIT_INVALID) {
+-		return cmd_results_new(CMD_INVALID, "Invalid y position specified");
++
++	if (pointer) {
++		return cmd_move_to_position_pointer(container);
+ 	}
+ 
+ 	struct sway_workspace *ws = container->pending.workspace;
+@@ -1011,48 +1020,38 @@ static struct cmd_results *cmd_move_to_position(int argc, char **argv) {
+ 		ws = seat_get_focused_workspace(seat);
+ 	}
+ 
+-	switch (lx.unit) {
+-	case MOVEMENT_UNIT_PPT:
+-		if (container_is_scratchpad_hidden(container)) {
+-			return cmd_results_new(CMD_FAILURE,
+-					"Cannot move a hidden scratchpad container by ppt");
+-		}
++	if (center) {
++		double x, y;
+ 		if (absolute) {
+-			return cmd_results_new(CMD_FAILURE,
+-					"Cannot move to absolute positions by ppt");
++			x = root->x + (root->width - container->pending.width) / 2;
++			y = root->y + (root->height - container->pending.height) / 2;
++		} else {
++			x = ws->x + (ws->width - container->pending.width) / 2;
++			y = ws->y + (ws->height - container->pending.height) / 2;
+ 		}
++		container_floating_move_to(container, x, y);
++		return cmd_results_new(CMD_SUCCESS, NULL);
++	}
++
++	if ((lx.unit == MOVEMENT_UNIT_PPT || ly.unit == MOVEMENT_UNIT_PPT) &&
++			container_is_scratchpad_hidden(container)) {
++		return cmd_results_new(CMD_FAILURE,
++				"Cannot move a hidden scratchpad container by ppt");
++	}
++	if (absolute && (lx.unit == MOVEMENT_UNIT_PPT ||
++				ly.unit == MOVEMENT_UNIT_PPT)) {
++		return cmd_results_new(CMD_FAILURE,
++				"Cannot move to absolute positions by ppt");
++	}
++	if (lx.unit == MOVEMENT_UNIT_PPT) {
+ 		// Convert to px
+ 		lx.amount = ws->width * lx.amount / 100;
+ 		lx.unit = MOVEMENT_UNIT_PX;
+-		// Falls through
+-	case MOVEMENT_UNIT_PX:
+-	case MOVEMENT_UNIT_DEFAULT:
+-		break;
+-	case MOVEMENT_UNIT_INVALID:
+-		sway_assert(false, "invalid x unit");
+-		break;
+ 	}
+-
+-	switch (ly.unit) {
+-	case MOVEMENT_UNIT_PPT:
+-		if (container_is_scratchpad_hidden(container)) {
+-			return cmd_results_new(CMD_FAILURE,
+-					"Cannot move a hidden scratchpad container by ppt");
+-		}
+-		if (absolute) {
+-			return cmd_results_new(CMD_FAILURE,
+-					"Cannot move to absolute positions by ppt");
+-		}
++	if (ly.unit == MOVEMENT_UNIT_PPT) {
+ 		// Convert to px
+ 		ly.amount = ws->height * ly.amount / 100;
+ 		ly.unit = MOVEMENT_UNIT_PX;
+-		// Falls through
+-	case MOVEMENT_UNIT_PX:
+-	case MOVEMENT_UNIT_DEFAULT:
+-		break;
+-	case MOVEMENT_UNIT_INVALID:
+-		sway_assert(false, "invalid y unit");
+-		break;
+ 	}
+ 	if (!absolute) {
+ 		lx.amount += ws->x;
+@@ -1063,11 +1062,15 @@ static struct cmd_results *cmd_move_to_position(int argc, char **argv) {
+ }
+ 
+ static struct cmd_results *cmd_move_to_scratchpad(void) {
++	if (!root->outputs->length) {
++		return cmd_results_new(CMD_FAILURE,
++				"Can't run this command while there's no outputs connected.");
++	}
+ 	struct sway_node *node = config->handler_context.node;
+ 	struct sway_container *con = config->handler_context.container;
+ 	struct sway_workspace *ws = config->handler_context.workspace;
+ 	if (node->type == N_WORKSPACE && ws->tiling->length == 0) {
+-		return cmd_results_new(CMD_INVALID,
++		return cmd_results_new(CMD_FAILURE,
+ 				"Can't move an empty workspace to the scratchpad");
+ 	}
+ 	if (node->type == N_WORKSPACE) {
+@@ -1109,10 +1112,6 @@ struct cmd_results *cmd_move(int argc, char **argv) {
+ 	if ((error = checkarg(argc, "move", EXPECTED_AT_LEAST, 1))) {
+ 		return error;
+ 	}
+-	if (!root->outputs->length) {
+-		return cmd_results_new(CMD_INVALID,
+-				"Can't run this command while there's no outputs connected.");
+-	}
+ 
+ 	if (strcasecmp(argv[0], "left") == 0) {
+ 		return cmd_move_in_direction(WLR_DIRECTION_LEFT, --argc, ++argv);
+--- a/sway/commands/opacity.c
++++ b/sway/commands/opacity.c
+@@ -12,27 +12,39 @@ struct cmd_results *cmd_opacity(int argc, char **argv) {
+ 		return error;
+ 	}
+ 
+-	struct sway_container *con = config->handler_context.container;
+-
+-	if (con == NULL) {
+-		return cmd_results_new(CMD_FAILURE, "No current container");
+-	}
+-
+ 	char *err;
+ 	float val = strtof(argc == 1 ? argv[0] : argv[1], &err);
+ 	if (*err) {
+ 		return cmd_results_new(CMD_INVALID, "opacity float invalid");
+ 	}
+ 
+-	if (!strcasecmp(argv[0], "plus")) {
+-		val = con->alpha + val;
+-	} else if (!strcasecmp(argv[0], "minus")) {
+-		val = con->alpha - val;
+-	} else if (argc > 1 && strcasecmp(argv[0], "set")) {
++	bool plus = !strcasecmp(argv[0], "plus");
++	bool minus = !strcasecmp(argv[0], "minus");
++	if (argc > 1 && !plus && !minus && strcasecmp(argv[0], "set")) {
+ 		return cmd_results_new(CMD_INVALID,
+ 				"Expected: set|plus|minus <0..1>: %s", argv[0]);
+ 	}
+ 
++	// A step may be negative, but one larger than the whole 0..1 range can
++	// never land inside it, whatever the current opacity. Written so that
++	// NaN is rejected too.
++	float min = plus || minus ? -1 : 0;
++	if (!(val >= min && val <= 1)) {
++		return cmd_results_new(CMD_INVALID, "opacity value out of bounds");
++	}
++
++	struct sway_container *con = config->handler_context.container;
++
++	if (con == NULL) {
++		return cmd_results_new(CMD_FAILURE, "No current container");
++	}
++
++	if (plus) {
++		val = con->alpha + val;
++	} else if (minus) {
++		val = con->alpha - val;
++	}
++
+ 	if (val < 0 || val > 1) {
+ 		return cmd_results_new(CMD_FAILURE, "opacity value out of bounds");
+ 	}
+--- a/sway/commands/rename.c
++++ b/sway/commands/rename.c
+@@ -21,27 +21,23 @@ struct cmd_results *cmd_rename(int argc, char **argv) {
+ 	if ((error = checkarg(argc, "rename", EXPECTED_AT_LEAST, 3))) {
+ 		return error;
+ 	}
+-	if (!root->outputs->length) {
+-		return cmd_results_new(CMD_INVALID,
+-				"Can't run this command while there's no outputs connected.");
+-	}
+ 	if (strcasecmp(argv[0], "workspace") != 0) {
+ 		return cmd_results_new(CMD_INVALID, "%s", expected_syntax);
+ 	}
+ 
+ 	int argn = 1;
+-	struct sway_workspace *workspace = NULL;
++	const char *old_number = NULL;
++	char *old_name = NULL;
+ 
+ 	if (strcasecmp(argv[1], "to") == 0) {
+ 		// 'rename workspace to new_name'
+-		workspace = config->handler_context.workspace;
+ 	} else if (strcasecmp(argv[1], "number") == 0) {
+ 		// 'rename workspace number x to new_name'
+ 		if (!isdigit(argv[2][0])) {
+ 			return cmd_results_new(CMD_INVALID,
+ 					"Invalid workspace number '%s'", argv[2]);
+ 		}
+-		workspace = workspace_by_number(argv[2]);
++		old_number = argv[2];
+ 		while (argn < argc && strcasecmp(argv[argn], "to") != 0) {
+ 			++argn;
+ 		}
+@@ -51,20 +47,14 @@ struct cmd_results *cmd_rename(int argc, char **argv) {
+ 		while (end < argc && strcasecmp(argv[end], "to") != 0) {
+ 			++end;
+ 		}
+-		char *old_name = join_args(argv + argn, end - argn);
+-		workspace = workspace_by_name(old_name);
+-		free(old_name);
++		old_name = join_args(argv + argn, end - argn);
+ 		argn = end;
+ 	}
+ 
+-	if (!workspace) {
+-		return cmd_results_new(CMD_INVALID,
+-				"There is no workspace with that name");
+-	}
+-
+ 	++argn; // move past "to"
+ 
+ 	if (argn >= argc) {
++		free(old_name);
+ 		return cmd_results_new(CMD_INVALID, "%s", expected_syntax);
+ 	}
+ 
+@@ -76,17 +66,42 @@ struct cmd_results *cmd_rename(int argc, char **argv) {
+ 			strcasecmp(new_name, "back_and_forth") == 0 ||
+ 			strcasecmp(new_name, "current") == 0 ||
+ 			strcasecmp(new_name, "number") == 0) {
++		free(old_name);
+ 		free(new_name);
+ 		return cmd_results_new(CMD_INVALID,
+ 				"Cannot use special workspace name '%s'", argv[argn]);
+ 	}
++
++	if (!root->outputs->length) {
++		free(old_name);
++		free(new_name);
++		return cmd_results_new(CMD_FAILURE,
++				"Can't run this command while there's no outputs connected.");
++	}
++
++	struct sway_workspace *workspace = NULL;
++	if (old_number) {
++		workspace = workspace_by_number(old_number);
++	} else if (old_name) {
++		workspace = workspace_by_name(old_name);
++		free(old_name);
++	} else {
++		workspace = config->handler_context.workspace;
++	}
++
++	if (!workspace) {
++		free(new_name);
++		return cmd_results_new(CMD_FAILURE,
++				"There is no workspace with that name");
++	}
++
+ 	struct sway_workspace *tmp_workspace = workspace_by_name(new_name);
+ 	if (tmp_workspace) {
+ 		free(new_name);
+ 		if (tmp_workspace == workspace) {
+ 			return cmd_results_new(CMD_SUCCESS, NULL);
+ 		} else {
+-			return cmd_results_new(CMD_INVALID, "Workspace already exists");
++			return cmd_results_new(CMD_FAILURE, "Workspace already exists");
+ 		}
+ 	}
+ 
+--- a/sway/commands/resize.c
++++ b/sway/commands/resize.c
+@@ -229,7 +229,7 @@ static struct cmd_results *resize_adjust_floating(uint32_t axis,
+ 		grow_x = -grow_width;
+ 	}
+ 	if (grow_width == 0 && grow_height == 0) {
+-		return cmd_results_new(CMD_INVALID, "Cannot resize any further");
++		return cmd_results_new(CMD_FAILURE, "Cannot resize any further");
+ 	}
+ 	con->pending.x += grow_x;
+ 	con->pending.y += grow_y;
+@@ -290,7 +290,7 @@ static struct cmd_results *resize_adjust_tiled(uint32_t axis,
+ 	container_resize_tiled(current, axis, amount->amount);
+ 	if (current->width_fraction == old_width &&
+ 			current->height_fraction == old_height) {
+-		return cmd_results_new(CMD_INVALID, "Cannot resize any further");
++		return cmd_results_new(CMD_FAILURE, "Cannot resize any further");
+ 	}
+ 	return cmd_results_new(CMD_SUCCESS, NULL);
+ }
+@@ -417,6 +417,17 @@ static struct cmd_results *resize_set_floating(struct sway_container *con,
+ 	return cmd_results_new(CMD_SUCCESS, NULL);
+ }
+ 
++static struct cmd_results *check_resize_target(struct sway_container *con) {
++	if (!root->outputs->length) {
++		return cmd_results_new(CMD_FAILURE,
++				"Can't run this command while there's no outputs connected.");
++	}
++	if (!con) {
++		return cmd_results_new(CMD_FAILURE, "Cannot resize nothing");
++	}
++	return NULL;
++}
++
+ /**
+  * resize set <args>
+  *
+@@ -464,6 +475,9 @@ static struct cmd_results *cmd_resize_set(int argc, char **argv) {
+ 
+ 	// If 0, don't resize that dimension
+ 	struct sway_container *con = config->handler_context.container;
++	if ((error = check_resize_target(con))) {
++		return error;
++	}
+ 	if (width.amount <= 0) {
+ 		width.amount = con->pending.width;
+ 	}
+@@ -535,6 +549,10 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
+ 	second_amount.amount *= multiplier;
+ 
+ 	struct sway_container *con = config->handler_context.container;
++	struct cmd_results *error;
++	if ((error = check_resize_target(con))) {
++		return error;
++	}
+ 	if (container_is_floating(con)) {
+ 		// Floating containers can only resize in px. Choose an amount which
+ 		// uses px, with fallback to an amount that specified no unit.
+@@ -547,7 +565,7 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
+ 		} else if (second_amount.unit == MOVEMENT_UNIT_DEFAULT) {
+ 			return resize_adjust_floating(axis, &second_amount);
+ 		} else {
+-			return cmd_results_new(CMD_INVALID,
++			return cmd_results_new(CMD_FAILURE,
+ 					"Floating containers cannot use ppt measurements");
+ 		}
+ 	}
+@@ -567,15 +585,6 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
+ }
+ 
+ struct cmd_results *cmd_resize(int argc, char **argv) {
+-	if (!root->outputs->length) {
+-		return cmd_results_new(CMD_INVALID,
+-				"Can't run this command while there's no outputs connected.");
+-	}
+-	struct sway_container *current = config->handler_context.container;
+-	if (!current) {
+-		return cmd_results_new(CMD_INVALID, "Cannot resize nothing");
+-	}
+-
+ 	struct cmd_results *error;
+ 	if ((error = checkarg(argc, "resize", EXPECTED_AT_LEAST, 2))) {
+ 		return error;
+--- a/sway/commands/scratchpad.c
++++ b/sway/commands/scratchpad.c
+@@ -98,11 +98,11 @@ struct cmd_results *cmd_scratchpad(int argc, char **argv) {
+ 		return cmd_results_new(CMD_INVALID, "Expected 'scratchpad show'");
+ 	}
+ 	if (!root->outputs->length) {
+-		return cmd_results_new(CMD_INVALID,
++		return cmd_results_new(CMD_FAILURE,
+ 				"Can't run this command while there's no outputs connected.");
+ 	}
+ 	if (!root->scratchpad->length) {
+-		return cmd_results_new(CMD_INVALID, "Scratchpad is empty");
++		return cmd_results_new(CMD_FAILURE, "Scratchpad is empty");
+ 	}
+ 
+ 	if (config->handler_context.node_overridden) {
+--- a/sway/commands/shortcuts_inhibitor.c
++++ b/sway/commands/shortcuts_inhibitor.c
+@@ -13,16 +13,21 @@ struct cmd_results *cmd_shortcuts_inhibitor(int argc, char **argv) {
+ 		return error;
+ 	}
+ 
++	if (strcmp(argv[0], "enable") != 0 && strcmp(argv[0], "disable") != 0) {
++		return cmd_results_new(CMD_INVALID,
++				"Expected `shortcuts_inhibitor enable|disable`");
++	}
++
+ 	struct sway_container *con = config->handler_context.container;
+ 	if (!con || !con->view) {
+-		return cmd_results_new(CMD_INVALID,
++		return cmd_results_new(CMD_FAILURE,
+ 				"Only views can have shortcuts inhibitors");
+ 	}
+ 
+ 	struct sway_view *view = con->view;
+ 	if (strcmp(argv[0], "enable") == 0) {
+ 		view->shortcuts_inhibit = SHORTCUTS_INHIBIT_ENABLE;
+-	} else if (strcmp(argv[0], "disable") == 0) {
++	} else {
+ 		view->shortcuts_inhibit = SHORTCUTS_INHIBIT_DISABLE;
+ 
+ 		struct sway_seat *seat = NULL;
+@@ -41,9 +46,6 @@ struct cmd_results *cmd_shortcuts_inhibitor(int argc, char **argv) {
+ 					seat->wlr_seat->name);
+ 
+ 		}
+-	} else {
+-		return cmd_results_new(CMD_INVALID,
+-				"Expected `shortcuts_inhibitor enable|disable`");
+ 	}
+ 
+ 	return cmd_results_new(CMD_SUCCESS, NULL);
+--- a/sway/commands/split.c
++++ b/sway/commands/split.c
+@@ -10,6 +10,10 @@
+ #include "log.h"
+ 
+ static struct cmd_results *do_split(int layout) {
++	if (!root->outputs->length) {
++		return cmd_results_new(CMD_FAILURE,
++				"Can't run this command while there's no outputs connected.");
++	}
+ 	struct sway_container *con = config->handler_context.container;
+ 	struct sway_workspace *ws = config->handler_context.workspace;
+ 	if (con) {
+@@ -55,17 +59,27 @@ struct cmd_results *cmd_split(int argc, char **argv) {
+ 	if ((error = checkarg(argc, "split", EXPECTED_EQUAL_TO, 1))) {
+ 		return error;
+ 	}
+-	if (!root->outputs->length) {
++	bool vertical = strcasecmp(argv[0], "v") == 0 ||
++		strcasecmp(argv[0], "vertical") == 0;
++	bool horizontal = strcasecmp(argv[0], "h") == 0 ||
++		strcasecmp(argv[0], "horizontal") == 0;
++	bool toggle = strcasecmp(argv[0], "t") == 0 ||
++		strcasecmp(argv[0], "toggle") == 0;
++	bool none = strcasecmp(argv[0], "n") == 0 ||
++		strcasecmp(argv[0], "none") == 0;
++	if (!vertical && !horizontal && !toggle && !none) {
+ 		return cmd_results_new(CMD_INVALID,
++			"Invalid split command (expected either horizontal or vertical).");
++	}
++	if (!root->outputs->length) {
++		return cmd_results_new(CMD_FAILURE,
+ 				"Can't run this command while there's no outputs connected.");
+ 	}
+-	if (strcasecmp(argv[0], "v") == 0 || strcasecmp(argv[0], "vertical") == 0) {
++	if (vertical) {
+ 		return do_split(L_VERT);
+-	} else if (strcasecmp(argv[0], "h") == 0 ||
+-			strcasecmp(argv[0], "horizontal") == 0) {
++	} else if (horizontal) {
+ 		return do_split(L_HORIZ);
+-	} else if (strcasecmp(argv[0], "t") == 0 ||
+-			strcasecmp(argv[0], "toggle") == 0) {
++	} else if (toggle) {
+ 		struct sway_container *focused = config->handler_context.container;
+ 
+ 		if (focused && container_parent_layout(focused) == L_VERT) {
+@@ -73,14 +87,8 @@ struct cmd_results *cmd_split(int argc, char **argv) {
+ 		} else {
+ 			return do_split(L_VERT);
+ 		}
+-	} else if (strcasecmp(argv[0], "n") == 0 ||
+-			strcasecmp(argv[0], "none") == 0) {
+-		return do_unsplit();
+-	} else {
+-		return cmd_results_new(CMD_FAILURE,
+-			"Invalid split command (expected either horizontal or vertical).");
+ 	}
+-	return cmd_results_new(CMD_SUCCESS, NULL);
++	return do_unsplit();
+ }
+ 
+ struct cmd_results *cmd_splitv(int argc, char **argv) {
+--- a/sway/commands/swap.c
++++ b/sway/commands/swap.c
+@@ -39,14 +39,18 @@ struct cmd_results *cmd_swap(int argc, char **argv) {
+ 	if ((error = checkarg(argc, "swap", EXPECTED_AT_LEAST, 4))) {
+ 		return error;
+ 	}
+-	if (!root->outputs->length) {
+-		return cmd_results_new(CMD_INVALID,
+-				"Can't run this command while there's no outputs connected.");
+-	}
+ 
+ 	if (strcasecmp(argv[0], "container") || strcasecmp(argv[1], "with")) {
+ 		return cmd_results_new(CMD_INVALID, "%s", expected_syntax);
+ 	}
++	if (strcasecmp(argv[2], "id") && strcasecmp(argv[2], "con_id") &&
++			strcasecmp(argv[2], "mark")) {
++		return cmd_results_new(CMD_INVALID, "%s", expected_syntax);
++	}
++	if (!root->outputs->length) {
++		return cmd_results_new(CMD_FAILURE,
++				"Can't run this command while there's no outputs connected.");
++	}
+ 
+ 	struct sway_container *current = config->handler_context.container;
+ 	struct sway_container *other = NULL;
+@@ -60,11 +64,8 @@ struct cmd_results *cmd_swap(int argc, char **argv) {
+ 	} else if (strcasecmp(argv[2], "con_id") == 0) {
+ 		size_t con_id = atoi(value);
+ 		other = root_find_container(test_con_id, &con_id);
+-	} else if (strcasecmp(argv[2], "mark") == 0) {
+-		other = root_find_container(test_mark, value);
+ 	} else {
+-		free(value);
+-		return cmd_results_new(CMD_INVALID, "%s", expected_syntax);
++		other = root_find_container(test_mark, value);
+ 	}
+ 
+ 	if (!other) {
+--- a/sway/commands/title_format.c
++++ b/sway/commands/title_format.c
+@@ -13,7 +13,7 @@ struct cmd_results *cmd_title_format(int argc, char **argv) {
+ 	}
+ 	struct sway_container *container = config->handler_context.container;
+ 	if (!container) {
+-		return cmd_results_new(CMD_INVALID,
++		return cmd_results_new(CMD_FAILURE,
+ 						 "Only valid containers can have a title_format");
+ 	}
+ 	char *format = join_args(argv, argc);
+--- a/sway/commands/urgent.c
++++ b/sway/commands/urgent.c
+@@ -16,7 +16,7 @@ struct cmd_results *cmd_urgent(int argc, char **argv) {
+ 		return cmd_results_new(CMD_FAILURE, "No current container");
+ 	}
+ 	if (!container->view) {
+-		return cmd_results_new(CMD_INVALID, "Only views can be urgent");
++		return cmd_results_new(CMD_FAILURE, "Only views can be urgent");
+ 	}
+ 	struct sway_view *view = container->view;
+ 
+--- a/sway/commands/workspace.c
++++ b/sway/commands/workspace.c
+@@ -67,6 +67,12 @@ static struct cmd_results *cmd_workspace_gaps(int argc, char **argv,
+ 					gaps_location + 3))) {
+ 		return error;
+ 	}
++	char *end;
++	int amount = strtol(argv[gaps_location + 2], &end, 10);
++	if (strlen(end)) {
++		return cmd_results_new(CMD_INVALID, "%s", expected);
++	}
++
+ 	char *ws_name = join_args(argv, argc - 3);
+ 	struct workspace_config *wsc = workspace_config_find_or_create(ws_name);
+ 	free(ws_name);
+@@ -75,12 +81,6 @@ static struct cmd_results *cmd_workspace_gaps(int argc, char **argv,
+ 				"Unable to allocate workspace output");
+ 	}
+ 
+-	char *end;
+-	int amount = strtol(argv[gaps_location + 2], &end, 10);
+-	if (strlen(end)) {
+-		return cmd_results_new(CMD_FAILURE, "%s", expected);
+-	}
+-
+ 	bool valid = false;
+ 	char *type = argv[gaps_location + 1];
+ 	if (!strcasecmp(type, "inner")) {
+@@ -167,14 +167,6 @@ struct cmd_results *cmd_workspace(int argc, char **argv) {
+ 	} else {
+ 		if (config->reading || !config->active) {
+ 			return cmd_results_new(CMD_DEFER, NULL);
+-		} else if (!root->outputs->length) {
+-			return cmd_results_new(CMD_INVALID,
+-					"Can't run this command while there's no outputs connected.");
+-		}
+-
+-		if (root->fullscreen_global) {
+-			return cmd_results_new(CMD_FAILURE,
+-				"Can't switch workspaces while fullscreen global");
+ 		}
+ 
+ 		bool auto_back_and_forth = true;
+@@ -186,9 +178,6 @@ struct cmd_results *cmd_workspace(int argc, char **argv) {
+ 			++argv;
+ 		}
+ 
+-		struct sway_seat *seat = config->handler_context.seat;
+-
+-		struct sway_workspace *ws = NULL;
+ 		if (strcasecmp(argv[0], "number") == 0) {
+ 			if (argc < 2) {
+ 				return cmd_results_new(CMD_INVALID,
+@@ -198,6 +187,22 @@ struct cmd_results *cmd_workspace(int argc, char **argv) {
+ 				return cmd_results_new(CMD_INVALID,
+ 						"Invalid workspace number '%s'", argv[1]);
+ 			}
++		}
++
++		if (!root->outputs->length) {
++			return cmd_results_new(CMD_FAILURE,
++					"Can't run this command while there's no outputs connected.");
++		}
++
++		if (root->fullscreen_global) {
++			return cmd_results_new(CMD_FAILURE,
++				"Can't switch workspaces while fullscreen global");
++		}
++
++		struct sway_seat *seat = config->handler_context.seat;
++
++		struct sway_workspace *ws = NULL;
++		if (strcasecmp(argv[0], "number") == 0) {
+ 			if (!(ws = workspace_by_number(argv[1]))) {
+ 				char *name = join_args(argv + 1, argc - 1);
+ 				ws = workspace_create(NULL, name);
+@@ -214,7 +219,7 @@ struct cmd_results *cmd_workspace(int argc, char **argv) {
+ 			ws = workspace_by_name(argv[0]);
+ 		} else if (strcasecmp(argv[0], "back_and_forth") == 0) {
+ 			if (!seat->prev_workspace_name) {
+-				return cmd_results_new(CMD_INVALID,
++				return cmd_results_new(CMD_FAILURE,
+ 						"There is no previous workspace");
+ 			}
+ 			if (!(ws = workspace_by_name(argv[0]))) {
