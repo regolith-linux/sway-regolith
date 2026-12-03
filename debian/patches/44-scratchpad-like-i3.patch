@@ -1,0 +1,730 @@
+Description: Make scratchpad show, move and refit behave as in i3
+ Users who switch between the i3 and sway sessions saw the scratchpad
+ behave differently in sway:
+  - a bare "scratchpad show" showed a hidden window and left one that was
+    already shown on a workspace no longer visible (or on the other output)
+    where it was, instead of fetching it;
+  - "move scratchpad" on a window the user isn't looking at (picked by
+    criteria on another workspace, or caught by a for_window rule as it
+    opens on an assigned workspace) moved the focus to that window's
+    workspace;
+  - a focused workspace sent to the scratchpad packed its tiled windows
+    into one block and left its floating windows behind, and a focused
+    workspace moved to another workspace or output also left its floating
+    windows behind;
+  - "[criteria] focus" showed every hidden match at once;
+  - closing a scratchpad window reported a "move" event after "close";
+  - a window was sized once, when first stashed, so it came back taller
+    than a smaller output it was later shown on.
+ .
+ As in i3 4.25.1, a bare "scratchpad show" now hides the focused
+ scratchpad window, else focuses one shown on this workspace, else fetches
+ one shown elsewhere, else shows the one hidden longest. "move scratchpad"
+ only changes the focus when the stashed container had it. A focused
+ workspace stashes each child separately, most recently focused first,
+ and a focused workspace moved to a workspace or output carries its
+ floating windows (sticky ones stay when the target is on the same
+ output). "[criteria] focus" shows one hidden match and reports it moving.
+ A window that was tiled when stashed is fitted to the output each time it
+ is shown (half its width, three quarters of its height, then centred)
+ until it is moved or resized, by the user or by the client itself while
+ shown: an X11 configure request, or a Wayland commit of a new size that
+ doesn't answer a configure. A Wayland client answering a configure with a
+ slightly different size, as foot does to fit whole character cells,
+ keeps being fitted.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Bug: https://github.com/swaywm/sway/issues/9368
+Bug: https://github.com/swaywm/sway/issues/9374
+Bug: https://github.com/swaywm/sway/issues/9376
+Bug: https://github.com/swaywm/sway/issues/6045
+Bug: https://github.com/swaywm/sway/issues/6561
+Forwarded: no
+Applied-Upstream: no
+Last-Update: 2026-12-02
+--- a/include/sway/config.h
++++ b/include/sway/config.h
+@@ -611,6 +611,7 @@ struct sway_config {
+ 		struct sway_container *container;
+ 		struct sway_workspace *workspace;
+ 		bool node_overridden; // True if the node is selected by means other than focus
++		bool skip_remaining_matches; // Set by a handler to stop criteria iteration
+ 		struct {
+ 			int argc;
+ 			char **argv;
+--- a/include/sway/tree/container.h
++++ b/include/sway/tree/container.h
+@@ -137,6 +137,13 @@ struct sway_container {
+ 	// Hidden scratchpad containers have a NULL parent.
+ 	bool scratchpad;
+ 
++	// Indicates that the scratchpad container was tiled when it was sent to
++	// the scratchpad and has not been moved or resized since, neither by the
++	// user nor by the client while visible. Such containers are resized and
++	// centered each time they are shown from the scratchpad.
++	// Unused for non-scratchpad windows.
++	bool scratchpad_fresh;
++
+ 	// Stores last output size and position for adjusting coordinates of
+ 	// scratchpad windows.
+ 	// Unused for non-scratchpad windows.
+@@ -343,6 +350,13 @@ bool container_is_scratchpad_hidden(stru
+ 
+ bool container_is_scratchpad_hidden_or_child(struct sway_container *con);
+ 
++/**
++ * The client of a view in this container chose its own geometry. If the
++ * container is, or is inside, a visible scratchpad window, that scratchpad
++ * window stops being refitted each time it is shown.
++ */
++void container_scratchpad_client_touched(struct sway_container *con);
++
+ bool container_is_sticky(struct sway_container *con);
+ 
+ bool container_is_sticky_or_child(struct sway_container *con);
+--- a/include/sway/tree/view.h
++++ b/include/sway/tree/view.h
+@@ -124,6 +124,9 @@ struct sway_view {
+ struct sway_xdg_shell_view {
+ 	struct sway_view view;
+ 
++	// Configure serial acknowledged by the previous commit
++	uint32_t last_configure_serial;
++
+ 	struct wl_listener commit;
+ 	struct wl_listener request_move;
+ 	struct wl_listener request_resize;
+--- a/include/sway/xwayland.h
++++ b/include/sway/xwayland.h
+@@ -28,4 +28,7 @@ struct sway_xwayland {
+ 
+ void handle_xwayland_ready(struct wl_listener *listener, void *data);
+ 
++bool handle_xwayland_event(struct wlr_xwayland *wlr_xwayland,
++		xcb_generic_event_t *event);
++
+ #endif
+--- a/sway/commands.c
++++ b/sway/commands.c
+@@ -316,12 +316,16 @@ list_t *execute_command(char *_exec, str
+ 					cmd_results_new(CMD_FAILURE, "No matching node."));
+ 		} else {
+ 			struct cmd_results *fail_res = NULL;
++			config->handler_context.skip_remaining_matches = false;
+ 			for (int i = 0; i < containers->length; ++i) {
+ 				struct sway_container *container = containers->items[i];
+ 				set_config_node(&container->node, true);
+ 				struct cmd_results *res = handler->handle(argc-1, argv+1);
+ 				if (res->status == CMD_SUCCESS) {
+ 					free_cmd_results(res);
++					if (config->handler_context.skip_remaining_matches) {
++						break;
++					}
+ 				} else {
+ 					// last failure will take precedence
+ 					if (fail_res) {
+--- a/sway/commands/focus.c
++++ b/sway/commands/focus.c
+@@ -6,6 +6,7 @@
+ #include "sway/input/input-manager.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/seat.h"
++#include "sway/ipc-server.h"
+ #include "sway/output.h"
+ #include "sway/tree/arrange.h"
+ #include "sway/tree/root.h"
+@@ -385,6 +386,12 @@ struct cmd_results *cmd_focus(int argc,
+ 
+ 		if (container_is_scratchpad_hidden_or_child(container)) {
+ 			root_scratchpad_show(container);
++			// Report the move like "scratchpad show" does, for the
++			// scratchpad container that was brought back.
++			ipc_event_window(container_toplevel_ancestor(container), "move");
++			// Focusing could otherwise show several scratchpad windows at
++			// once, so stop at the first one when matching criteria.
++			config->handler_context.skip_remaining_matches = true;
+ 		}
+ 		// if we are switching to a container under a fullscreen window, we first
+ 		// need to exit fullscreen so that the newly focused container becomes visible
+--- a/sway/commands/move.c
++++ b/sway/commands/move.c
+@@ -522,24 +522,36 @@ static struct cmd_results *cmd_move_cont
+ 	struct sway_node *node = config->handler_context.node;
+ 	struct sway_workspace *workspace = config->handler_context.workspace;
+ 	struct sway_container *container = config->handler_context.container;
++	// A focused workspace moved to another workspace or output takes its
++	// floating children along with its tiling children.
++	bool carry_floating = node->type == N_WORKSPACE &&
++		(strcasecmp(argv[0], "workspace") == 0 ||
++		 strcasecmp(argv[0], "output") == 0);
+ 	if (node->type == N_WORKSPACE) {
+-		if (workspace->tiling->length == 0) {
++		if (workspace->tiling->length == 0 &&
++				(!carry_floating || workspace->floating->length == 0)) {
+ 			return cmd_results_new(CMD_FAILURE,
+ 					"Can't move an empty workspace");
+ 		}
+-		container = workspace_wrap_children(workspace);
++		container = workspace->tiling->length ?
++			workspace_wrap_children(workspace) : NULL;
+ 	}
+ 
+-	if (container->pending.fullscreen_mode == FULLSCREEN_GLOBAL) {
++	if (container &&
++			container->pending.fullscreen_mode == FULLSCREEN_GLOBAL) {
+ 		return cmd_results_new(CMD_FAILURE,
+ 				"Can't move fullscreen global container");
+ 	}
+ 
+ 	struct sway_seat *seat = config->handler_context.seat;
+-	struct sway_container *old_parent = container->pending.parent;
+-	struct sway_workspace *old_ws = container->pending.workspace;
++	struct sway_container *old_parent =
++		container ? container->pending.parent : NULL;
++	struct sway_workspace *old_ws =
++		container ? container->pending.workspace : workspace;
+ 	struct sway_output *old_output = old_ws ? old_ws->output : NULL;
+ 	struct sway_node *destination = NULL;
++	// The workspace the floating children of a focused workspace go to
++	struct sway_workspace *floating_dest = NULL;
+ 
+ 	// determine destination
+ 	if (strcasecmp(argv[0], "workspace") == 0) {
+@@ -594,7 +606,7 @@ static struct cmd_results *cmd_move_cont
+ 			// We have to create the workspace, but if the container is
+ 			// sticky and the workspace is going to be created on the same
+ 			// output, we'll bail out first.
+-			if (container_is_sticky_or_child(container)) {
++			if (container && container_is_sticky_or_child(container)) {
+ 				struct sway_output *new_output =
+ 					workspace_get_initial_output(ws_name);
+ 				if (old_output == new_output) {
+@@ -608,15 +620,18 @@ static struct cmd_results *cmd_move_cont
+ 			arrange_workspace(ws);
+ 		}
+ 		free(ws_name);
++		floating_dest = ws;
+ 		struct sway_container *dst = seat_get_focus_inactive_tiling(seat, ws);
+ 		destination = dst ? &dst->node : &ws->node;
+ 	} else if (strcasecmp(argv[0], "output") == 0) {
+-		struct sway_output *new_output = output_in_direction(argv[1],
+-				old_output, container->pending.x, container->pending.y);
++		struct sway_output *new_output = output_in_direction(argv[1], old_output,
++				container ? container->pending.x : workspace->x,
++				container ? container->pending.y : workspace->y);
+ 		if (!new_output) {
+ 			return cmd_results_new(CMD_FAILURE,
+ 				"Can't find output with name/direction '%s'", argv[1]);
+ 		}
++		floating_dest = output_get_active_workspace(new_output);
+ 		destination = seat_get_focus_inactive(seat, &new_output->node);
+ 	} else if (strcasecmp(argv[0], "mark") == 0) {
+ 		struct sway_container *dest_con = container_find_mark(argv[1]);
+@@ -634,7 +649,7 @@ static struct cmd_results *cmd_move_cont
+ 		return cmd_move_to_scratchpad();
+ 	}
+ 
+-	if (container_is_sticky_or_child(container) && old_output &&
++	if (container && container_is_sticky_or_child(container) && old_output &&
+ 			node_has_ancestor(destination, &old_output->node)) {
+ 		return cmd_results_new(CMD_FAILURE, "Can't move sticky "
+ 				"container to another workspace on the same output");
+@@ -649,12 +664,40 @@ static struct cmd_results *cmd_move_cont
+ 	// save focus, in case it needs to be restored
+ 	struct sway_node *focus = seat_get_focus(seat);
+ 
++	// move the floating children of a focused workspace, keeping their size
++	// and mapping their position if the output changes
++	bool moved_floating = false;
++	if (carry_floating && floating_dest && floating_dest != workspace) {
++		list_t *floating = create_list();
++		list_cat(floating, workspace->floating);
++		for (int i = 0; i < floating->length; ++i) {
++			struct sway_container *child = floating->items[i];
++			if (child->pending.fullscreen_mode == FULLSCREEN_GLOBAL) {
++				continue;
++			}
++			// Sticky windows stay on the workspace shown on their output
++			if (container_is_sticky(child) &&
++					floating_dest->output == workspace->output) {
++				continue;
++			}
++			container_move_to_workspace(child, floating_dest);
++			if (!child->view) {
++				// Views report their own move event
++				ipc_event_window(child, "move");
++			}
++			moved_floating = true;
++		}
++		list_free(floating);
++	}
++
+ 	// move container
+-	if (container_is_scratchpad_hidden_or_child(container)) {
++	if (container && container_is_scratchpad_hidden_or_child(container)) {
+ 		container_detach(container);
+ 		root_scratchpad_show(container);
+ 	}
+-	switch (destination->type) {
++	// A workspace holding only floating windows has no tiling container to
++	// move (N_ROOT is not a valid destination, so nothing happens)
++	switch (container ? destination->type : N_ROOT) {
+ 	case N_WORKSPACE:
+ 		container_move_to_workspace(container, destination->sway_workspace);
+ 		break;
+@@ -691,7 +734,7 @@ static struct cmd_results *cmd_move_cont
+ 	}
+ 
+ 	// restore focus
+-	if (focus == &container->node) {
++	if (container && focus == &container->node) {
+ 		focus = NULL;
+ 		if (old_parent) {
+ 			focus = seat_get_focus_inactive(seat, &old_parent->node);
+@@ -717,6 +760,9 @@ static struct cmd_results *cmd_move_cont
+ 			arrange_workspace(old_ws);
+ 		}
+ 		arrange_node(node_get_parent(destination));
++		if (moved_floating && !floating_dest->node.destroying) {
++			arrange_workspace(floating_dest);
++		}
+ 	}
+ 
+ 	return cmd_results_new(CMD_SUCCESS, NULL);
+@@ -842,6 +888,7 @@ static struct cmd_results *cmd_move_in_d
+ 			break;
+ 		}
+ 		container_floating_move_to(container, lx, ly);
++		container->scratchpad_fresh = false;
+ 		return cmd_results_new(CMD_SUCCESS, NULL);
+ 	}
+ 	struct sway_workspace *old_ws = container->pending.workspace;
+@@ -917,6 +964,7 @@ static struct cmd_results *cmd_move_to_p
+ 
+ 	/* Actually move the container. */
+ 	container_floating_move_to(container, lx, ly);
++	container->scratchpad_fresh = false;
+ 	return cmd_results_new(CMD_SUCCESS, NULL);
+ }
+ 
+@@ -1059,23 +1107,11 @@ static struct cmd_results *cmd_move_to_p
+ 		ly.amount += ws->y;
+ 	}
+ 	container_floating_move_to(container, lx.amount, ly.amount);
++	container->scratchpad_fresh = false;
+ 	return cmd_results_new(CMD_SUCCESS, NULL);
+ }
+ 
+-static struct cmd_results *cmd_move_to_scratchpad(void) {
+-	struct sway_node *node = config->handler_context.node;
+-	struct sway_container *con = config->handler_context.container;
+-	struct sway_workspace *ws = config->handler_context.workspace;
+-	if (node->type == N_WORKSPACE && ws->tiling->length == 0) {
+-		return cmd_results_new(CMD_INVALID,
+-				"Can't move an empty workspace to the scratchpad");
+-	}
+-	if (node->type == N_WORKSPACE) {
+-		// Wrap the workspace's children in a container
+-		con = workspace_wrap_children(ws);
+-		ws->layout = L_HORIZ;
+-	}
+-
++static void move_container_to_scratchpad(struct sway_container *con) {
+ 	// If the container is in a floating split container,
+ 	// operate on the split container instead of the child.
+ 	if (container_is_floating_or_child(con)) {
+@@ -1089,6 +1125,49 @@ static struct cmd_results *cmd_move_to_s
+ 	} else if (con->pending.workspace) {
+ 		root_scratchpad_hide(con);
+ 	}
++}
++
++static struct cmd_results *cmd_move_to_scratchpad(void) {
++	struct sway_node *node = config->handler_context.node;
++	struct sway_container *con = config->handler_context.container;
++	struct sway_workspace *ws = config->handler_context.workspace;
++	if (node->type == N_WORKSPACE) {
++		if (ws->tiling->length == 0 && ws->floating->length == 0) {
++			return cmd_results_new(CMD_INVALID,
++					"Can't move an empty workspace to the scratchpad");
++		}
++		// Send each tiling and floating child of the workspace to the
++		// scratchpad separately, most recently focused first, so they are
++		// shown again in that order
++		struct sway_seat *seat = config->handler_context.seat;
++		list_t *children = create_list();
++		struct sway_seat_node *current;
++		wl_list_for_each(current, &seat->focus_stack, link) {
++			struct sway_node *child = current->node;
++			if (child->type == N_CONTAINER &&
++					node_get_parent(child) == &ws->node) {
++				list_add(children, child->sway_container);
++			}
++		}
++		// Children the seat has no focus history for come last
++		for (int i = 0; i < ws->tiling->length; ++i) {
++			if (list_find(children, ws->tiling->items[i]) == -1) {
++				list_add(children, ws->tiling->items[i]);
++			}
++		}
++		for (int i = 0; i < ws->floating->length; ++i) {
++			if (list_find(children, ws->floating->items[i]) == -1) {
++				list_add(children, ws->floating->items[i]);
++			}
++		}
++		for (int i = 0; i < children->length; ++i) {
++			move_container_to_scratchpad(children->items[i]);
++		}
++		list_free(children);
++		return cmd_results_new(CMD_SUCCESS, NULL);
++	}
++
++	move_container_to_scratchpad(con);
+ 	return cmd_results_new(CMD_SUCCESS, NULL);
+ }
+ 
+--- a/sway/commands/resize.c
++++ b/sway/commands/resize.c
+@@ -240,6 +240,7 @@ static struct cmd_results *resize_adjust
+ 	con->pending.content_y += grow_y;
+ 	con->pending.content_width += grow_width;
+ 	con->pending.content_height += grow_height;
++	con->scratchpad_fresh = false;
+ 
+ 	arrange_container(con);
+ 
+@@ -411,6 +412,7 @@ static struct cmd_results *resize_set_fl
+ 	con->pending.content_y -= grow_height / 2;
+ 	con->pending.content_width += grow_width;
+ 	con->pending.content_height += grow_height;
++	con->scratchpad_fresh = false;
+ 
+ 	arrange_container(con);
+ 
+--- a/sway/commands/scratchpad.c
++++ b/sway/commands/scratchpad.c
+@@ -52,7 +52,7 @@ static void scratchpad_toggle_auto(void)
+ 	// In this case we move it to the current workspace.
+ 	for (int i = 0; i < root->scratchpad->length; ++i) {
+ 		struct sway_container *con = root->scratchpad->items[i];
+-		if (con->pending.parent) {
++		if (con->pending.workspace) {
+ 			sway_log(SWAY_DEBUG,
+ 					"Moving a visible scratchpad window (%s) to this workspace",
+ 					con->title);
+@@ -62,11 +62,18 @@ static void scratchpad_toggle_auto(void)
+ 		}
+ 	}
+ 
+-	// Take the container at the bottom of the scratchpad list
+-	if (!sway_assert(root->scratchpad->length, "Scratchpad is empty")) {
++	// Take the hidden container at the bottom of the scratchpad list
++	struct sway_container *con = NULL;
++	for (int i = 0; i < root->scratchpad->length; ++i) {
++		struct sway_container *candidate = root->scratchpad->items[i];
++		if (container_is_scratchpad_hidden(candidate)) {
++			con = candidate;
++			break;
++		}
++	}
++	if (!sway_assert(con, "No hidden scratchpad window to show")) {
+ 		return;
+ 	}
+-	struct sway_container *con = root->scratchpad->items[0];
+ 	sway_log(SWAY_DEBUG, "Showing %s from list", con->title);
+ 	root_scratchpad_show(con);
+ 	ipc_event_window(con, "move");
+--- a/sway/desktop/xdg_shell.c
++++ b/sway/desktop/xdg_shell.c
+@@ -299,6 +299,13 @@ static void handle_commit(struct wl_list
+ 		return;
+ 	}
+ 
++	// A commit that acknowledges a new configure answers it, possibly with an
++	// adjusted size (e.g. a whole number of character cells).
++	bool answers_configure = xdg_surface->current.configure_serial !=
++		xdg_shell_view->last_configure_serial;
++	xdg_shell_view->last_configure_serial =
++		xdg_surface->current.configure_serial;
++
+ 	struct wlr_box *new_geo = &xdg_surface->geometry;
+ 	bool new_size = new_geo->width != view->geometry.width ||
+ 			new_geo->height != view->geometry.height ||
+@@ -310,6 +317,18 @@ static void handle_commit(struct wl_list
+ 		// containers, we resize the container to match. For tiling containers,
+ 		// we only recenter the surface.
+ 		memcpy(&view->geometry, new_geo, sizeof(struct wlr_box));
++		// A visible scratchpad window that, without answering a configure,
++		// commits a size other than the one it last acknowledged has chosen
++		// its own size, so it is no longer resized each time it is shown.
++		// For a window inside a scratchpad group, this applies to the whole
++		// group.
++		struct wlr_xdg_toplevel_state *acked =
++			&view->wlr_xdg_toplevel->current;
++		if (!answers_configure &&
++				((acked->width && new_geo->width != acked->width) ||
++				(acked->height && new_geo->height != acked->height))) {
++			container_scratchpad_client_touched(view->container);
++		}
+ 		if (container_is_floating(view->container)) {
+ 			view_update_size(view);
+ 			// Only set the toplevel size the current container actually has a size.
+--- a/sway/desktop/xwayland.c
++++ b/sway/desktop/xwayland.c
+@@ -880,6 +880,43 @@ void handle_xwayland_surface(struct wl_l
+ 	create_xwayland_view(xsurface);
+ }
+ 
++static bool container_has_x11_window(struct sway_container *con, void *data) {
++	xcb_window_t *window = data;
++	return con->view && con->view->type == SWAY_VIEW_XWAYLAND &&
++		con->view->wlr_xwayland_surface->window_id == *window;
++}
++
++/**
++ * Inspect X11 events before the XWM handles them. A visible scratchpad window
++ * that sends a configure request has chosen its own geometry, so it is no
++ * longer resized each time it is shown. When the window is inside a scratchpad
++ * group, the whole group is. This also covers requests the XWM drops, such as
++ * stacking-only ones. Requests made while hidden don't count.
++ */
++bool handle_xwayland_event(struct wlr_xwayland *wlr_xwayland,
++		xcb_generic_event_t *event) {
++	if ((event->response_type & ~0x80) != XCB_CONFIGURE_REQUEST) {
++		return false;
++	}
++	xcb_configure_request_event_t *ev =
++		(xcb_configure_request_event_t *)event;
++	for (int i = 0; i < root->scratchpad->length; ++i) {
++		struct sway_container *con = root->scratchpad->items[i];
++		if (container_is_scratchpad_hidden(con)) {
++			continue;
++		}
++		struct sway_container *match =
++			container_has_x11_window(con, &ev->window) ? con :
++			container_find_child(con, container_has_x11_window, &ev->window);
++		if (match) {
++			container_scratchpad_client_touched(match);
++			break;
++		}
++	}
++	// Let the XWM handle the request as usual
++	return false;
++}
++
+ void handle_xwayland_ready(struct wl_listener *listener, void *data) {
+ 	struct sway_server *server =
+ 		wl_container_of(listener, server, xwayland_ready);
+--- a/sway/input/seatop_move_floating.c
++++ b/sway/input/seatop_move_floating.c
+@@ -38,6 +38,7 @@ static void handle_pointer_motion(struct
+ 	struct seatop_move_floating_event *e = seat->seatop_data;
+ 	struct wlr_cursor *cursor = seat->cursor->cursor;
+ 	container_floating_move_to(e->con, cursor->x - e->dx, cursor->y - e->dy);
++	e->con->scratchpad_fresh = false;
+ 	transaction_commit_dirty();
+ }
+ 
+--- a/sway/input/seatop_resize_floating.c
++++ b/sway/input/seatop_resize_floating.c
+@@ -140,6 +140,7 @@ static void handle_pointer_motion(struct
+ 	con->pending.content_y += relative_grow_y;
+ 	con->pending.content_width += relative_grow_width;
+ 	con->pending.content_height += relative_grow_height;
++	con->scratchpad_fresh = false;
+ 
+ 	arrange_container(con);
+ 	transaction_commit_dirty();
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -523,6 +523,8 @@ bool server_start(struct sway_server *se
+ 			wl_signal_add(&server->xwayland.wlr_xwayland->events.ready,
+ 				&server->xwayland_ready);
+ 			server->xwayland_ready.notify = handle_xwayland_ready;
++			server->xwayland.wlr_xwayland->user_event_handler =
++				handle_xwayland_event;
+ 
+ 			setenv("DISPLAY", server->xwayland.wlr_xwayland->display_name, true);
+ 
+--- a/sway/sway.5.scd
++++ b/sway/sway.5.scd
+@@ -256,7 +256,9 @@ set|plus|minus|toggle <amount>
+ *move* [--no-auto-back-and-forth] [container|window] [to] workspace [number] <name>
+ 	Moves the focused container to the specified workspace. The string _number_
+ 	is optional and is used to match a workspace with the same number, even if
+-	it has a different name.
++	it has a different name. If a workspace is focused, its floating windows
++	are moved along with its tiling windows, keeping their size. Sticky
++	windows stay if the target workspace is on the same output.
+ 
+ *move* [container|window] [to] workspace prev|next|current
+ 	Moves the focused container to the previous, next or current workspace on
+@@ -270,14 +272,18 @@ set|plus|minus|toggle <amount>
+ 	Moves the focused container to previously focused workspace.
+ 
+ *move* [container|window] [to] output <name-or-id>|current
+-	Moves the focused container to the specified output.
++	Moves the focused container to the specified output. If a workspace is
++	focused, its floating windows are moved along with its tiling windows to
++	the workspace shown on that output.
+ 
+ *move* [container|window] [to] output up|right|down|left
+ 	Moves the focused container to next output in the specified
+ 	direction.
+ 
+ *move* [container|window] [to] scratchpad
+-	Moves the focused container to the scratchpad.
++	Moves the focused container to the scratchpad. If a workspace is focused,
++	each of its tiling and floating children is moved to the scratchpad
++	separately, most recently focused first.
+ 
+ *move* workspace [to] output <name-or-id>|current
+ 	Moves the focused workspace to the specified output.
+@@ -328,7 +334,14 @@ set|plus|minus|toggle <amount>
+ 
+ *scratchpad* show
+ 	Shows a window from the scratchpad. Repeatedly using this command will
+-	cycle through the windows in the scratchpad.
++	cycle through the windows in the scratchpad. If the focused window is a
++	scratchpad window, it is hidden. Otherwise, a scratchpad window that is
++	visible on the focused workspace is focused, or one that is visible on
++	another workspace is moved to the focused workspace. If no scratchpad
++	window is visible, the one that has been hidden the longest is shown.
++	Windows that were tiled when they were moved to the scratchpad are resized
++	and centered each time they are shown, until they are moved or resized,
++	or until they change their own geometry while visible.
+ 
+ *shortcuts_inhibitor* enable|disable
+ 	Enables or disables the ability of clients to inhibit keyboard
+--- a/sway/tree/container.c
++++ b/sway/tree/container.c
+@@ -1536,6 +1536,8 @@ void container_replace(struct sway_conta
+ 		struct sway_container *replacement) {
+ 	enum sway_fullscreen_mode fullscreen = container->pending.fullscreen_mode;
+ 	bool scratchpad = container->scratchpad;
++	// The replacement takes over the scratchpad window, untouched or not
++	bool scratchpad_fresh = container->scratchpad_fresh;
+ 	struct sway_workspace *ws = NULL;
+ 	if (fullscreen != FULLSCREEN_NONE) {
+ 		container_fullscreen_disable(container);
+@@ -1555,6 +1557,7 @@ void container_replace(struct sway_conta
+ 	}
+ 	if (scratchpad) {
+ 		root_scratchpad_add_container(replacement, ws);
++		replacement->scratchpad_fresh = scratchpad_fresh;
+ 	}
+ 	switch (fullscreen) {
+ 	case FULLSCREEN_WORKSPACE:
+@@ -1704,6 +1707,13 @@ bool container_is_scratchpad_hidden(stru
+ 	return con->scratchpad && !con->pending.workspace;
+ }
+ 
++void container_scratchpad_client_touched(struct sway_container *con) {
++	struct sway_container *top = container_toplevel_ancestor(con);
++	if (top->scratchpad && !container_is_scratchpad_hidden(top)) {
++		top->scratchpad_fresh = false;
++	}
++}
++
+ bool container_is_scratchpad_hidden_or_child(struct sway_container *con) {
+ 	con = container_toplevel_ancestor(con);
+ 	return con->scratchpad && !con->pending.workspace;
+--- a/sway/tree/root.c
++++ b/sway/tree/root.c
+@@ -1,3 +1,4 @@
++#include <math.h>
+ #include <stdbool.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -101,6 +102,10 @@ void root_scratchpad_add_container(struc
+ 		return;
+ 	}
+ 
++	struct sway_seat *seat = input_manager_current_seat();
++	struct sway_node *focus = seat_get_focus_inactive(seat, &root->node);
++	bool had_focus = focus &&
++		(focus == &con->node || node_has_ancestor(focus, &con->node));
+ 	struct sway_container *parent = con->pending.parent;
+ 	struct sway_workspace *workspace = con->pending.workspace;
+ 
+@@ -112,7 +117,9 @@ void root_scratchpad_add_container(struc
+ 	}
+ 
+ 	// When a tiled window is sent to scratchpad, center and resize it.
+-	if (!container_is_floating(con)) {
++	// It is resized again whenever it is shown, until it is moved or resized.
++	con->scratchpad_fresh = !container_is_floating(con);
++	if (con->scratchpad_fresh) {
+ 		container_set_floating(con, true);
+ 		container_floating_set_default_size(con);
+ 		container_floating_move_to_center(con);
+@@ -125,8 +132,7 @@ void root_scratchpad_add_container(struc
+ 		workspace_add_floating(ws, con);
+ 	}
+ 
+-	if (!ws) {
+-		struct sway_seat *seat = input_manager_current_seat();
++	if (!ws && had_focus) {
+ 		struct sway_node *new_focus = NULL;
+ 		if (parent) {
+ 			arrange_container(parent);
+@@ -137,6 +143,10 @@ void root_scratchpad_add_container(struc
+ 			new_focus = seat_get_focus_inactive(seat, &workspace->node);
+ 		}
+ 		seat_set_focus(seat, new_focus);
++	} else if (!ws) {
++		// The container didn't have focus, so leave focus where it is
++		arrange_workspace(workspace);
++		workspace_consider_destroy(workspace);
+ 	}
+ 
+ 	ipc_event_window(con, "move");
+@@ -150,10 +160,35 @@ void root_scratchpad_remove_container(st
+ 	int index = list_find(root->scratchpad, con);
+ 	if (index != -1) {
+ 		list_del(root->scratchpad, index);
+-		ipc_event_window(con, "move");
++		// A closing window only reports that it closed
++		if (!con->node.destroying) {
++			ipc_event_window(con, "move");
++		}
+ 	}
+ }
+ 
++/**
++ * Size a container that was untouched in the scratchpad for the output it is
++ * shown on, and center it on its workspace.
++ */
++static void scratchpad_fit_to_output(struct sway_container *con,
++		struct wlr_box *output_box) {
++	int min_width, max_width, min_height, max_height;
++	floating_calculate_constraints(&min_width, &max_width,
++			&min_height, &max_height);
++	double width = fmax(min_width, fmin(output_box->width * 0.5, max_width));
++	double height = fmax(min_height, fmin(output_box->height * 0.75, max_height));
++	if (!con->view) {
++		con->pending.width = width;
++		con->pending.height = height;
++	} else {
++		con->pending.content_width = width;
++		con->pending.content_height = height;
++		container_set_geometry_from_content(con);
++	}
++	container_floating_move_to_center(con);
++}
++
+ void root_scratchpad_show(struct sway_container *con) {
+ 	struct sway_seat *seat = input_manager_current_seat();
+ 	struct sway_workspace *new_ws = seat_get_focused_workspace(seat);
+@@ -190,7 +225,11 @@ void root_scratchpad_show(struct sway_co
+ 	if (new_ws->output) {
+ 		struct wlr_box output_box;
+ 		output_get_box(new_ws->output, &output_box);
+-		floating_fix_coordinates(con, &con->transform, &output_box);
++		if (!old_ws && con->scratchpad_fresh) {
++			scratchpad_fit_to_output(con, &output_box);
++		} else {
++			floating_fix_coordinates(con, &con->transform, &output_box);
++		}
+ 	}
+ 	set_container_transform(new_ws, con);
+ 

@@ -71,3 +71,7 @@ Restrictions: allow-stderr
 Tests: output-mirroring-manager
 Depends: sway-regolith, dbus, jq, wlr-randr
 Restrictions: allow-stderr
+
+Tests: scratchpad-like-i3
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
