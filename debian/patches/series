@@ -23,3 +23,4 @@
 24-output-mirroring-manager.patch
 27-swaybar-font-height-freeze.patch
 25-tiling-drag-i3-modes.patch
+46-tiling-resize-preview.patch
