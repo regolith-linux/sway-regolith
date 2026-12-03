@@ -1,0 +1,724 @@
+Description: Add tiling_resize preview, an i3-style mouse resize of tiled windows
+ In the i3 session, dragging the border between two tiled windows (or
+ using the floating modifier and the resize button on a tiled window)
+ shows a thin line in the focused border colour. The windows don't move
+ until the button is released, and a key press abandons the drag. In the
+ sway session the same gesture resizes the windows on every pointer
+ motion: each affected client is asked to redraw at a new size on each
+ step, which makes clients that are slow to redraw lag and flicker, and a
+ drag started by mistake can't be aborted.
+ .
+ A new command, tiling_resize live|preview, chooses between the two. It
+ is accepted in the config file and at run time; anything else is
+ rejected. live, the default, keeps the current behaviour exactly.
+ .
+ With preview, a mouse resize of tiled windows leaves the tree untouched
+ while the button is held. A line two pixels thick, in the
+ client.focused border colour, is shown along the grabbed edge from the
+ moment the button goes down (one line per axis for a corner resize with
+ the floating modifier), in the middle of the inner gap if there is one.
+ Each motion replays the live resize code on the previewed fractions and
+ then puts the tree back, so the line stops where a live drag would stop
+ and the layout applied on release is exactly the one a live drag gives.
+ Clients get their new size once, when the last button is released. A
+ press and release without motion changes nothing.
+ .
+ Any key pressed during the drag cancels it and is then handled as
+ usual (bindings fire, other keys reach the focused window); modifiers
+ held before the drag started don't cancel it. resize grow, shrink and
+ set on a window of the split cancel the drag too, then act on the sizes
+ from before the drag. The drag is abandoned without applying anything
+ if one of its windows closes, or if a command or client moves, swaps or
+ rearranges the windows involved. Floating windows are always resized
+ live. A run-time change takes effect from the next drag. sway(5)
+ documents the command.
+ .
+ Seat operations get an optional keyboard_key hook, called from
+ sway_keyboard_handle_key() before bindings and clients see the key,
+ which only the preview resize uses. On top of 07-keyboard-accessibility,
+ 13-a11y-keyboard-monitor and 45-click-assist, a key only cancels the
+ drag once it is delivered: keys taken by mouse keys, dropped by bounce
+ or slow keys, or grabbed by a screen reader don't cancel it. On top of
+ 42-command-failures-like-i3, resize set and resize grow/shrink cancel a
+ preview of their window's split right after checking their target.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-10
+---
+--- a/include/sway/commands.h
++++ b/include/sway/commands.h
+@@ -190,6 +190,7 @@ sway_cmd cmd_swaynag_command;
+ sway_cmd cmd_swap;
+ sway_cmd cmd_tiling_drag;
+ sway_cmd cmd_tiling_drag_threshold;
++sway_cmd cmd_tiling_resize;
+ sway_cmd cmd_title_align;
+ sway_cmd cmd_title_format;
+ sway_cmd cmd_titlebar_border_thickness;
+--- a/include/sway/config.h
++++ b/include/sway/config.h
+@@ -514,6 +514,11 @@ enum mouse_warping_mode {
+ 	WARP_CONTAINER,
+ };
+ 
++enum tiling_resize_mode {
++	TILING_RESIZE_LIVE,
++	TILING_RESIZE_PREVIEW,
++};
++
+ enum alignment {
+ 	ALIGN_LEFT,
+ 	ALIGN_CENTER,
+@@ -592,6 +597,7 @@ struct sway_config {
+ 	enum tiling_drag_mode tiling_drag;
+ 	int tiling_drag_threshold;
+ 	uint32_t tiling_drag_swap_mod;
++	enum tiling_resize_mode tiling_resize;
+ 
+ 	enum smart_gaps_mode smart_gaps;
+ 	int gaps_inner;
+--- a/include/sway/input/seat.h
++++ b/include/sway/input/seat.h
+@@ -52,6 +52,8 @@ struct sway_seatop_impl {
+ 			struct sway_tablet_tool *tool, uint32_t time_msec);
+ 	void (*tablet_tool_tip)(struct sway_seat *seat, struct sway_tablet_tool *tool,
+ 			uint32_t time_msec, enum wlr_tablet_tool_tip_state state);
++	void (*keyboard_key)(struct sway_seat *seat, uint32_t time_msec,
++			uint32_t keycode, enum wl_keyboard_key_state state);
+ 	void (*end)(struct sway_seat *seat);
+ 	void (*unref)(struct sway_seat *seat, struct sway_container *con);
+ 	bool allow_set_cursor;
+@@ -309,6 +311,12 @@ void seatop_begin_resize_floating(struct sway_seat *seat,
+ void seatop_begin_resize_tiling(struct sway_seat *seat,
+ 		struct sway_container *con, enum wlr_edges edge);
+ 
++/**
++ * Cancels, on every seat, a preview resize of a split that con is a window
++ * of, leaving every window at the size it had before the drag.
++ */
++void seatop_resize_tiling_cancel_preview(struct sway_container *con);
++
+ struct sway_container *seat_get_focus_inactive_floating(struct sway_seat *seat,
+ 		struct sway_workspace *workspace);
+ 
+@@ -323,6 +331,12 @@ void seatop_button(struct sway_seat *seat, uint32_t time_msec,
+ 
+ void seatop_pointer_motion(struct sway_seat *seat, uint32_t time_msec);
+ 
++/**
++ * Notifies the seatop of a key event, before the key is processed further.
++ */
++void seatop_keyboard_key(struct sway_seat *seat, uint32_t time_msec,
++		uint32_t keycode, enum wl_keyboard_key_state state);
++
+ void seatop_pointer_axis(struct sway_seat *seat,
+ 		struct wlr_pointer_axis_event *event);
+ 
+--- a/sway/commands.c
++++ b/sway/commands.c
+@@ -89,6 +89,7 @@ static const struct cmd_handler handlers[] = {
+ 	{ "smart_gaps", cmd_smart_gaps },
+ 	{ "tiling_drag", cmd_tiling_drag },
+ 	{ "tiling_drag_threshold", cmd_tiling_drag_threshold },
++	{ "tiling_resize", cmd_tiling_resize },
+ 	{ "title_align", cmd_title_align },
+ 	{ "titlebar_border_thickness", cmd_titlebar_border_thickness },
+ 	{ "titlebar_padding", cmd_titlebar_padding },
+--- a/sway/commands/resize.c
++++ b/sway/commands/resize.c
+@@ -7,6 +7,7 @@
+ #include <strings.h>
+ #include <wlr/util/edges.h>
+ #include "sway/commands.h"
++#include "sway/input/seat.h"
+ #include "sway/tree/arrange.h"
+ #include "sway/tree/view.h"
+ #include "sway/tree/workspace.h"
+@@ -639,11 +640,15 @@ static struct cmd_results *cmd_resize_set(int argc, char **argv) {
+ 		}
+ 	}
+ 
+-	// If 0, don't resize that dimension
+ 	struct sway_container *con = config->handler_context.container;
+ 	if ((error = check_resize_target(con))) {
+ 		return error;
+ 	}
++	// Cancel any preview drag of this window's split first, so that the
++	// command acts on the layout the windows had before the drag
++	seatop_resize_tiling_cancel_preview(con);
++
++	// If 0, don't resize that dimension
+ 	bool width_given = width.amount > 0;
+ 	bool height_given = height.amount > 0;
+ 	if (width.amount <= 0) {
+@@ -722,6 +727,7 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
+ 	if ((error = check_resize_target(con))) {
+ 		return error;
+ 	}
++	seatop_resize_tiling_cancel_preview(con);
+ 	if (container_is_floating(con)) {
+ 		// Floating containers can only resize in px. Choose an amount which
+ 		// uses px, with fallback to an amount that specified no unit.
+--- /dev/null
++++ b/sway/commands/tiling_resize.c
+@@ -0,0 +1,21 @@
++#include <string.h>
++#include "sway/commands.h"
++#include "sway/config.h"
++
++struct cmd_results *cmd_tiling_resize(int argc, char **argv) {
++	struct cmd_results *error = NULL;
++	if ((error = checkarg(argc, "tiling_resize", EXPECTED_EQUAL_TO, 1))) {
++		return error;
++	}
++
++	if (strcmp(argv[0], "live") == 0) {
++		config->tiling_resize = TILING_RESIZE_LIVE;
++	} else if (strcmp(argv[0], "preview") == 0) {
++		config->tiling_resize = TILING_RESIZE_PREVIEW;
++	} else {
++		return cmd_results_new(CMD_INVALID,
++				"Expected 'tiling_resize live|preview'");
++	}
++
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
+--- a/sway/config.c
++++ b/sway/config.c
+@@ -285,6 +285,7 @@ static void config_defaults(struct sway_config *config) {
+ 	config->tiling_drag = TILING_DRAG_MODIFIER_OR_TITLEBAR;
+ 	config->tiling_drag_threshold = 9;
+ 	config->tiling_drag_swap_mod = WLR_MODIFIER_SHIFT;
++	config->tiling_resize = TILING_RESIZE_LIVE;
+ 	config->primary_selection = true;
+ 
+ 	config->smart_gaps = SMART_GAPS_OFF;
+--- a/sway/input/keyboard.c
++++ b/sway/input/keyboard.c
+@@ -601,6 +601,11 @@ void sway_keyboard_handle_key(struct sway_keyboard *keyboard,
+ 		return;
+ 	}
+ 
++	// Let the seat operation react before bindings and clients (e.g. a key
++	// cancels a resize preview), then handle the key as usual. Keys taken
++	// above (screen reader, mouse keys) don't reach it.
++	seatop_keyboard_key(seat, event->time_msec, event->keycode, event->state);
++
+ 	bool handled = false;
+ 	// Identify active release binding
+ 	struct sway_binding *binding_released = NULL;
+--- a/sway/input/seat.c
++++ b/sway/input/seat.c
+@@ -1729,6 +1729,13 @@ void seatop_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
+ 	}
+ }
+ 
++void seatop_keyboard_key(struct sway_seat *seat, uint32_t time_msec,
++		uint32_t keycode, enum wl_keyboard_key_state state) {
++	if (seat->seatop_impl->keyboard_key) {
++		seat->seatop_impl->keyboard_key(seat, time_msec, keycode, state);
++	}
++}
++
+ void seatop_pointer_axis(struct sway_seat *seat,
+ 		struct wlr_pointer_axis_event *event) {
+ 	if (seat->seatop_impl->pointer_axis) {
+--- a/sway/input/seatop_resize_tiling.c
++++ b/sway/input/seatop_resize_tiling.c
+@@ -1,12 +1,40 @@
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_scene.h>
+ #include <wlr/util/edges.h>
+ #include "sway/commands.h"
++#include "sway/config.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
++#include "sway/input/input-manager.h"
+ #include "sway/input/seat.h"
++#include "sway/server.h"
+ #include "sway/tree/arrange.h"
+ #include "sway/tree/container.h"
+ #include "sway/tree/view.h"
++#include "log.h"
++
++// Thickness of the line showing where the border will be in preview mode
++#define PREVIEW_LINE_THICKNESS 2
++
++/**
++ * In preview mode the tree is left untouched until the button is released.
++ * The size fractions the siblings would have after the motion so far are
++ * kept here instead. They are swapped into the tree only while the next
++ * motion is computed, using the very same code as a live resize, so the
++ * preview and the final layout are exactly what a live resize gives.
++ */
++struct resize_preview_axis {
++	list_t *siblings;                 // siblings of h_con or v_con
++	enum sway_container_layout layout; // the layout of their parent
++	struct sway_container **cons;     // the siblings at the start of the op
++	int length;
++	double *orig_fractions;           // their size fractions at the start
++	double *fractions;                // their size fractions after the motion
++	struct wlr_scene_rect *line;
++};
+ 
+ struct seatop_resize_tiling_event {
+ 	struct sway_container *con;    // leaf container
+@@ -24,6 +52,9 @@ struct seatop_resize_tiling_event {
+ 	double ref_lx, ref_ly;         // cursor's x/y at start of op
+ 	double h_con_orig_width;       // width of the horizontal ancestor at start
+ 	double v_con_orig_height;      // height of the vertical ancestor at start
++
++	bool preview;
++	struct resize_preview_axis h_preview, v_preview;
+ };
+ 
+ static struct sway_container *container_get_resize_sibling(
+@@ -43,6 +74,14 @@ static struct sway_container *container_get_resize_sibling(
+ 	}
+ }
+ 
++static void arrange_resize_parent(struct sway_container *con) {
++	if (con->pending.parent) {
++		arrange_container(con->pending.parent);
++	} else {
++		arrange_workspace(con->pending.workspace);
++	}
++}
++
+ static void handle_button(struct sway_seat *seat, uint32_t time_msec,
+ 		struct wlr_input_device *device, uint32_t button,
+ 		enum wl_pointer_button_state state) {
+@@ -52,32 +91,27 @@ static void handle_button(struct sway_seat *seat, uint32_t time_msec,
+ 		if (e->h_con) {
+ 			container_set_resizing(e->h_con, false);
+ 			container_set_resizing(e->h_sib, false);
+-			if (e->h_con->pending.parent) {
+-				arrange_container(e->h_con->pending.parent);
+-			} else {
+-				arrange_workspace(e->h_con->pending.workspace);
+-			}
++			arrange_resize_parent(e->h_con);
+ 		}
+ 		if (e->v_con) {
+ 			container_set_resizing(e->v_con, false);
+ 			container_set_resizing(e->v_sib, false);
+-			if (e->v_con->pending.parent) {
+-				arrange_container(e->v_con->pending.parent);
+-			} else {
+-				arrange_workspace(e->v_con->pending.workspace);
+-			}
++			arrange_resize_parent(e->v_con);
+ 		}
+ 		transaction_commit_dirty();
+ 		seatop_begin_default(seat);
+ 	}
+ }
+ 
+-static void handle_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
+-	struct seatop_resize_tiling_event *e = seat->seatop_data;
++/**
++ * Resizes the pending tree for the current cursor position.
++ */
++static void resize_to_cursor(struct seatop_resize_tiling_event *e,
++		struct wlr_cursor *cursor) {
+ 	int amount_x = 0;
+ 	int amount_y = 0;
+-	int moved_x = seat->cursor->cursor->x - e->ref_lx;
+-	int moved_y = seat->cursor->cursor->y - e->ref_ly;
++	int moved_x = cursor->x - e->ref_lx;
++	int moved_y = cursor->y - e->ref_ly;
+ 
+ 	if (e->h_con) {
+ 		if (e->edge & WLR_EDGE_LEFT) {
+@@ -100,6 +134,11 @@ static void handle_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
+ 	if (amount_y != 0) {
+ 		container_resize_tiled(e->v_con, e->edge_y, amount_y);
+ 	}
++}
++
++static void handle_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
++	struct seatop_resize_tiling_event *e = seat->seatop_data;
++	resize_to_cursor(e, seat->cursor->cursor);
+ 	transaction_commit_dirty();
+ }
+ 
+@@ -119,6 +158,302 @@ static const struct sway_seatop_impl seatop_impl = {
+ 	.unref = handle_unref,
+ };
+ 
++static double *size_fraction(struct sway_container *con, bool horizontal) {
++	return horizontal ? &con->width_fraction : &con->height_fraction;
++}
++
++static void preview_axis_save(struct resize_preview_axis *axis,
++		double *fractions, bool horizontal) {
++	for (int i = 0; i < axis->length; ++i) {
++		fractions[i] = *size_fraction(axis->cons[i], horizontal);
++	}
++}
++
++static void preview_axis_load(struct resize_preview_axis *axis,
++		const double *fractions, bool horizontal) {
++	for (int i = 0; i < axis->length; ++i) {
++		*size_fraction(axis->cons[i], horizontal) = fractions[i];
++	}
++}
++
++static bool preview_axis_init(struct resize_preview_axis *axis,
++		struct sway_seat *seat, struct sway_container *con, bool horizontal) {
++	axis->siblings = container_get_siblings(con);
++	axis->layout = container_parent_layout(con);
++	axis->length = axis->siblings->length;
++	axis->cons = calloc(axis->length, sizeof(struct sway_container *));
++	axis->orig_fractions = calloc(axis->length, sizeof(double));
++	axis->fractions = calloc(axis->length, sizeof(double));
++	axis->line = wlr_scene_rect_create(seat->scene_tree, 0, 0,
++			config->border_colors.focused.border);
++	if (!axis->cons || !axis->orig_fractions || !axis->fractions ||
++			!axis->line) {
++		return false;
++	}
++	wlr_scene_node_set_enabled(&axis->line->node, false);
++	memcpy(axis->cons, axis->siblings->items,
++			axis->length * sizeof(struct sway_container *));
++	preview_axis_save(axis, axis->orig_fractions, horizontal);
++	memcpy(axis->fractions, axis->orig_fractions, axis->length * sizeof(double));
++	return true;
++}
++
++static void preview_axis_finish(struct resize_preview_axis *axis) {
++	if (axis->line) {
++		wlr_scene_node_destroy(&axis->line->node);
++	}
++	free(axis->cons);
++	free(axis->orig_fractions);
++	free(axis->fractions);
++	memset(axis, 0, sizeof(*axis));
++}
++
++static bool preview_axis_contains(struct resize_preview_axis *axis,
++		struct sway_container *con) {
++	for (int i = 0; i < axis->length; ++i) {
++		if (axis->cons[i] == con) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/**
++ * Whether the containers being resized are still laid out the way they were
++ * when the operation started.
++ */
++static bool preview_axis_valid(struct resize_preview_axis *axis,
++		struct sway_container *con) {
++	if (!con) {
++		return true;
++	}
++	list_t *siblings = container_get_siblings(con);
++	return siblings == axis->siblings && siblings->length == axis->length &&
++		memcmp(siblings->items, axis->cons,
++				axis->length * sizeof(struct sway_container *)) == 0 &&
++		container_parent_layout(con) == axis->layout;
++}
++
++static bool preview_con_valid(struct seatop_resize_tiling_event *e,
++		struct sway_container *ancestor) {
++	return !ancestor || e->con == ancestor ||
++		container_has_ancestor(e->con, ancestor);
++}
++
++static bool preview_valid(struct seatop_resize_tiling_event *e) {
++	return !container_is_floating_or_child(e->con) &&
++		preview_con_valid(e, e->h_con) && preview_con_valid(e, e->v_con) &&
++		preview_axis_valid(&e->h_preview, e->h_con) &&
++		preview_axis_valid(&e->v_preview, e->v_con);
++}
++
++static bool preview_changed(struct seatop_resize_tiling_event *e) {
++	struct resize_preview_axis *axes[] = { &e->h_preview, &e->v_preview };
++	for (size_t i = 0; i < sizeof(axes) / sizeof(axes[0]); ++i) {
++		if (axes[i]->length && memcmp(axes[i]->fractions,
++					axes[i]->orig_fractions,
++					axes[i]->length * sizeof(double)) != 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void preview_load_fractions(struct seatop_resize_tiling_event *e,
++		bool previewed) {
++	if (e->h_con) {
++		preview_axis_load(&e->h_preview, previewed ?
++				e->h_preview.fractions : e->h_preview.orig_fractions, true);
++	}
++	if (e->v_con) {
++		preview_axis_load(&e->v_preview, previewed ?
++				e->v_preview.fractions : e->v_preview.orig_fractions, false);
++	}
++}
++
++/**
++ * Puts the previewed (or the original) size fractions into the tree and
++ * arranges the pending state accordingly. Nothing is committed.
++ */
++static void preview_load(struct seatop_resize_tiling_event *e, bool previewed) {
++	preview_load_fractions(e, previewed);
++	if (e->h_con) {
++		arrange_resize_parent(e->h_con);
++	}
++	if (e->v_con) {
++		arrange_resize_parent(e->v_con);
++	}
++	// Arranging normalizes the fractions, keep the exact values
++	preview_load_fractions(e, previewed);
++}
++
++/**
++ * Places the line on the border between con and sib, as currently arranged in
++ * the pending state.
++ */
++static void preview_axis_update_line(struct resize_preview_axis *axis,
++		struct sway_container *con, struct sway_container *sib,
++		enum wlr_edges edge) {
++	if (!con || !sib || !axis->line) {
++		return;
++	}
++	struct sway_container *before =
++		edge & (WLR_EDGE_LEFT | WLR_EDGE_TOP) ? sib : con;
++	struct sway_container *after = before == sib ? con : sib;
++	struct wlr_box box;
++	if (edge & (WLR_EDGE_LEFT | WLR_EDGE_RIGHT)) {
++		// With gaps, the border is in the middle of the gap
++		double border = (before->pending.x + before->pending.width +
++				after->pending.x) / 2;
++		box.x = round(border) - PREVIEW_LINE_THICKNESS / 2;
++		box.y = con->pending.y;
++		box.width = PREVIEW_LINE_THICKNESS;
++		box.height = con->pending.height;
++	} else {
++		double border = (before->pending.y + before->pending.height +
++				after->pending.y) / 2;
++		box.x = con->pending.x;
++		box.y = round(border) - PREVIEW_LINE_THICKNESS / 2;
++		box.width = con->pending.width;
++		box.height = PREVIEW_LINE_THICKNESS;
++	}
++	wlr_scene_node_set_position(&axis->line->node, box.x, box.y);
++	wlr_scene_rect_set_size(axis->line, box.width, box.height);
++	wlr_scene_node_set_enabled(&axis->line->node, true);
++}
++
++static void preview_update_lines(struct seatop_resize_tiling_event *e) {
++	preview_axis_update_line(&e->h_preview, e->h_con, e->h_sib, e->edge_x);
++	preview_axis_update_line(&e->v_preview, e->v_con, e->v_sib, e->edge_y);
++}
++
++static void handle_preview_button(struct sway_seat *seat, uint32_t time_msec,
++		struct wlr_input_device *device, uint32_t button,
++		enum wl_pointer_button_state state) {
++	struct seatop_resize_tiling_event *e = seat->seatop_data;
++
++	if (seat->cursor->pressed_button_count == 0) {
++		if (preview_valid(e) && preview_changed(e)) {
++			preview_load(e, true);
++			transaction_commit_dirty();
++		}
++		seatop_begin_default(seat);
++	}
++}
++
++static void handle_preview_pointer_motion(struct sway_seat *seat,
++		uint32_t time_msec) {
++	struct seatop_resize_tiling_event *e = seat->seatop_data;
++	if (!preview_valid(e)) {
++		// The layout changed under the operation, abort it
++		seatop_begin_default(seat);
++		return;
++	}
++
++	// Replay the resize as live mode would do it, on the previewed layout,
++	// and remember the outcome
++	preview_load(e, true);
++	resize_to_cursor(e, seat->cursor->cursor);
++	if (e->h_con) {
++		preview_axis_save(&e->h_preview, e->h_preview.fractions, true);
++	}
++	if (e->v_con) {
++		preview_axis_save(&e->v_preview, e->v_preview.fractions, false);
++	}
++	preview_update_lines(e);
++
++	// Then put the tree back as it was
++	preview_load(e, false);
++}
++
++static void handle_preview_keyboard_key(struct sway_seat *seat,
++		uint32_t time_msec, uint32_t keycode,
++		enum wl_keyboard_key_state state) {
++	// Any key pressed during the operation cancels it. The tree was never
++	// changed, so there is nothing to undo.
++	if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
++		seatop_begin_default(seat);
++	}
++}
++
++static void handle_preview_rebase(struct sway_seat *seat, uint32_t time_msec) {
++	// Called whenever a transaction has been applied: if a command or a
++	// client moved, swapped or split the containers being resized, the
++	// border that was grabbed no longer exists, so abort the operation
++	struct seatop_resize_tiling_event *e = seat->seatop_data;
++	if (!preview_valid(e)) {
++		seatop_begin_default(seat);
++	}
++}
++
++static void handle_preview_unref(struct sway_seat *seat,
++		struct sway_container *con) {
++	struct seatop_resize_tiling_event *e = seat->seatop_data;
++	if (e->con == con || e->h_sib == con || e->v_sib == con ||
++			preview_axis_contains(&e->h_preview, con) ||
++			preview_axis_contains(&e->v_preview, con)) {
++		seatop_begin_default(seat);
++	}
++}
++
++static void preview_finish(struct seatop_resize_tiling_event *e) {
++	preview_axis_finish(&e->h_preview);
++	preview_axis_finish(&e->v_preview);
++}
++
++static void handle_preview_end(struct sway_seat *seat) {
++	preview_finish(seat->seatop_data);
++}
++
++static const struct sway_seatop_impl seatop_preview_impl = {
++	.button = handle_preview_button,
++	.pointer_motion = handle_preview_pointer_motion,
++	.keyboard_key = handle_preview_keyboard_key,
++	.rebase = handle_preview_rebase,
++	.unref = handle_preview_unref,
++	.end = handle_preview_end,
++};
++
++static bool preview_axis_has_window(struct resize_preview_axis *axis,
++		struct sway_container *con) {
++	for (int i = 0; i < axis->length; ++i) {
++		if (con == axis->cons[i] ||
++				container_has_ancestor(con, axis->cons[i])) {
++			return true;
++		}
++	}
++	return false;
++}
++
++void seatop_resize_tiling_cancel_preview(struct sway_container *con) {
++	// A resize command on a window of the split cancels the drag like a key
++	// press does. The tree was never changed, so the command then acts on the
++	// layout from before the drag.
++	struct sway_seat *seat;
++	wl_list_for_each(seat, &server.input->seats, link) {
++		if (seat->seatop_impl != &seatop_preview_impl) {
++			continue;
++		}
++		struct seatop_resize_tiling_event *e = seat->seatop_data;
++		if (preview_axis_has_window(&e->h_preview, con) ||
++				preview_axis_has_window(&e->v_preview, con)) {
++			seatop_begin_default(seat);
++		}
++	}
++}
++
++static bool preview_init(struct sway_seat *seat,
++		struct seatop_resize_tiling_event *e) {
++	if (e->h_con && !preview_axis_init(&e->h_preview, seat, e->h_con, true)) {
++		return false;
++	}
++	if (e->v_con && !preview_axis_init(&e->v_preview, seat, e->v_con, false)) {
++		return false;
++	}
++	preview_update_lines(e);
++	return true;
++}
++
+ void seatop_begin_resize_tiling(struct sway_seat *seat,
+ 		struct sway_container *con, enum wlr_edges edge) {
+ 	seatop_end(seat);
+@@ -140,8 +475,6 @@ void seatop_begin_resize_tiling(struct sway_seat *seat,
+ 		e->h_sib = container_get_resize_sibling(e->h_con, e->edge_x);
+ 
+ 		if (e->h_con) {
+-			container_set_resizing(e->h_con, true);
+-			container_set_resizing(e->h_sib, true);
+ 			e->h_con_orig_width = e->h_con->pending.width;
+ 		}
+ 	}
+@@ -150,14 +483,30 @@ void seatop_begin_resize_tiling(struct sway_seat *seat,
+ 		e->v_con = container_find_resize_parent(e->con, e->edge_y);
+ 		e->v_sib = container_get_resize_sibling(e->v_con, e->edge_y);
+ 
++		if (e->v_con) {
++			e->v_con_orig_height = e->v_con->pending.height;
++		}
++	}
++
++	e->preview = config->tiling_resize == TILING_RESIZE_PREVIEW;
++	if (e->preview && !preview_init(seat, e)) {
++		sway_log(SWAY_ERROR, "Unable to preview resize, resizing live");
++		preview_finish(e);
++		e->preview = false;
++	}
++
++	if (!e->preview) {
++		if (e->h_con) {
++			container_set_resizing(e->h_con, true);
++			container_set_resizing(e->h_sib, true);
++		}
+ 		if (e->v_con) {
+ 			container_set_resizing(e->v_con, true);
+ 			container_set_resizing(e->v_sib, true);
+-			e->v_con_orig_height = e->v_con->pending.height;
+ 		}
+ 	}
+ 
+-	seat->seatop_impl = &seatop_impl;
++	seat->seatop_impl = e->preview ? &seatop_preview_impl : &seatop_impl;
+ 	seat->seatop_data = e;
+ 
+ 	transaction_commit_dirty();
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -119,6 +119,7 @@ sway_sources = files(
+ 	'commands/swap.c',
+ 	'commands/tiling_drag.c',
+ 	'commands/tiling_drag_threshold.c',
++	'commands/tiling_resize.c',
+ 	'commands/title_align.c',
+ 	'commands/title_format.c',
+ 	'commands/titlebar_border_thickness.c',
+--- a/sway/sway.5.scd
++++ b/sway/sway.5.scd
+@@ -998,6 +998,19 @@ The default colors are:
+ 	be held. _none_ disables swapping. The default is _Shift_. This does not
+ 	change which drag styles are enabled.
+ 
++*tiling_resize* live|preview
++	Sets how tiled containers are resized with the mouse, either by dragging
++	the border between them or with the _floating_mod_ and the resize button.
++	If _live_ (default), the containers are resized continuously as the
++	pointer moves. If _preview_, the containers keep their size while the
++	button is held and a line in the _client.focused_ border color shows
++	where the border will be placed; the resize is applied once the button
++	is released. Pressing any key during a _preview_ resize cancels it, and
++	the key is still handled as usual. A _resize grow_, _shrink_ or _set_
++	command on one of the windows being resized cancels it too, then applies
++	to the sizes they had before the drag. A change takes effect from the
++	next resize. Floating containers are always resized live.
++
+ *tiling_drag_threshold* <threshold>
+ 	Sets the threshold that must be exceeded for a container to be dragged by
+ 	its titlebar. This has no effect on drags started with the _floating_mod_
