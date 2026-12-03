@@ -1,0 +1,1784 @@
+Description: Keyboard control for swaybar's tray menus, like GTK menus
+ The tray menus that 04-dbus-tray draws answered only the pointer. Keys
+ typed while a menu was open went to the window that had the focus, and
+ closing the menu or choosing an entry needed a click. In the i3 session
+ the same applications show GTK menus, which take the keyboard as soon as
+ they appear.
+ .
+ While a menu is open, the bar surface holds the keyboard: its layer
+ surface asks for exclusive keyboard interactivity, and a bar in the bottom
+ layer moves to the top layer for that time (zwlr_layer_shell_v1 version 2),
+ because compositors give exclusive focus only above the windows. The
+ keyboard returns to the window once the menu is gone: Escape, an entry
+ activated from the keyboard, a click elsewhere, the item going away, or a
+ second right click on the icon, which reopens the menu.
+ .
+ Keys are read through the compositor's keymap (xkbcommon), as GTK does:
+  - Down and Up move the highlight over the selectable entries (visible,
+    enabled, not separators), wrapping around; Home and End jump to the
+    first and last one. A menu opened with the pointer starts without a
+    highlight.
+  - Return, KP_Enter and space do what a click on the highlighted entry
+    does. Right opens the submenu of the highlighted entry and highlights
+    its first entry; Left and Escape close one submenu level; Escape on the
+    top level closes the menu.
+  - The character after an underscore in a label is the entry's access key
+    (a doubled underscore is a literal one). One matching entry is
+    activated; several take the highlight in turn.
+  - Only Up and Down repeat, at the rate and delay the compositor sends.
+    Keys with Ctrl, Alt or Super held do nothing.
+ .
+ Pointer hover and the keyboard share one highlight per menu level, and
+ every highlight change is reported with the hovered event, as hover was.
+ Hovering an entry hands the keyboard to its level. A highlight change
+ closes a submenu the level shows for another entry, as hover does.
+ .
+ Layout updates keep the open levels open and re-read them; the highlight
+ follows its entry by id, falling back to the nearest selectable entry. A
+ submenu whose entry disappears closes. When AboutToShow reports pending
+ changes, the menu opens once the new layout has been read.
+ .
+ A popup is painted once it is configured and once its previous frame has
+ been shown (frame callback). Before, a highlight change made while both of
+ its two pool buffers were busy, as with keys pressed in quick succession,
+ was never drawn, and a paint before the first configure left a buffer busy
+ for good, freezing the popup.
+ .
+ Applies after 19-dbus-tray-fix-crash-and-update-storm.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Forwarded: no, the tray menus of 04-dbus-tray are not in sway upstream
+Last-Update: 2026-12-02
+---
+diff --git a/include/swaybar/bar.h b/include/swaybar/bar.h
+index d0b3dc8..c96ddfa 100644
+--- a/include/swaybar/bar.h
++++ b/include/swaybar/bar.h
+@@ -61,6 +61,7 @@ struct swaybar_output {
+ 	struct zxdg_output_v1 *xdg_output;
+ 	struct wl_surface *surface;
+ 	struct zwlr_layer_surface_v1 *layer_surface;
++	enum zwlr_layer_shell_v1_layer layer; // the layer the bar is shown in
+ 	uint32_t wl_name;
+ 
+ 	struct wl_list workspaces; // swaybar_workspace::link
+diff --git a/include/swaybar/input.h b/include/swaybar/input.h
+index 81ccaa9..2dd0322 100644
+--- a/include/swaybar/input.h
++++ b/include/swaybar/input.h
+@@ -3,6 +3,7 @@
+ 
+ #include <wayland-client.h>
+ #include <stdbool.h>
++#include <xkbcommon/xkbcommon.h>
+ #include "list.h"
+ 
+ #define SWAY_SCROLL_UP KEY_MAX + 1
+@@ -13,6 +14,7 @@
+ #define SWAY_CONTINUOUS_SCROLL_TIMEOUT 1000
+ #define SWAY_CONTINUOUS_SCROLL_THRESHOLD 10000
+ 
++struct loop_timer;
+ struct swaybar;
+ struct swaybar_output;
+ struct swaybar_seat;
+@@ -27,6 +29,19 @@ struct swaybar_pointer {
+ 	uint32_t serial;
+ };
+ 
++struct swaybar_keyboard {
++	struct wl_keyboard *keyboard;
++	struct xkb_context *context;
++	struct xkb_keymap *keymap;
++	struct xkb_state *state;
++	int32_t repeat_rate, repeat_delay;
++	// The held key that repeats, if any
++	struct loop_timer *repeat_timer;
++	uint32_t repeat_key;
++	xkb_keysym_t repeat_sym;
++	uint32_t repeat_codepoint;
++};
++
+ struct touch_slot {
+ 	int32_t id;
+ 	uint32_t time;
+@@ -66,6 +81,7 @@ struct swaybar_seat {
+ 	uint32_t wl_name;
+ 	struct wl_seat *wl_seat;
+ 	struct swaybar_pointer pointer;
++	struct swaybar_keyboard keyboard;
+ 	struct swaybar_touch touch;
+ 	struct wl_list link; // swaybar_seat:link
+ 	struct swaybar_scroll_axis axis[2];
+@@ -81,4 +97,6 @@ void free_hotspots(struct wl_list *list);
+ 
+ void swaybar_seat_free(struct swaybar_seat *seat);
+ 
++void swaybar_seat_stop_key_repeat(struct swaybar_seat *seat);
++
+ #endif
+diff --git a/include/swaybar/tray/dbusmenu.h b/include/swaybar/tray/dbusmenu.h
+index 3fc6aa8..6c6c7c3 100644
+--- a/include/swaybar/tray/dbusmenu.h
++++ b/include/swaybar/tray/dbusmenu.h
+@@ -1,6 +1,7 @@
+ #ifndef _SWAYBAR_TRAY_DBUSMENU_H
+ #define _SWAYBAR_TRAY_DBUSMENU_H
+ 
++#include <xkbcommon/xkbcommon.h>
+ #include "swaybar/bar.h"
+ #include "swaybar/tray/item.h"
+ 
+@@ -11,6 +12,14 @@ void swaybar_dbusmenu_open(struct swaybar_sni *sni,
+ // Close the open menu if it belongs to sni (called when the item goes away)
+ void swaybar_dbusmenu_close_for_sni(struct swaybar_sni *sni);
+ 
++// Close the open menu if it is shown on output (called when the output goes away)
++void swaybar_dbusmenu_close_for_output(struct swaybar_output *output);
++
++// A key pressed while a menu is open. Returns whether holding the key repeats
++// it.
++bool dbusmenu_keyboard_key(struct swaybar_seat *seat, xkb_keysym_t sym,
++		uint32_t codepoint);
++
+ bool dbusmenu_pointer_button(void *data, struct wl_pointer *wl_pointer,
+ 		uint32_t serial, uint32_t time_, uint32_t button, uint32_t state);
+ 
+diff --git a/include/swaybar/tray/item.h b/include/swaybar/tray/item.h
+index 9a4a00f..8305749 100644
+--- a/include/swaybar/tray/item.h
++++ b/include/swaybar/tray/item.h
+@@ -19,6 +19,7 @@ struct swaybar_sni_slot {
+ 	struct wl_list link; // swaybar_sni::slots
+ 	struct swaybar_sni *sni;
+ 	int menu_id;
++	bool select_first; // dbusmenu: highlight the first entry once shown
+ 	const char *prop;
+ 	const char *type;
+ 	void *dest;
+@@ -56,5 +57,8 @@ struct swaybar_sni *create_sni(char *id, struct swaybar_tray *tray);
+ void destroy_sni(struct swaybar_sni *sni);
+ uint32_t render_sni(cairo_t *cairo, struct swaybar_output *output, double *x,
+ 		struct swaybar_sni *sni);
++// Whether pressing button at (x, y) on the bar of output opens sni's menu
++bool sni_press_opens_menu(struct swaybar_sni *sni, struct swaybar_output *output,
++		double x, double y, uint32_t button);
+ 
+ #endif
+diff --git a/swaybar/bar.c b/swaybar/bar.c
+index ee9f843..dca47b1 100644
+--- a/swaybar/bar.c
++++ b/swaybar/bar.c
+@@ -19,6 +19,7 @@
+ #include "swaybar/status_line.h"
+ #include "swaybar/render.h"
+ #if HAVE_TRAY
++#include "swaybar/tray/dbusmenu.h"
+ #include "swaybar/tray/tray.h"
+ #endif
+ #include "ipc-client.h"
+@@ -45,6 +46,9 @@ static void swaybar_output_free(struct swaybar_output *output) {
+ 		return;
+ 	}
+ 	sway_log(SWAY_DEBUG, "Removing output %s", output->name);
++#if HAVE_TRAY
++	swaybar_dbusmenu_close_for_output(output);
++#endif
+ 	if (output->layer_surface != NULL) {
+ 		zwlr_layer_surface_v1_destroy(output->layer_surface);
+ 	}
+@@ -100,10 +104,11 @@ static void add_layer_surface(struct swaybar_output *output) {
+ 	struct swaybar_config *config = bar->config;
+ 	bool hidden = strcmp(config->mode, "hide") == 0;
+ 	bool overlay = !hidden && strcmp(config->mode, "overlay") == 0;
++	output->layer = hidden || overlay ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY :
++			ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+ 	output->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+ 			bar->layer_shell, output->surface, output->output,
+-			hidden || overlay ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY :
+-			ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, "panel");
++			output->layer, "panel");
+ 	assert(output->layer_surface);
+ 	zwlr_layer_surface_v1_add_listener(output->layer_surface,
+ 			&layer_surface_listener, output);
+@@ -357,8 +362,9 @@ static void handle_global(void *data, struct wl_registry *registry,
+ 			add_xdg_output(output);
+ 		}
+ 	} else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
+-		bar->layer_shell = wl_registry_bind(
+-				registry, name, &zwlr_layer_shell_v1_interface, 1);
++		// Version 2 lets a tray menu raise the bar to take the keyboard
++		bar->layer_shell = wl_registry_bind(registry, name,
++				&zwlr_layer_shell_v1_interface, version < 2 ? version : 2);
+ 	} else if (strcmp(interface, zxdg_output_manager_v1_interface.name) == 0) {
+ 		bar->xdg_output_manager = wl_registry_bind(registry, name,
+ 			&zxdg_output_manager_v1_interface, 2);
+diff --git a/swaybar/input.c b/swaybar/input.c
+index 54e1d5c..106f07c 100644
+--- a/swaybar/input.c
++++ b/swaybar/input.c
+@@ -1,10 +1,14 @@
+ #include <assert.h>
+ #include <linux/input-event-codes.h>
+ #include <stdlib.h>
++#include <sys/mman.h>
++#include <unistd.h>
+ #include <wayland-client.h>
+ #include <wayland-cursor.h>
++#include <xkbcommon/xkbcommon.h>
+ #include "list.h"
+ #include "log.h"
++#include "loop.h"
+ #include "swaybar/bar.h"
+ #include "swaybar/config.h"
+ #include "swaybar/input.h"
+@@ -528,11 +532,167 @@ static const struct wl_touch_listener touch_listener = {
+ 	.orientation = wl_touch_orientation,
+ };
+ 
++void swaybar_seat_stop_key_repeat(struct swaybar_seat *seat) {
++	struct swaybar_keyboard *keyboard = &seat->keyboard;
++	if (keyboard->repeat_timer) {
++		loop_remove_timer(seat->bar->eventloop, keyboard->repeat_timer);
++		keyboard->repeat_timer = NULL;
++	}
++}
++
++// Ctrl, Alt and Super make keys do nothing in a menu
++static bool keyboard_shortcut_modifiers(struct swaybar_keyboard *keyboard) {
++	const char *names[] = { XKB_MOD_NAME_CTRL, XKB_MOD_NAME_ALT, XKB_MOD_NAME_LOGO };
++	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
++		if (xkb_state_mod_name_is_active(keyboard->state, names[i],
++				XKB_STATE_MODS_EFFECTIVE) > 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++#if HAVE_TRAY
++static void keyboard_repeat(void *data) {
++	struct swaybar_seat *seat = data;
++	struct swaybar_keyboard *keyboard = &seat->keyboard;
++	// The loop frees the expired timer
++	keyboard->repeat_timer = NULL;
++	if (!keyboard->state || keyboard->repeat_rate <= 0 ||
++			keyboard_shortcut_modifiers(keyboard)) {
++		return;
++	}
++	if (!seat->bar->config->tray_hidden && dbusmenu_keyboard_key(seat,
++			keyboard->repeat_sym, keyboard->repeat_codepoint)) {
++		int interval = 1000 / keyboard->repeat_rate;
++		keyboard->repeat_timer = loop_add_timer(seat->bar->eventloop,
++				interval > 0 ? interval : 1, keyboard_repeat, seat);
++	}
++}
++#endif
++
++static void wl_keyboard_keymap(void *data, struct wl_keyboard *wl_keyboard,
++		uint32_t format, int32_t fd, uint32_t size) {
++	struct swaybar_seat *seat = data;
++	struct swaybar_keyboard *keyboard = &seat->keyboard;
++	swaybar_seat_stop_key_repeat(seat);
++	if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
++		close(fd);
++		return;
++	}
++	char *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
++	close(fd);
++	if (map == MAP_FAILED) {
++		sway_log_errno(SWAY_ERROR, "Unable to map the keymap");
++		return;
++	}
++	if (!keyboard->context) {
++		keyboard->context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
++	}
++	struct xkb_keymap *keymap = keyboard->context ?
++		xkb_keymap_new_from_buffer(keyboard->context, map, size,
++			XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
++	munmap(map, size);
++	struct xkb_state *state = keymap ? xkb_state_new(keymap) : NULL;
++	if (!state) {
++		sway_log(SWAY_ERROR, "Unable to compile the keymap");
++		xkb_keymap_unref(keymap);
++		return;
++	}
++	xkb_state_unref(keyboard->state);
++	xkb_keymap_unref(keyboard->keymap);
++	keyboard->keymap = keymap;
++	keyboard->state = state;
++}
++
++static void wl_keyboard_enter(void *data, struct wl_keyboard *wl_keyboard,
++		uint32_t serial, struct wl_surface *surface, struct wl_array *keys) {
++	// Keys already held do nothing
++}
++
++static void wl_keyboard_leave(void *data, struct wl_keyboard *wl_keyboard,
++		uint32_t serial, struct wl_surface *surface) {
++	swaybar_seat_stop_key_repeat(data);
++}
++
++static void wl_keyboard_key(void *data, struct wl_keyboard *wl_keyboard,
++		uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
++	struct swaybar_seat *seat = data;
++	struct swaybar_keyboard *keyboard = &seat->keyboard;
++	if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
++		if (keyboard->repeat_timer && keyboard->repeat_key == key) {
++			swaybar_seat_stop_key_repeat(seat);
++		}
++		return;
++	}
++	// A key pressed ends the repeat of the one held before
++	swaybar_seat_stop_key_repeat(seat);
++	if (!keyboard->state || keyboard_shortcut_modifiers(keyboard)) {
++		return;
++	}
++#if HAVE_TRAY
++	// The keyboard is only ever focused here while a tray menu is open
++	xkb_keycode_t keycode = key + 8;
++	xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->state, keycode);
++	uint32_t codepoint = xkb_state_key_get_utf32(keyboard->state, keycode);
++	if (!seat->bar->config->tray_hidden &&
++			dbusmenu_keyboard_key(seat, sym, codepoint) &&
++			keyboard->repeat_rate > 0 &&
++			xkb_keymap_key_repeats(keyboard->keymap, keycode)) {
++		keyboard->repeat_key = key;
++		keyboard->repeat_sym = sym;
++		keyboard->repeat_codepoint = codepoint;
++		keyboard->repeat_timer = loop_add_timer(seat->bar->eventloop,
++				keyboard->repeat_delay, keyboard_repeat, seat);
++	}
++#endif
++}
++
++static void wl_keyboard_modifiers(void *data, struct wl_keyboard *wl_keyboard,
++		uint32_t serial, uint32_t mods_depressed, uint32_t mods_latched,
++		uint32_t mods_locked, uint32_t group) {
++	struct swaybar_seat *seat = data;
++	if (seat->keyboard.state) {
++		xkb_state_update_mask(seat->keyboard.state, mods_depressed, mods_latched,
++				mods_locked, 0, 0, group);
++	}
++}
++
++static void wl_keyboard_repeat_info(void *data, struct wl_keyboard *wl_keyboard,
++		int32_t rate, int32_t delay) {
++	struct swaybar_seat *seat = data;
++	seat->keyboard.repeat_rate = rate;
++	seat->keyboard.repeat_delay = delay;
++}
++
++static const struct wl_keyboard_listener keyboard_listener = {
++	.keymap = wl_keyboard_keymap,
++	.enter = wl_keyboard_enter,
++	.leave = wl_keyboard_leave,
++	.key = wl_keyboard_key,
++	.modifiers = wl_keyboard_modifiers,
++	.repeat_info = wl_keyboard_repeat_info,
++};
++
++static void swaybar_keyboard_release(struct swaybar_seat *seat) {
++	struct swaybar_keyboard *keyboard = &seat->keyboard;
++	swaybar_seat_stop_key_repeat(seat);
++	if (keyboard->keyboard) {
++		wl_keyboard_release(keyboard->keyboard);
++		keyboard->keyboard = NULL;
++	}
++	xkb_state_unref(keyboard->state);
++	keyboard->state = NULL;
++	xkb_keymap_unref(keyboard->keymap);
++	keyboard->keymap = NULL;
++}
++
+ static void seat_handle_capabilities(void *data, struct wl_seat *wl_seat,
+ 		enum wl_seat_capability caps) {
+ 	struct swaybar_seat *seat = data;
+ 
+ 	bool have_pointer = caps & WL_SEAT_CAPABILITY_POINTER;
++	bool have_keyboard = caps & WL_SEAT_CAPABILITY_KEYBOARD;
+ 	bool have_touch = caps & WL_SEAT_CAPABILITY_TOUCH;
+ 
+ 	if (!have_pointer && seat->pointer.pointer != NULL) {
+@@ -547,6 +707,15 @@ static void seat_handle_capabilities(void *data, struct wl_seat *wl_seat,
+ 		}
+ 		wl_pointer_add_listener(seat->pointer.pointer, &pointer_listener, seat);
+ 	}
++	if (!have_keyboard && seat->keyboard.keyboard != NULL) {
++		// The keyboard went away, and with it any held key
++		swaybar_keyboard_release(seat);
++	} else if (have_keyboard && seat->keyboard.keyboard == NULL) {
++		seat->keyboard.keyboard = wl_seat_get_keyboard(wl_seat);
++		seat->keyboard.repeat_rate = 25;
++		seat->keyboard.repeat_delay = 600;
++		wl_keyboard_add_listener(seat->keyboard.keyboard, &keyboard_listener, seat);
++	}
+ 	if (!have_touch && seat->touch.touch != NULL) {
+ 		wl_touch_release(seat->touch.touch);
+ 		seat->touch.touch = NULL;
+@@ -582,6 +751,8 @@ void swaybar_seat_free(struct swaybar_seat *seat) {
+ 	if (seat->touch.touch != NULL) {
+ 		wl_touch_release(seat->touch.touch);
+ 	}
++	swaybar_keyboard_release(seat);
++	xkb_context_unref(seat->keyboard.context);
+ 	wl_seat_destroy(seat->wl_seat);
+ 	wl_list_remove(&seat->link);
+ 	free(seat);
+diff --git a/swaybar/meson.build b/swaybar/meson.build
+index baeb74c..ec61176 100644
+--- a/swaybar/meson.build
++++ b/swaybar/meson.build
+@@ -16,7 +16,8 @@ swaybar_deps = [
+ 	pangocairo,
+ 	rt,
+ 	wayland_client,
+-	wayland_cursor
++	wayland_cursor,
++	xkbcommon,
+ ]
+ if have_tray
+ 	swaybar_deps += sdbus
+diff --git a/swaybar/tray/dbusmenu.c b/swaybar/tray/dbusmenu.c
+index ba70f96..9b153be 100644
+--- a/swaybar/tray/dbusmenu.c
++++ b/swaybar/tray/dbusmenu.c
+@@ -1,7 +1,10 @@
+ #define _POSIX_C_SOURCE 200809L
++#include <glib.h>
+ #include <linux/input-event-codes.h>
+ #include <pool-buffer.h>
+ #include <stdlib.h>
++#include <string.h>
++#include <xkbcommon/xkbcommon.h>
+ #include <wayland-client-core.h>
+ #include <wayland-client-protocol.h>
+ #include <wayland-util.h>
+@@ -23,9 +26,12 @@
+ 
+ static const char *menu_interface = "com.canonical.dbusmenu";
+ 
+-static void swaybar_dbusmenu_get_layout_root(struct swaybar_dbusmenu *menu);
+-static void swaybar_dbusmenu_get_layout(struct swaybar_dbusmenu *menu, int id);
+-static void swaybar_dbusmenu_draw(struct swaybar_dbusmenu *dbusmenu, int id);
++static bool swaybar_dbusmenu_get_layout_root(struct swaybar_dbusmenu *menu);
++static bool swaybar_dbusmenu_get_layout(struct swaybar_dbusmenu *menu, int id);
++static void open_menu_id(struct swaybar_dbusmenu *dbusmenu, int menu_id,
++		bool select_first);
++static void close_child_menus_except(struct swaybar_dbusmenu_menu *menu,
++		int id);
+ 
+ struct swaybar_dbusmenu_hotspot {
+ 	int x, y, width, height;
+@@ -38,7 +44,13 @@ struct swaybar_dbusmenu_surface {
+ 	struct pool_buffer *current_buffer;
+ 	struct pool_buffer buffers[2];
+ 	int width, height;
++	// Where the popup is anchored, relative to its parent
++	int anchor_x, anchor_y;
+ 	bool configured;
++	// The last commit has not been shown yet
++	struct wl_callback *frame_callback;
++	// The contents changed since the last commit
++	bool dirty;
+ };
+ 
+ enum menu_toggle_type {
+@@ -57,6 +69,8 @@ struct swaybar_dbusmenu_menu_item {
+ 	int id;
+ 	int toggle_state;
+ 	char *label;
++	// The character the label designates with an underscore, 0 if none
++	gunichar access_key;
+ 	char *icon_name;
+ 	cairo_surface_t *icon_data;
+ 	enum menu_toggle_type toggle_type;
+@@ -68,7 +82,9 @@ struct swaybar_dbusmenu_menu_item {
+ struct swaybar_dbusmenu_menu {
+ 	struct swaybar_dbusmenu *dbusmenu;
+ 	struct swaybar_dbusmenu_surface *surface;
+-	struct swaybar_dbusmenu_menu_item *last_hovered_item;
++	// The entry that would be activated, if any. Pointer hover and the
++	// keyboard both move it.
++	struct swaybar_dbusmenu_menu_item *highlighted_item;
+ 	list_t *items; // struct swaybar_dbusmenu_menu_item
+ 	int item_id;
+ 	int x, y;
+@@ -95,6 +111,17 @@ struct swaybar_dbusmenu {
+ 	bool layout_dirty;
+ 	// AboutToShow was sent for the root menu
+ 	bool root_menu_requested;
++	// The bar surface holds the keyboard on behalf of the open menu
++	bool keyboard_grabbed;
++	// The open level keys address in place of the innermost one: the level
++	// the pointer last moved over a selectable entry of, or an open submenu
++	// Right passed the keyboard on to. NULL while no such handover holds.
++	struct swaybar_dbusmenu_menu *keyboard_level;
++	// AboutToShow reported pending changes: this menu opens once the
++	// layout has been read again
++	bool deferred_open;
++	int deferred_open_id;
++	bool deferred_select_first;
+ };
+ 
+ struct get_layout_callback_data {
+@@ -107,17 +134,49 @@ struct png_stream {
+ 	size_t left;
+ };
+ 
++static bool render_menu(struct swaybar_dbusmenu_menu *menu, int *width,
++		int *height, bool paint);
++static void commit_menu_surface(struct swaybar_dbusmenu_menu *menu);
++
++static void menu_frame_done(void *data, struct wl_callback *callback,
++		uint32_t time) {
++	struct swaybar_dbusmenu_menu *menu = data;
++	wl_callback_destroy(callback);
++	menu->surface->frame_callback = NULL;
++	if (menu->surface->dirty) {
++		commit_menu_surface(menu);
++	}
++}
++
++static const struct wl_callback_listener menu_frame_listener = {
++	.done = menu_frame_done,
++};
++
++// Paints the menu into its popup and commits it. Until the popup is configured,
++// and while the previous commit is not shown yet, the menu is only marked
++// dirty and painted later: of the two pool buffers, one painted but never
++// attached would stay busy for good, and with both busy a change would be lost.
+ static void commit_menu_surface(struct swaybar_dbusmenu_menu *menu)
+ {
+ 	struct swaybar_dbusmenu_surface * dbusmenu_surface = menu->surface;
+-	if (!dbusmenu_surface->configured || dbusmenu_surface->current_buffer == NULL) {
++	dbusmenu_surface->dirty = true;
++	if (!dbusmenu_surface->configured || dbusmenu_surface->frame_callback) {
++		return;
++	}
++	int width, height;
++	if (!render_menu(menu, &width, &height, true)) {
++		sway_log(SWAY_DEBUG, "No free buffer to draw menu %d", menu->item_id);
+ 		return;
+ 	}
++	dbusmenu_surface->dirty = false;
+ 
+ 	struct wl_surface *surface = dbusmenu_surface->surface;
+ 	wl_surface_set_buffer_scale(surface, menu->dbusmenu->output->scale);
+ 	wl_surface_attach(surface, dbusmenu_surface->current_buffer->buffer, 0, 0);
+ 	wl_surface_damage(surface, 0, 0, dbusmenu_surface->width, dbusmenu_surface->height);
++	dbusmenu_surface->frame_callback = wl_surface_frame(surface);
++	wl_callback_add_listener(dbusmenu_surface->frame_callback,
++			&menu_frame_listener, menu);
+ 	wl_surface_commit(surface);
+ }
+ 
+@@ -176,21 +235,36 @@ static void xdg_popup_configure(void *data, struct xdg_popup *xdg_popup,
+ 	// intentionally left blank
+ }
+ 
+-static void destroy_dbusmenu_surface(
++// Destroys the popup but keeps the buffers, for re-creating it
++static void destroy_menu_popup(
+ 		struct swaybar_dbusmenu_surface *dbusmenu_surface) {
+-	if (!dbusmenu_surface) {
+-		return;
++	if (dbusmenu_surface->frame_callback) {
++		wl_callback_destroy(dbusmenu_surface->frame_callback);
++		dbusmenu_surface->frame_callback = NULL;
+ 	}
+-
++	// The role object goes first, then the xdg_surface, then the surface
+ 	if (dbusmenu_surface->xdg_popup) {
+ 		xdg_popup_destroy(dbusmenu_surface->xdg_popup);
+ 		dbusmenu_surface->xdg_popup = NULL;
+ 	}
+-	if (dbusmenu_surface->surface) {
++	if (dbusmenu_surface->xdg_surface) {
+ 		xdg_surface_destroy(dbusmenu_surface->xdg_surface);
++		dbusmenu_surface->xdg_surface = NULL;
++	}
++	if (dbusmenu_surface->surface) {
+ 		wl_surface_destroy(dbusmenu_surface->surface);
+ 		dbusmenu_surface->surface = NULL;
+ 	}
++	dbusmenu_surface->configured = false;
++}
++
++static void destroy_dbusmenu_surface(
++		struct swaybar_dbusmenu_surface *dbusmenu_surface) {
++	if (!dbusmenu_surface) {
++		return;
++	}
++
++	destroy_menu_popup(dbusmenu_surface);
+ 	destroy_buffer(&dbusmenu_surface->buffers[0]);
+ 	destroy_buffer(&dbusmenu_surface->buffers[1]);
+ 
+@@ -202,6 +276,16 @@ static void close_menu(struct swaybar_dbusmenu_menu *menu) {
+ 		return;
+ 	}
+ 
++	// A level that opens again starts without a highlight
++	menu->highlighted_item = NULL;
++	if (menu->dbusmenu->keyboard_level == menu) {
++		menu->dbusmenu->keyboard_level = NULL;
++	}
++	struct swaybar_tray *tray = menu->dbusmenu->sni->tray;
++	if (tray->menu_pointer_focus == menu) {
++		tray->menu_pointer_focus = NULL;
++	}
++
+ 	if (menu->surface) {
+ 		destroy_dbusmenu_surface(menu->surface);
+ 		menu->surface = NULL;
+@@ -254,6 +338,30 @@ static void swaybar_dbusmenu_menu_destroy(struct swaybar_dbusmenu_menu *menu) {
+ 	free(menu);
+ }
+ 
++// Takes the keyboard for the open menu, or hands it back. Menu popups never
++// get keyboard focus themselves: keys go to the bar surface, which passes them
++// on to the menu, as GTK does with its popup menus.
++static void set_keyboard_grab(struct swaybar_dbusmenu *dbusmenu, bool grab) {
++	struct swaybar_output *output = dbusmenu->output;
++	if (dbusmenu->keyboard_grabbed == grab || !output || !output->layer_surface) {
++		return;
++	}
++	dbusmenu->keyboard_grabbed = grab;
++
++	// Compositors focus exclusive surfaces only above the windows, so a
++	// docked bar is raised to the top layer for as long as its menu is open
++	if (output->layer == ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM &&
++			zwlr_layer_surface_v1_get_version(output->layer_surface) >=
++			ZWLR_LAYER_SURFACE_V1_SET_LAYER_SINCE_VERSION) {
++		zwlr_layer_surface_v1_set_layer(output->layer_surface,
++				grab ? ZWLR_LAYER_SHELL_V1_LAYER_TOP : output->layer);
++	}
++	zwlr_layer_surface_v1_set_keyboard_interactivity(output->layer_surface, grab ?
++			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE :
++			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
++	wl_surface_commit(output->surface);
++}
++
+ void swaybar_dbusmenu_destroy(struct swaybar_dbusmenu *menu) {
+ 	if (!menu) {
+ 		return;
+@@ -272,6 +380,16 @@ void swaybar_dbusmenu_destroy(struct swaybar_dbusmenu *menu) {
+ 	}
+ 
+ 	close_menus(menu->menu);
++	// Only once the popups and their grab are gone can the keyboard return
++	// to the window it came from
++	set_keyboard_grab(menu, false);
++	if (menu->bar) {
++		struct swaybar_seat *seat;
++		wl_list_for_each(seat, &menu->bar->seats, link) {
++			swaybar_seat_stop_key_repeat(seat);
++		}
++	}
++
+ 	swaybar_dbusmenu_menu_destroy(menu->menu);
+ 	free(menu);
+ }
+@@ -283,6 +401,13 @@ void swaybar_dbusmenu_close_for_sni(struct swaybar_sni *sni) {
+ 	}
+ }
+ 
++void swaybar_dbusmenu_close_for_output(struct swaybar_output *output) {
++	struct swaybar_tray *tray = output->bar->tray;
++	if (tray && tray->menu && tray->menu->output == output) {
++		swaybar_dbusmenu_destroy(tray->menu);
++	}
++}
++
+ static void xdg_popup_done(void *data, struct xdg_popup *xdg_popup) {
+ 	struct swaybar_dbusmenu_menu *menu = data;
+ 	swaybar_dbusmenu_destroy(menu->dbusmenu);
+@@ -369,9 +494,14 @@ static bool is_in_hotspot(struct swaybar_dbusmenu_hotspot *hotspot, int x, int y
+ 	return false;
+ }
+ 
++// Whether the entry can be highlighted and activated
++static bool is_selectable(struct swaybar_dbusmenu_menu_item *item) {
++	// Entries without a label (like the root item) are not drawn
++	return item->visible && item->enabled && !item->is_separator && item->label;
++}
++
+ static void draw_menu_items(cairo_t *cairo, struct swaybar_dbusmenu_menu *menu,
+-		int *surface_x, int *surface_y, int *surface_width, int *surface_height,
+-		bool open) {
++		int *surface_x, int *surface_y, int *surface_width, int *surface_height) {
+ 	struct swaybar_sni *sni = menu->dbusmenu->sni;
+ 	struct swaybar_tray *tray = sni->tray;
+ 	struct swaybar_output *output = menu->dbusmenu->output;
+@@ -526,10 +656,7 @@ static void draw_menu_items(cairo_t *cairo, struct swaybar_dbusmenu_menu *menu,
+ 			cairo_move_to(cairo, *surface_x, y);
+ 			cairo_line_to(cairo, *surface_x + *surface_width, y);
+ 			cairo_stroke(cairo);
+-		} else if (!open && item->enabled &&
+-					is_in_hotspot(hotspot,
+-						tray->menu->seat->pointer.x * output->scale,
+-						tray->menu->seat->pointer.y * output->scale)) {
++		} else if (item == menu->highlighted_item) {
+ 			cairo_save(cairo);
+ 			cairo_set_operator(cairo, CAIRO_OPERATOR_DEST_OVER);
+ 			cairo_rectangle(cairo, *surface_x, hotspot->y, *surface_width,
+@@ -573,49 +700,44 @@ struct swaybar_dbusmenu_menu *find_menu_id(struct swaybar_dbusmenu_menu *menu,
+ 	return NULL;
+ }
+ 
+-static void swaybar_dbusmenu_draw_menu(struct swaybar_dbusmenu_menu *menu,
+-		int id, bool open) {
+-	// For now just search for menu with id
+-	struct swaybar_tray *tray = menu->dbusmenu->sni->tray;
+-	menu = find_menu_id(menu->dbusmenu->menu, id);
+-	if (!menu) {
+-		return;
+-	}
+-
+-	if (!menu->surface) {
+-		menu->surface = swaybar_dbusmenu_surface_create();
+-		if (!menu->surface) {
+-			sway_log(SWAY_ERROR, "Could not create surface for menu %d", menu->item_id);
+-			return;
+-		}
+-	}
+-
+-	cairo_surface_t *recorder = 
++// Lays the menu out and reports the surface size; with paint, also renders it
++// into the next free buffer (false if none is free)
++static bool render_menu(struct swaybar_dbusmenu_menu *menu, int *width,
++		int *height, bool paint) {
++	struct swaybar_dbusmenu_surface *dbusmenu_surface = menu->surface;
++	cairo_surface_t *recorder =
+ 		cairo_recording_surface_create(CAIRO_CONTENT_COLOR_ALPHA, NULL);
+ 	if (!recorder) {
+-		return;
++		return false;
+ 	}
+ 	cairo_t *cairo = cairo_create(recorder);
+ 	if (!cairo) {
+ 		cairo_surface_destroy(recorder);
+-		return;
++		return false;
+ 	}
+ 	int surface_x, surface_y, surface_width, surface_height = 0;
+ 	draw_menu_items(cairo, menu, &surface_x, &surface_y, &surface_width,
+-					&surface_height, open);
++					&surface_height);
++	*width = surface_width;
++	*height = surface_height;
++	if (!paint) {
++		cairo_destroy(cairo);
++		cairo_surface_destroy(recorder);
++		return true;
++	}
+ 
+ 	struct swaybar *bar = menu->dbusmenu->sni->tray->bar;
+-	struct swaybar_dbusmenu_surface *dbusmenu_surface = menu->surface;
+-	dbusmenu_surface->current_buffer = get_next_buffer(
++	struct pool_buffer *buffer = get_next_buffer(
+ 		bar->shm, dbusmenu_surface->buffers, surface_width, surface_height);
+ 
+-	if (!dbusmenu_surface->current_buffer) {
++	if (!buffer) {
+ 		cairo_surface_destroy(recorder);
+ 		cairo_destroy(cairo);
+-		return;
++		return false;
+ 	}
++	dbusmenu_surface->current_buffer = buffer;
+ 
+-	cairo_t *shm = dbusmenu_surface->current_buffer->cairo;
++	cairo_t *shm = buffer->cairo;
+ 	cairo_set_operator(shm, CAIRO_OPERATOR_SOURCE);
+ 	cairo_set_source_u32(
+ 		shm, menu->dbusmenu->sni->tray->bar->config->colors.focused_background);
+@@ -627,89 +749,204 @@ static void swaybar_dbusmenu_draw_menu(struct swaybar_dbusmenu_menu *menu,
+ 
+ 	cairo_surface_destroy(recorder);
+ 	cairo_destroy(cairo);
++	return true;
++}
+ 
+-	if (dbusmenu_surface->width != surface_width ||
+-			dbusmenu_surface->height != surface_height) {
+-		if (dbusmenu_surface->surface) {
+-			xdg_surface_destroy(dbusmenu_surface->xdg_surface);
+-			dbusmenu_surface->xdg_surface = NULL;
+-			wl_surface_destroy(dbusmenu_surface->surface);
+-			dbusmenu_surface->surface = NULL;
+-			sway_log(SWAY_DEBUG, "Destroy xdg popup");
+-			xdg_popup_destroy(dbusmenu_surface->xdg_popup);
+-			dbusmenu_surface->xdg_popup = NULL;
+-		}
++// The point the popup of the menu is anchored at, relative to its parent
++static void get_menu_anchor(struct swaybar_dbusmenu_menu *menu, int *x,
++		int *y) {
++	// find the menu item (if any) which requested to open this submenu
++	// to find out on which x and y coordinate the submenu should be drawn
++	struct swaybar_dbusmenu_menu_item *item =
++		find_item(menu->dbusmenu, menu->item_id);
++	struct swaybar_output *output = menu->dbusmenu->output;
++	struct swaybar_config *config = menu->dbusmenu->bar->config;
++	*x = menu->item_id == 0 ? menu->dbusmenu->x
++			: item->hotspot.x / output->scale;
++	if (config->position & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP) { // top bar
++		int padding = (config->tray_padding * output->scale) / 2;
++		*y = (menu->item_id == 0 ? menu->dbusmenu->y
++				: item->hotspot.y / output->scale) - padding;
++	} else {
++		*y = item->hotspot.height / output->scale;
++	}
++}
+ 
+-		// configure & position popup surface
+-		struct wl_surface *surface = wl_compositor_create_surface(bar->compositor);
+-		struct xdg_surface *xdg_surface =
+-			xdg_wm_base_get_xdg_surface(menu->dbusmenu->bar->wm_base, surface);
+-		struct xdg_positioner *positioner =
+-			xdg_wm_base_create_positioner(menu->dbusmenu->bar->wm_base);
+-
+-		// find the menu item (if any) which requested to open this submenu
+-		// to find out on which x and y coordinate the submenu should be drawn
+-		struct swaybar_dbusmenu_menu_item *item =
+-			find_item(menu->dbusmenu, menu->item_id);
+-		struct swaybar_output *output = menu->dbusmenu->output;
+-		int x = menu->item_id == 0 ? menu->dbusmenu->x
+-				: item->hotspot.x / output->scale;
+-		int y = menu->item_id == 0 ? menu->dbusmenu->y
+-				: item->hotspot.y / output->scale;
+-
+-		xdg_positioner_set_offset(positioner, 0, 0);
+-		// Need to divide through scale because surface width/height is scaled
+-		xdg_positioner_set_size(positioner, surface_width / output->scale,
+-								surface_height / output->scale);
+-
+-		int padding = (tray->bar->config->tray_padding * output->scale) / 2;
+-		if (bar->config->position & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP) { // top bar
+-			xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_BOTTOM_LEFT);
+-			xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_LEFT);
+-			xdg_positioner_set_anchor_rect(positioner, x, y - padding, 1, 1);
+-		} else {
+-			xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+-			xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_TOP_LEFT);
+-			xdg_positioner_set_anchor_rect(
+-			positioner, x, item->hotspot.height / output->scale, 1, 1);
+-		}
++static void create_menu_popup(struct swaybar_dbusmenu_menu *menu, int width,
++		int height, int anchor_x, int anchor_y) {
++	struct swaybar *bar = menu->dbusmenu->sni->tray->bar;
++	struct swaybar_dbusmenu_surface *dbusmenu_surface = menu->surface;
+ 
+-		struct xdg_popup *xdg_popup;
+-		struct swaybar_dbusmenu_menu *parent_menu = find_parent_menu(menu);
+-		if (!parent_menu) {
+-			// Top level menu
+-			xdg_popup = xdg_surface_get_popup(xdg_surface, NULL, positioner);
+-			zwlr_layer_surface_v1_get_popup(output->layer_surface, xdg_popup);
+-		} else {
+-			// Nested menu
+-			xdg_popup = xdg_surface_get_popup(
+-					xdg_surface, parent_menu->surface->xdg_surface, positioner);
+-		}
+-		xdg_positioner_destroy(positioner);
++	// configure & position popup surface
++	struct wl_surface *surface = wl_compositor_create_surface(bar->compositor);
++	struct xdg_surface *xdg_surface =
++		xdg_wm_base_get_xdg_surface(menu->dbusmenu->bar->wm_base, surface);
++	struct xdg_positioner *positioner =
++		xdg_wm_base_create_positioner(menu->dbusmenu->bar->wm_base);
+ 
+-		xdg_popup_grab(xdg_popup, menu->dbusmenu->seat->wl_seat,
+-				menu->dbusmenu->serial);
+-		xdg_popup_add_listener(xdg_popup, &xdg_popup_listener, menu);
+-		xdg_surface_add_listener(xdg_surface, &xdg_surface_listener, menu);
+-		wl_surface_commit(surface);
++	struct swaybar_output *output = menu->dbusmenu->output;
++	xdg_positioner_set_offset(positioner, 0, 0);
++	// Need to divide through scale because surface width/height is scaled
++	xdg_positioner_set_size(positioner, width / output->scale,
++							height / output->scale);
++
++	if (bar->config->position & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP) { // top bar
++		xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_BOTTOM_LEFT);
++		xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_LEFT);
++	} else {
++		xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
++		xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_TOP_LEFT);
++	}
++	xdg_positioner_set_anchor_rect(positioner, anchor_x, anchor_y, 1, 1);
+ 
+-		dbusmenu_surface->xdg_popup = xdg_popup;
+-		dbusmenu_surface->xdg_surface = xdg_surface;
+-		dbusmenu_surface->surface = surface;
+-		dbusmenu_surface->width = surface_width;
+-		dbusmenu_surface->height = surface_height;
+-		dbusmenu_surface->configured = false;
++	struct xdg_popup *xdg_popup;
++	struct swaybar_dbusmenu_menu *parent_menu = find_parent_menu(menu);
++	if (!parent_menu) {
++		// Top level menu
++		xdg_popup = xdg_surface_get_popup(xdg_surface, NULL, positioner);
++		zwlr_layer_surface_v1_get_popup(output->layer_surface, xdg_popup);
++	} else {
++		// Nested menu
++		xdg_popup = xdg_surface_get_popup(
++				xdg_surface, parent_menu->surface->xdg_surface, positioner);
++	}
++	xdg_positioner_destroy(positioner);
++
++	xdg_popup_grab(xdg_popup, menu->dbusmenu->seat->wl_seat,
++			menu->dbusmenu->serial);
++	xdg_popup_add_listener(xdg_popup, &xdg_popup_listener, menu);
++	xdg_surface_add_listener(xdg_surface, &xdg_surface_listener, menu);
++	wl_surface_commit(surface);
++
++	dbusmenu_surface->xdg_popup = xdg_popup;
++	dbusmenu_surface->xdg_surface = xdg_surface;
++	dbusmenu_surface->surface = surface;
++	dbusmenu_surface->width = width;
++	dbusmenu_surface->height = height;
++	dbusmenu_surface->anchor_x = anchor_x;
++	dbusmenu_surface->anchor_y = anchor_y;
++	dbusmenu_surface->configured = false;
++}
++
++static bool menu_popup_matches(struct swaybar_dbusmenu_menu *menu, int width,
++		int height) {
++	struct swaybar_dbusmenu_surface *dbusmenu_surface = menu->surface;
++	int anchor_x, anchor_y;
++	get_menu_anchor(menu, &anchor_x, &anchor_y);
++	return dbusmenu_surface->surface && dbusmenu_surface->width == width &&
++		dbusmenu_surface->height == height &&
++		dbusmenu_surface->anchor_x == anchor_x &&
++		dbusmenu_surface->anchor_y == anchor_y;
++}
++
++// Draws a menu, showing it if needed. The menu must not have an open submenu
++// unless only its contents change: a popup can not be re-created under its
++// child popups.
++static void draw_menu(struct swaybar_dbusmenu_menu *menu) {
++	if (!menu->surface) {
++		menu->surface = swaybar_dbusmenu_surface_create();
++		if (!menu->surface) {
++			sway_log(SWAY_ERROR, "Could not create surface for menu %d", menu->item_id);
++			return;
++		}
++	}
++
++	int width, height;
++	if (!render_menu(menu, &width, &height, false)) {
++		return;
++	}
++	if (!menu_popup_matches(menu, width, height)) {
++		int anchor_x, anchor_y;
++		get_menu_anchor(menu, &anchor_x, &anchor_y);
++		destroy_menu_popup(menu->surface);
++		create_menu_popup(menu, width, height, anchor_x, anchor_y);
+ 	}
+ 
+ 	commit_menu_surface(menu);
+ }
+ 
+-static void swaybar_dbusmenu_draw(struct swaybar_dbusmenu *dbusmenu, int id) {
+-	if (!dbusmenu || !dbusmenu->menu) {
+-		sway_log(SWAY_ERROR, "Can not draw dbusmenu, menu structure not initialized yet!");
++// The open submenu of the menu, if any
++static struct swaybar_dbusmenu_menu *open_child_menu(
++		struct swaybar_dbusmenu_menu *menu) {
++	if (!menu->items) {
++		return NULL;
++	}
++	for (int i = 0; i < menu->items->length; ++i) {
++		struct swaybar_dbusmenu_menu_item *item = menu->items->items[i];
++		if (item->submenu && item->submenu->item_id != 0 &&
++				item->submenu->surface) {
++			return item->submenu;
++		}
++	}
++	return NULL;
++}
++
++// The level the keyboard acts on: the one the pointer handed it to, else the
++// innermost open level
++static struct swaybar_dbusmenu_menu *active_menu(
++		struct swaybar_dbusmenu *dbusmenu) {
++	struct swaybar_dbusmenu_menu *menu = dbusmenu->menu;
++	if (!menu || !menu->surface) {
++		return NULL;
++	}
++	if (dbusmenu->keyboard_level && dbusmenu->keyboard_level->surface) {
++		return dbusmenu->keyboard_level;
++	}
++	struct swaybar_dbusmenu_menu *child;
++	while ((child = open_child_menu(menu))) {
++		menu = child;
++	}
++	return menu;
++}
++
++// Redraws every open level once their contents changed. A level whose popup
++// has to be re-created (new size or position) takes the levels below it along,
++// innermost first, and shows them again on top of the new popup.
++static void redraw_open_menus(struct swaybar_dbusmenu *dbusmenu) {
++	list_t *open = create_list();
++	for (struct swaybar_dbusmenu_menu *menu = dbusmenu->menu;
++			menu && menu->surface; menu = open_child_menu(menu)) {
++		list_add(open, menu);
++	}
++
++	int *sizes = calloc(open->length * 2, sizeof(int));
++	if (open->length && !sizes) {
++		list_free(open);
+ 		return;
+ 	}
+-	swaybar_dbusmenu_draw_menu(dbusmenu->menu, id, true);
++	int first_changed = open->length;
++	for (int i = 0; i < open->length; ++i) {
++		struct swaybar_dbusmenu_menu *menu = open->items[i];
++		struct swaybar_dbusmenu_surface *dbusmenu_surface = menu->surface;
++		int *size = &sizes[2 * i];
++		if (!render_menu(menu, &size[0], &size[1], false)) {
++			// keep showing what is there
++			size[0] = dbusmenu_surface->width;
++			size[1] = dbusmenu_surface->height;
++		}
++		if (first_changed == open->length &&
++				!menu_popup_matches(menu, size[0], size[1])) {
++			first_changed = i;
++		}
++	}
++
++	for (int i = open->length - 1; i >= first_changed; --i) {
++		struct swaybar_dbusmenu_menu *menu = open->items[i];
++		destroy_menu_popup(menu->surface);
++	}
++	for (int i = 0; i < open->length; ++i) {
++		struct swaybar_dbusmenu_menu *menu = open->items[i];
++		if (i >= first_changed) {
++			int anchor_x, anchor_y;
++			get_menu_anchor(menu, &anchor_x, &anchor_y);
++			create_menu_popup(menu, sizes[2 * i], sizes[2 * i + 1], anchor_x,
++					anchor_y);
++		}
++		commit_menu_surface(menu);
++	}
++
++	free(sizes);
++	list_free(open);
+ }
+ 
+ static cairo_status_t read_png_stream(void *closure, unsigned char *data,
+@@ -739,32 +976,109 @@ static cairo_surface_t *read_png(const void *data, size_t data_size) {
+ 	return NULL;
+ }
+ 
++static void send_event(struct swaybar_dbusmenu *dbusmenu, int id,
++		const char *event) {
++	struct swaybar_sni *sni = dbusmenu->sni;
++	sd_bus_call_method_async(sni->tray->bus, NULL, sni->service, sni->menu,
++			menu_interface, "Event", NULL, NULL, "isvu", id, event, "y", 0,
++			time(NULL));
++	sway_log(SWAY_DEBUG, "%s%s %s id %d", sni->service, sni->menu, event, id);
++}
++
++static struct swaybar_dbusmenu_menu_item *first_selectable(
++		struct swaybar_dbusmenu_menu *menu) {
++	for (int i = 0; menu->items && i < menu->items->length; ++i) {
++		struct swaybar_dbusmenu_menu_item *item = menu->items->items[i];
++		if (is_selectable(item)) {
++			return item;
++		}
++	}
++	return NULL;
++}
++
++static struct swaybar_dbusmenu_menu_item *last_selectable(
++		struct swaybar_dbusmenu_menu *menu) {
++	for (int i = menu->items ? menu->items->length - 1 : -1; i >= 0; --i) {
++		struct swaybar_dbusmenu_menu_item *item = menu->items->items[i];
++		if (is_selectable(item)) {
++			return item;
++		}
++	}
++	return NULL;
++}
++
++// Highlights the item, telling the application just as pointer hover does.
++// A submenu the level shows for another entry closes first, as in GTK.
++static void highlight_item(struct swaybar_dbusmenu_menu *menu,
++		struct swaybar_dbusmenu_menu_item *item) {
++	if (!item || item == menu->highlighted_item) {
++		return;
++	}
++	close_child_menus_except(menu, item->id);
++	menu->highlighted_item = item;
++	send_event(menu->dbusmenu, item->id, "hovered");
++	draw_menu(menu);
++}
++
++// Shows a menu once the application has prepared it
++static void show_menu(struct swaybar_dbusmenu *dbusmenu, int menu_id,
++		bool select_first) {
++	struct swaybar_dbusmenu_menu *menu = find_menu_id(dbusmenu->menu, menu_id);
++	if (!menu || menu->surface) {
++		// menu could not be found or is already shown
++		return;
++	}
++
++	if (menu_id == 0) {
++		set_keyboard_grab(dbusmenu, true);
++	} else {
++		// Only the submenu of the entry its level highlights may open
++		struct swaybar_dbusmenu_menu *parent = find_parent_menu(menu);
++		if (!parent || !parent->surface || !parent->highlighted_item ||
++				parent->highlighted_item->submenu != menu) {
++			return;
++		}
++		// The submenu just shown is the innermost level, and keys go to it
++		dbusmenu->keyboard_level = NULL;
++	}
++
++	menu->highlighted_item = select_first ? first_selectable(menu) : NULL;
++	draw_menu(menu);
++	send_event(dbusmenu, menu_id, "opened");
++	if (menu->highlighted_item) {
++		send_event(dbusmenu, menu->highlighted_item->id, "hovered");
++	}
++}
++
+ static int about_to_show_callback(sd_bus_message *msg, void *data,
+ 		sd_bus_error *error) {
+ 	struct swaybar_sni_slot *slot = data;
+ 	struct swaybar_sni *sni = slot->sni;
+ 	int menu_id = slot->menu_id;
++	bool select_first = slot->select_first;
+ 	wl_list_remove(&slot->link);
+ 	free(slot);
+ 
++	struct swaybar_dbusmenu *dbusmenu = sni->tray->menu;
+ 	int need_update = 0; // stays 0 if msg is an error reply
+ 	sd_bus_message_read_basic(msg, 'b', &need_update);
+ 	if (need_update) {
+-		swaybar_dbusmenu_get_layout(sni->tray->menu, menu_id);
++		// Show the entries the application has prepared: read them first
++		dbusmenu->deferred_open = true;
++		dbusmenu->deferred_open_id = menu_id;
++		dbusmenu->deferred_select_first = select_first;
++		if (swaybar_dbusmenu_get_layout_root(dbusmenu)) {
++			return 0;
++		}
++		dbusmenu->deferred_open = false;
+ 	}
+ 
+-	swaybar_dbusmenu_draw(sni->tray->menu, menu_id);
+-
+-	sd_bus_call_method_async(sni->tray->bus, NULL, sni->service, sni->menu,
+-		menu_interface, "Event", NULL, NULL, "isvu", menu_id, "opened", "y", 0, 
+-		time(NULL));
+-
+-	sway_log(SWAY_DEBUG, "%s%s opened id %d", sni->service, sni->menu, menu_id);
+-
++	show_menu(dbusmenu, menu_id, select_first);
+ 	return 0;
+ }
+ 
+-static void open_menu_id(struct swaybar_dbusmenu *dbusmenu, int menu_id) {
++static void open_menu_id(struct swaybar_dbusmenu *dbusmenu, int menu_id,
++		bool select_first) {
+ 	struct swaybar_dbusmenu_menu *menu = find_menu_id(dbusmenu->menu, menu_id);
+ 	if (!menu || menu->surface) {
+ 		// menu could not be found or is already shown
+@@ -775,6 +1089,7 @@ static void open_menu_id(struct swaybar_dbusmenu *dbusmenu, int menu_id) {
+ 	struct swaybar_sni_slot *slot = calloc(1, sizeof(struct swaybar_sni_slot));
+ 	slot->sni = sni;
+ 	slot->menu_id = menu_id;
++	slot->select_first = select_first;
+ 
+ 	int ret = sd_bus_call_method_async(sni->tray->bus, &slot->slot, sni->service,
+ 		sni->menu, menu_interface, "AboutToShow", about_to_show_callback, slot, "i", 
+@@ -808,10 +1123,19 @@ static int update_item_properties(struct swaybar_dbusmenu_menu_item *item,
+ 			if (!item->label) {
+ 				return -ENOMEM;
+ 			}
++			// An underscore marks the next character as the access key and
++			// is not drawn; a doubled one stands for a literal underscore
+ 			int i = 0;
++			item->access_key = 0;
+ 			for (char *c = label; *c; ++c) {
+-				if (*c == '_' && !*++c) {
+-					break;
++				if (*c == '_') {
++					if (!*++c) {
++						break;
++					}
++					if (*c != '_' && !item->access_key) {
++						gunichar key = g_utf8_get_char_validated(c, -1);
++						item->access_key = key < (gunichar)-2 ? key : 0;
++					}
+ 				}
+ 				item->label[i++] = *c;
+ 			}
+@@ -883,11 +1207,121 @@ static int update_item_properties(struct swaybar_dbusmenu_menu_item *item,
+ 	return sd_bus_message_exit_container(msg);
+ }
+ 
++static int item_index(struct swaybar_dbusmenu_menu *menu,
++		struct swaybar_dbusmenu_menu_item *item) {
++	for (int i = 0; menu->items && i < menu->items->length; ++i) {
++		if (menu->items->items[i] == item) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++static struct swaybar_dbusmenu_menu_item *menu_item_by_id(
++		struct swaybar_dbusmenu_menu *menu, int id) {
++	for (int i = 0; menu->items && i < menu->items->length; ++i) {
++		struct swaybar_dbusmenu_menu_item *item = menu->items->items[i];
++		if (item->id == id) {
++			return item;
++		}
++	}
++	return NULL;
++}
++
++// Hands the open state of old_menu (its popup, its highlight and its open
++// submenu) to new_menu, which shows the same menu after a layout update
++static void transfer_menu(struct swaybar_dbusmenu_menu *old_menu,
++		struct swaybar_dbusmenu_menu *new_menu) {
++	struct swaybar_tray *tray = old_menu->dbusmenu->sni->tray;
++	struct swaybar_dbusmenu_surface *dbusmenu_surface = old_menu->surface;
++	old_menu->surface = NULL;
++	new_menu->surface = dbusmenu_surface;
++	if (dbusmenu_surface->xdg_popup) {
++		xdg_popup_set_user_data(dbusmenu_surface->xdg_popup, new_menu);
++	}
++	if (dbusmenu_surface->xdg_surface) {
++		xdg_surface_set_user_data(dbusmenu_surface->xdg_surface, new_menu);
++	}
++	if (dbusmenu_surface->frame_callback) {
++		wl_callback_set_user_data(dbusmenu_surface->frame_callback, new_menu);
++	}
++	if (tray->menu_pointer_focus == old_menu) {
++		tray->menu_pointer_focus = new_menu;
++	}
++	if (old_menu->dbusmenu->keyboard_level == old_menu) {
++		old_menu->dbusmenu->keyboard_level = new_menu;
++	}
++
++	// An open submenu stays open while its entry remains selectable
++	for (int i = 0; old_menu->items && i < old_menu->items->length; ++i) {
++		struct swaybar_dbusmenu_menu_item *old_item = old_menu->items->items[i];
++		struct swaybar_dbusmenu_menu *old_child = old_item->submenu;
++		if (!old_child || old_child->item_id == 0 || !old_child->surface) {
++			continue;
++		}
++		struct swaybar_dbusmenu_menu_item *new_item =
++			menu_item_by_id(new_menu, old_item->id);
++		if (new_item && is_selectable(new_item) && new_item->submenu &&
++				new_item->submenu->item_id != 0) {
++			transfer_menu(old_child, new_item->submenu);
++		} else {
++			close_menus(old_child);
++		}
++	}
++
++	// The highlight follows its entry. Where that entry is gone or can no
++	// longer be selected, the first selectable entry at or after its former
++	// spot takes over, else the closest one before it. The former spot is
++	// its index in the old layout, even when the same update also moved it.
++	struct swaybar_dbusmenu_menu_item *old_highlight = old_menu->highlighted_item;
++	if (!old_highlight) {
++		return;
++	}
++	struct swaybar_dbusmenu_menu_item *item =
++		menu_item_by_id(new_menu, old_highlight->id);
++	if (item && is_selectable(item)) {
++		new_menu->highlighted_item = item;
++		return;
++	}
++	int spot = item_index(old_menu, old_highlight);
++	int length = new_menu->items ? new_menu->items->length : 0;
++	struct swaybar_dbusmenu_menu_item *fallback = NULL;
++	for (int i = spot; i < length && !fallback; ++i) {
++		if (is_selectable(new_menu->items->items[i])) {
++			fallback = new_menu->items->items[i];
++		}
++	}
++	for (int i = (spot < length ? spot : length) - 1; i >= 0 && !fallback; --i) {
++		if (is_selectable(new_menu->items->items[i])) {
++			fallback = new_menu->items->items[i];
++		}
++	}
++	new_menu->highlighted_item = fallback;
++	if (fallback) {
++		send_event(new_menu->dbusmenu, fallback->id, "hovered");
++	}
++}
++
++// The layout has been read again: open what AboutToShow held back
++static void finish_layout_update(struct swaybar_dbusmenu *dbusmenu) {
++	if (dbusmenu->layout_dirty) {
++		// The layout changed while this call was in flight
++		dbusmenu->layout_dirty = false;
++		if (swaybar_dbusmenu_get_layout_root(dbusmenu)) {
++			return;
++		}
++	}
++	if (dbusmenu->deferred_open) {
++		dbusmenu->deferred_open = false;
++		show_menu(dbusmenu, dbusmenu->deferred_open_id,
++				dbusmenu->deferred_select_first);
++	}
++}
++
+ static int get_layout_callback(sd_bus_message *msg, void *data, 
+ 		sd_bus_error *error) {
+ 	struct swaybar_sni_slot *slot = data;
+ 	struct swaybar_sni *sni = slot->sni;
+-	int menu_id = slot->menu_id;
+ 	wl_list_remove(&slot->link);
+ 	free(slot);
+ 
+@@ -901,6 +1335,7 @@ static int get_layout_callback(sd_bus_message *msg, void *data,
+ 		sway_log(SWAY_ERROR, "%s%s failed to get layout: %s",
+ 			dbusmenu->sni->service, dbusmenu->sni->menu,
+ 		sd_bus_message_get_error(msg)->message);
++		finish_layout_update(dbusmenu);
+ 		return sd_bus_message_get_errno(msg);
+ 	}
+ 
+@@ -910,26 +1345,17 @@ static int get_layout_callback(sd_bus_message *msg, void *data,
+ 	// Skip the menu revision
+ 	sd_bus_message_skip(msg, "u");
+ 
+-	sni->tray->menu_pointer_focus = NULL;
+-
+-	bool already_open = false;
+-	struct swaybar_dbusmenu_menu *menu_to_update =
+-	find_menu_id(dbusmenu->menu, menu_id);
+-	if (menu_to_update && menu_to_update->surface) {
+-		already_open = true;
+-	}
+-
+-	if (dbusmenu->menu) {
+-		close_menus(dbusmenu->menu);
+-		swaybar_dbusmenu_menu_destroy(dbusmenu->menu);
+-		dbusmenu->menu = NULL;
+-	}
++	// The new tree is built next to the current one, which keeps the open
++	// menus until they are handed over
++	struct swaybar_dbusmenu_menu *old_menu = dbusmenu->menu;
++	dbusmenu->menu = NULL;
+ 
+ 	struct swaybar_dbusmenu_menu_item *parent_item = NULL;
+ 	struct swaybar_dbusmenu_menu *menu = calloc(1,
+ 			sizeof(struct swaybar_dbusmenu_menu));
+ 	if (!menu) {
+ 		sway_log(SWAY_ERROR, "Could not allocate menu");
++		dbusmenu->menu = old_menu;
+ 		return -ENOMEM;
+ 	}
+ 	dbusmenu->menu = menu;
+@@ -987,22 +1413,25 @@ static int get_layout_callback(sd_bus_message *msg, void *data,
+ 		}
+ 	}
+ 
+-	if (already_open) {
+-		swaybar_dbusmenu_draw(sni->tray->menu, menu_id);
+-	} else if (!dbusmenu->root_menu_requested) {
+-		// Send AboutToShow only once. Some items (e.g. Nextcloud) rebuild
+-		// their menu on every AboutToShow and emit a burst of update signals.
+-		// Answering each reply with another AboutToShow feeds back into itself.
+-		dbusmenu->root_menu_requested = true;
+-		open_menu_id(dbusmenu, 0);
+-	}
+-
+-	if (dbusmenu->layout_dirty) {
+-		// The layout changed while this call was in flight
+-		dbusmenu->layout_dirty = false;
+-		swaybar_dbusmenu_get_layout_root(dbusmenu);
++	if (old_menu && old_menu->surface) {
++		// The open menus stay open and show the new entries
++		transfer_menu(old_menu, dbusmenu->menu);
++		close_menus(old_menu);
++		swaybar_dbusmenu_menu_destroy(old_menu);
++		redraw_open_menus(dbusmenu);
++	} else {
++		close_menus(old_menu);
++		swaybar_dbusmenu_menu_destroy(old_menu);
++		if (!dbusmenu->root_menu_requested) {
++			// Send AboutToShow only once. Some items (e.g. Nextcloud) rebuild
++			// their menu on every AboutToShow and emit a burst of update signals.
++			// Answering each reply with another AboutToShow feeds back into itself.
++			dbusmenu->root_menu_requested = true;
++			open_menu_id(dbusmenu, 0, false);
++		}
+ 	}
+ 
++	finish_layout_update(dbusmenu);
+ 	return 0;
+ }
+ 
+@@ -1028,21 +1457,22 @@ static void swaybar_dbusmenu_setup_signals(struct swaybar_dbusmenu *menu) {
+ 		"ItemActivationRequested", handle_item_activation_requested);
+ }
+ 
+-static void swaybar_dbusmenu_get_layout(struct swaybar_dbusmenu *menu, int id) {
++// Returns whether the layout is going to be read
++static bool swaybar_dbusmenu_get_layout(struct swaybar_dbusmenu *menu, int id) {
+ 	if (menu == NULL) {
+-		return;
++		return false;
+ 	}
+ 
+ 	if (menu->layout_pending) {
+ 		// Fetch once more when the call in flight returns
+ 		menu->layout_dirty = true;
+-		return;
++		return true;
+ 	}
+ 
+ 	struct swaybar_sni_slot *slot = calloc(1, sizeof(struct swaybar_sni_slot));
+ 	if (slot == NULL) {
+ 		sway_log(SWAY_ERROR, "Could not allocate swaybar_sni_slot");
+-		return;
++		return false;
+ 	}
+ 	slot->sni = menu->sni;
+ 	slot->menu_id = id;
+@@ -1055,15 +1485,16 @@ static void swaybar_dbusmenu_get_layout(struct swaybar_dbusmenu *menu, int id) {
+ 	if (ret >= 0) {
+ 		wl_list_insert(&menu->slots, &slot->link);
+ 		menu->layout_pending = true;
+-	} else {
+-		sway_log(SWAY_ERROR, "%s%s failed to call method GetLayout: %s",
+-				menu->sni->service, menu->sni->menu, strerror(-ret));
+-		free(slot);
++		return true;
+ 	}
++	sway_log(SWAY_ERROR, "%s%s failed to call method GetLayout: %s",
++			menu->sni->service, menu->sni->menu, strerror(-ret));
++	free(slot);
++	return false;
+ }
+ 
+-static void swaybar_dbusmenu_get_layout_root(struct swaybar_dbusmenu *menu) {
+-	swaybar_dbusmenu_get_layout(menu, 0);
++static bool swaybar_dbusmenu_get_layout_root(struct swaybar_dbusmenu *menu) {
++	return swaybar_dbusmenu_get_layout(menu, 0);
+ }
+ 
+ static int get_icon_theme_path_callback(sd_bus_message *msg, void *data,
+@@ -1158,28 +1589,25 @@ pointer_motion_process_item(struct swaybar_dbusmenu_menu *focused_menu,
+ 	int scale = focused_menu->dbusmenu->output->scale;
+ 	double x = seat->pointer.x * scale;
+ 	double y = seat->pointer.y * scale;
+-	if (is_in_hotspot(&item->hotspot, x, y) && item->enabled &&
+-			!item->is_separator) {
+-		struct swaybar_tray *tray = focused_menu->dbusmenu->sni->tray;
+-		struct swaybar_sni *sni = tray->menu->sni;
+-		if (focused_menu->last_hovered_item != item) {
+-			sd_bus_call_method_async(tray->bus, NULL, sni->service, sni->menu, 
+-				menu_interface, "Event", NULL, NULL, "isvu", item->id, "hovered",
+-				"y", 0, time(NULL));
+-
+-			sway_log(SWAY_DEBUG, "%s%s hovered id %d", sni->service, sni->menu,
+-				item->id);
+-
+-			// open child menu if current item has a child menu and close other 
+-			// potential open child menus. Only one child menu can be open at a time
+-			close_child_menus_except(focused_menu, item->id);
+-			open_menu_id(focused_menu->dbusmenu, item->id);
+-			focused_menu->last_hovered_item = item;
+-
+-			// a different item needs to be highlighted
+-			swaybar_dbusmenu_draw_menu(focused_menu, focused_menu->item_id, false);
+-		}
++	if (!is_in_hotspot(&item->hotspot, x, y) || !is_selectable(item)) {
++		return;
++	}
++	// The level under the pointer takes over the keyboard, even when its
++	// highlight stays where it is
++	focused_menu->dbusmenu->keyboard_level = focused_menu;
++	// The hovered entry takes the highlight, even where the keyboard moved it
++	// elsewhere meanwhile
++	if (focused_menu->highlighted_item != item) {
++		send_event(focused_menu->dbusmenu, item->id, "hovered");
+ 
++		// open child menu if current item has a child menu and close other
++		// potential open child menus. Only one child menu can be open at a time
++		close_child_menus_except(focused_menu, item->id);
++		focused_menu->highlighted_item = item;
++		open_menu_id(focused_menu->dbusmenu, item->id, false);
++
++		// a different item needs to be highlighted
++		draw_menu(focused_menu);
+ 	}
+ }
+ 
+@@ -1323,10 +1751,21 @@ bool dbusmenu_pointer_leave(void *data, struct wl_pointer *wl_pointer,
+ 	return true;
+ }
+ 
++// Does what a click on the item does: an ordinary entry is the user's choice
++// and closes the whole menu, a submenu entry opens its submenu
++static void activate_item(struct swaybar_dbusmenu *dbusmenu,
++		struct swaybar_dbusmenu_menu_item *item, bool select_first) {
++	send_event(dbusmenu, item->id, "clicked");
++
++	if (item->submenu) {
++		open_menu_id(dbusmenu, item->id, select_first);
++	} else {
++		swaybar_dbusmenu_destroy(dbusmenu);
++	}
++}
++
+ static bool dbusmenu_pointer_button_left_process_item(struct swaybar_dbusmenu *dbusmenu,
+ 		struct swaybar_dbusmenu_menu_item *item, struct swaybar_seat *seat) {
+-	struct swaybar_sni *sni = dbusmenu->sni;
+-	struct swaybar_tray *tray = sni->tray;
+ 	int scale = dbusmenu->output->scale;
+ 
+ 	if (is_in_hotspot(&item->hotspot, seat->pointer.x * scale,
+@@ -1335,20 +1774,7 @@ static bool dbusmenu_pointer_button_left_process_item(struct swaybar_dbusmenu *d
+ 			return false;
+ 		}
+ 
+-		sway_log(SWAY_DEBUG, "%s%s menu clicked id %d", sni->service, sni->menu,
+-				item->id);
+-
+-		sd_bus_call_method_async(tray->bus, NULL, sni->service, sni->menu,
+-				menu_interface, "Event", NULL, NULL, "isvu", item->id, "clicked", "y", 0, 
+-				time(NULL));
+-
+-		if (item->submenu) {
+-			open_menu_id(dbusmenu, item->id);
+-		} else {
+-			// The user clicked an menu item other than a submenu. That means 
+-			// the user made it's choise. Close the tray menu.
+-			swaybar_dbusmenu_destroy(tray->menu);
+-		}
++		activate_item(dbusmenu, item, false);
+ 		return true;
+ 	}
+ 
+@@ -1386,11 +1812,152 @@ bool dbusmenu_pointer_button(void *data, struct wl_pointer *wl_pointer,
+ 		// intentionally left blank
+ 		return true;
+ 	} else if (!tray->menu_pointer_focus) {
++		// A press outside the menu dismisses it. The press that opens it, on
++		// its own icon, then opens it afresh.
++		struct swaybar_output *output = seat->pointer.current;
++		bool reopen = output && sni_press_opens_menu(tray->menu->sni, output,
++				seat->pointer.x, seat->pointer.y, button);
+ 		swaybar_dbusmenu_destroy(tray->menu);
+-		return true;
++		return !reopen;
+ 	} else if (button == BTN_LEFT) {
+ 		return dbusmenu_pointer_button_left(tray->menu, seat);
+ 	}
+ 
+ 	return false;
+ }
++
++// Moves the highlight to the next (or previous) selectable entry, wrapping
++// around at either end. Without a highlight, it starts at the top (bottom).
++static void highlight_step(struct swaybar_dbusmenu_menu *menu, int step) {
++	int length = menu->items ? menu->items->length : 0;
++	int start = item_index(menu, menu->highlighted_item);
++	if (start < 0) {
++		start = step > 0 ? -1 : length;
++	}
++	for (int n = 1; n <= length; ++n) {
++		int i = ((start + step * n) % length + length) % length;
++		struct swaybar_dbusmenu_menu_item *item = menu->items->items[i];
++		if (is_selectable(item)) {
++			highlight_item(menu, item);
++			return;
++		}
++	}
++}
++
++static bool access_key_matches(struct swaybar_dbusmenu_menu_item *item,
++		gunichar key) {
++	return is_selectable(item) && item->access_key &&
++		g_unichar_tolower(item->access_key) == key;
++}
++
++// Keys open submenus of entries in the active level. After a pointer handover
++// the submenu of the highlighted entry may already be open: it takes the
++// keyboard over instead.
++static void prepare_submenu(struct swaybar_dbusmenu_menu *menu,
++		struct swaybar_dbusmenu_menu_item *item) {
++	if (item->submenu && item->submenu->item_id != 0 &&
++			item->submenu->surface) {
++		menu->dbusmenu->keyboard_level = item->submenu;
++	}
++}
++
++// A character typed in the menu: the one entry it is the access key of acts
++// as on Return, several entries take the highlight in turn
++static void handle_access_key(struct swaybar_dbusmenu_menu *menu,
++		uint32_t codepoint) {
++	gunichar key = g_unichar_tolower(codepoint);
++	struct swaybar_dbusmenu_menu_item *match = NULL;
++	int matches = 0;
++	for (int i = 0; menu->items && i < menu->items->length; ++i) {
++		struct swaybar_dbusmenu_menu_item *item = menu->items->items[i];
++		if (access_key_matches(item, key)) {
++			match = item;
++			++matches;
++		}
++	}
++
++	if (matches == 1) {
++		highlight_item(menu, match);
++		prepare_submenu(menu, match);
++		activate_item(menu->dbusmenu, match, true);
++	} else if (matches > 1) {
++		int length = menu->items->length;
++		int start = item_index(menu, menu->highlighted_item);
++		for (int n = 1; n <= length; ++n) {
++			struct swaybar_dbusmenu_menu_item *item =
++				menu->items->items[(start + n + length) % length];
++			if (access_key_matches(item, key)) {
++				highlight_item(menu, item);
++				return;
++			}
++		}
++	}
++}
++
++bool dbusmenu_keyboard_key(struct swaybar_seat *seat, xkb_keysym_t sym,
++		uint32_t codepoint) {
++	struct swaybar_tray *tray = seat->bar->tray;
++	if (!(tray && tray->menu)) {
++		return false;
++	}
++	struct swaybar_dbusmenu *dbusmenu = tray->menu;
++	struct swaybar_dbusmenu_menu *menu = active_menu(dbusmenu);
++	if (!menu) {
++		return false;
++	}
++	struct swaybar_dbusmenu_menu_item *item = menu->highlighted_item;
++
++	// The keys of GTK menus, keypad variants included
++	switch (sym) {
++	case XKB_KEY_Down:
++	case XKB_KEY_KP_Down:
++		highlight_step(menu, 1);
++		return true;
++	case XKB_KEY_Up:
++	case XKB_KEY_KP_Up:
++		highlight_step(menu, -1);
++		return true;
++	case XKB_KEY_Home:
++	case XKB_KEY_KP_Home:
++		highlight_item(menu, first_selectable(menu));
++		return false;
++	case XKB_KEY_End:
++	case XKB_KEY_KP_End:
++		highlight_item(menu, last_selectable(menu));
++		return false;
++	case XKB_KEY_Return:
++	case XKB_KEY_KP_Enter:
++	case XKB_KEY_space:
++	case XKB_KEY_KP_Space:
++		if (item) {
++			prepare_submenu(menu, item);
++			activate_item(dbusmenu, item, true);
++		}
++		return false;
++	case XKB_KEY_Right:
++	case XKB_KEY_KP_Right:
++		if (item && item->submenu && item->submenu->item_id != 0) {
++			prepare_submenu(menu, item);
++			open_menu_id(dbusmenu, item->id, true);
++		}
++		return false;
++	case XKB_KEY_Left:
++	case XKB_KEY_KP_Left:
++		if (menu->item_id != 0) {
++			close_menus(menu);
++		}
++		return false;
++	case XKB_KEY_Escape:
++		if (menu->item_id != 0) {
++			close_menus(menu);
++		} else {
++			swaybar_dbusmenu_destroy(dbusmenu);
++		}
++		return false;
++	}
++
++	if (codepoint) {
++		handle_access_key(menu, codepoint);
++	}
++	return false;
++}
+diff --git a/swaybar/tray/item.c b/swaybar/tray/item.c
+index 5e9c4a4..3331d3a 100644
+--- a/swaybar/tray/item.c
++++ b/swaybar/tray/item.c
+@@ -337,9 +337,7 @@ void destroy_sni(struct swaybar_sni *sni) {
+ 	free(sni);
+ }
+ 
+-static void handle_click(struct swaybar_sni *sni, struct swaybar_output *output,
+-		struct swaybar_seat *seat, uint32_t serial, int x, int y, uint32_t button,
+-		int delta) {
++static const char *click_method(struct swaybar_sni *sni, uint32_t button) {
+ 	const char *method = NULL;
+ 	struct tray_binding *binding = NULL;
+ 	wl_list_for_each(binding, &sni->tray->bar->config->tray_bindings, link) {
+@@ -363,12 +361,19 @@ static void handle_click(struct swaybar_sni *sni, struct swaybar_output *output,
+ 		};
+ 		method = default_bindings[event_to_x11_button(button)];
+ 	}
+-	if (strcmp(method, "nop") == 0) {
+-		return;
+-	}
+ 	if (sni->item_is_menu && strcmp(method, "Activate") == 0) {
+ 		method = "ContextMenu";
+ 	}
++	return method;
++}
++
++static void handle_click(struct swaybar_sni *sni, struct swaybar_output *output,
++		struct swaybar_seat *seat, uint32_t serial, int x, int y, uint32_t button,
++		int delta) {
++	const char *method = click_method(sni, button);
++	if (strcmp(method, "nop") == 0) {
++		return;
++	}
+ 
+ 	if (strcmp(method, "ContextMenu") == 0) {
+ 		if (sni->menu && !sni->tray->menu) {
+@@ -426,6 +431,24 @@ static enum hotspot_event_handling icon_hotspot_callback(
+ 	return HOTSPOT_PROCESS;
+ }
+ 
++bool sni_press_opens_menu(struct swaybar_sni *sni, struct swaybar_output *output,
++		double x, double y, uint32_t button) {
++	if (!sni->menu || strcmp(click_method(sni, button), "ContextMenu") != 0) {
++		return false;
++	}
++	struct swaybar_hotspot *hotspot;
++	wl_list_for_each(hotspot, &output->hotspots, link) {
++		if (hotspot->callback == icon_hotspot_callback &&
++				strcmp(hotspot->data, sni->watcher_id) == 0 &&
++				x >= hotspot->x && y >= hotspot->y &&
++				x < hotspot->x + hotspot->width &&
++				y < hotspot->y + hotspot->height) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ static void reload_sni(struct swaybar_sni *sni, char *icon_theme,
+ 		int target_size) {
+ 	char *icon_name = sni->status[0] == 'N' ?
