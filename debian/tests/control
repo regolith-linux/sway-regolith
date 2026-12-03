@@ -143,3 +143,7 @@ Restrictions: allow-stderr
 Tests: workspace-global-fullscreen
 Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
 Restrictions: allow-stderr
+
+Tests: scratchpad-like-i3
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
