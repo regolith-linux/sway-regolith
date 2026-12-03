@@ -22,3 +22,4 @@
 14-output-mirroring.patch
 24-output-mirroring-manager.patch
 19-dbus-tray-fix-crash-and-update-storm.patch
+39-swaybar-tray-menu-keyboard.patch
