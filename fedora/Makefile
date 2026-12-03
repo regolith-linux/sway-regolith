@@ -47,6 +47,8 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/30-keyboard-lock-state.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/14-output-mirroring.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/24-output-mirroring-manager.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/27-swaybar-font-height-freeze.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/25-tiling-drag-i3-modes.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/25-libinput-scroll-circular.patch
 	touch $@
 

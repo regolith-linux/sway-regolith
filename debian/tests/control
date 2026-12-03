@@ -44,6 +44,10 @@ Tests: i3-tree-moves
 Depends: sway-regolith, dbus, jq, foot, wtype, fonts-dejavu-core
 Restrictions: allow-stderr
 
+Tests: tiling-drag-i3-modes
+Depends: sway-regolith, dbus, foot, python3, fonts-dejavu-core
+Restrictions: allow-stderr
+
 Tests: move-promotion-fractions
 Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
 Restrictions: allow-stderr
@@ -70,4 +74,8 @@ Restrictions: allow-stderr
 
 Tests: output-mirroring-manager
 Depends: sway-regolith, dbus, jq, wlr-randr
+Restrictions: allow-stderr
+
+Tests: swaybar-font-height
+Depends: sway-regolith, dbus, grim, python3, fonts-dejavu-core
 Restrictions: allow-stderr
