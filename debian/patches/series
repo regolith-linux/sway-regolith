@@ -30,3 +30,4 @@
 34-primary-output.patch
 40-floating-follow-output-resize.patch
 37-workspace-assignments-by-number.patch
+44-scratchpad-like-i3.patch
