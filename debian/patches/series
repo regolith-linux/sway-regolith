@@ -33,3 +33,4 @@
 42-command-failures-like-i3.patch
 49-xwayland-keyboard-grab.patch
 50-output-split.patch
+51-xembed-tray.patch
