@@ -29,3 +29,4 @@
 51-xembed-tray.patch
 52-seat-lock-unmanaged-keyboard.patch
 53-workspace-leaves-global-fullscreen.patch
+54-escape-parent-titles.patch

@@ -1,0 +1,41 @@
+Description: Escape children's app_id and class in tabbed and stacked titles
+ A tabbed or stacked container's title bar shows its children, as in
+ T[firefox foot]. container_build_representation() pasted each child
+ window's class or app_id into that title as it was, while every string
+ a client chooses for its own title bar goes through append_prop(),
+ which escapes pango markup when the font is a pango: font. So with
+ `font pango:...` (Regolith's default), a client that sets its app_id
+ or WM_CLASS to markup such as <span foreground="red" size="xx-large">
+ styled the title bar of a container it doesn't own, and a huge size
+ attribute could stall the compositor while pango laid the title out.
+ .
+ Pass a child window's class or app_id through append_prop(), like the
+ child's own title. A nested container's formatted title was already
+ built this way, so it is still added as it is, which avoids escaping
+ it twice. The workspace `representation` reported over IPC is built
+ by the same function and gets the same escaping with a pango: font.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Bug: https://github.com/swaywm/sway/issues/9121
+Forwarded: no
+Last-Update: 2026-12-04
+---
+ sway/tree/container.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/sway/tree/container.c b/sway/tree/container.c
+index ae76459..e3fcef8 100644
+--- a/sway/tree/container.c
++++ b/sway/tree/container.c
+@@ -798,7 +798,11 @@ size_t container_build_representation(enum sway_container_layout layout,
+ 		} else {
+ 			identifier = child->formatted_title;
+ 		}
+-		if (identifier) {
++		if (identifier && child->view) {
++			// The client chose this string, so escape it like its title
++			len += append_prop(buffer, identifier);
++		} else if (identifier) {
++			// Already escaped when the child's title was formatted
+ 			len += strlen(identifier);
+ 			lenient_strcat(buffer, identifier);
+ 		} else {
