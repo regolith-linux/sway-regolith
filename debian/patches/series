@@ -48,3 +48,4 @@
 54-escape-parent-titles.patch
 55-xdg-popups-before-toplevel-maps.patch
 59-accessx-keyboard-toggles.patch
+49-xwayland-keyboard-grab.patch
