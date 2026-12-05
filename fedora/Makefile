@@ -65,6 +65,7 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/49-xwayland-keyboard-grab.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/61-font-scale.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/50-output-split.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/51-xembed-tray.patch
 	touch $@
 
 build: .fedora-patched
