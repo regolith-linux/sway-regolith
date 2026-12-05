@@ -45,3 +45,4 @@
 52-seat-lock-unmanaged-keyboard.patch
 53-workspace-leaves-global-fullscreen.patch
 44-scratchpad-like-i3.patch
+54-escape-parent-titles.patch
