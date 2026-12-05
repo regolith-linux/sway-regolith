@@ -14,9 +14,11 @@ export DEB_CFLAGS_MAINT_APPEND = -Wno-error=deprecated-declarations
 
 # 13-a11y-keyboard-monitor: fail the build rather than ship sway without the
 # keyboard monitor that Orca needs.
+# 51-xembed-tray: likewise for the bar's tray and sway-xembed-tray, which shows
+# the XEmbed tray icons of X11 programs in it.
 .PHONY: override_dh_auto_configure
 override_dh_auto_configure:
-	dh_auto_configure -- --libexecdir=lib -Ddefault-wallpaper=false -Da11y=enabled
+	dh_auto_configure -- --libexecdir=lib -Ddefault-wallpaper=false -Da11y=enabled -Dtray=enabled
 
 .PHONY: override_dh_missing
 override_dh_missing:
