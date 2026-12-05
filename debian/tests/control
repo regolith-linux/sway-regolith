@@ -83,3 +83,7 @@ Restrictions: allow-stderr
 Tests: floating-x11-size-hints
 Depends: sway-regolith, xwayland, python3, python3-xlib, fonts-dejavu-core
 Restrictions: allow-stderr
+
+Tests: xwayland-keyboard-grab
+Depends: sway-regolith, xvfb, xwayland, python3, python3-xlib, wev, wayland-utils
+Restrictions: allow-stderr
