@@ -1,0 +1,16 @@
+#!/bin/sh
+# 49-xwayland-keyboard-grab: an X11 client's active keyboard grab
+# (XGrabKeyboard) gets every key while a Wayland window has sway's focus,
+# bindings stay quiet apart from --inhibited ones, the seat
+# shortcuts_inhibitor commands steer and refuse the grab, hiding the window
+# ends it, and Wayland clients don't see the grab manager. sway runs nested
+# in Xvfb so that it has a keyboard of its own.
+set -eu
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+echo "sway under test: $(dpkg-query -W -f '${Package} ${Version}' sway-regolith)"
+if ! python3 debian/tests/xwayland-keyboard-grab.py "$WORK"; then
+	echo "FAIL: xwayland-keyboard-grab"
+	exit 1
+fi
+echo "PASS: xwayland-keyboard-grab"
