@@ -1,0 +1,192 @@
+#!/bin/sh
+# 50-output-split: a nested sway whose only output, WL-1, is split into
+# parts. WL-1 is a window on a headless host sway, so a screenshot of the
+# host shows what the split output displays.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+
+cat > "$WORK/host-config" <<EOF2
+xwayland disable
+default_border none
+default_floating_border none
+output HEADLESS-1 mode 1280x1024 position 0 0
+for_window [title="^wlroots - WL-1\$"] floating enable, move absolute position 0 0
+EOF2
+export WLR_HEADLESS_OUTPUTS=1
+start_sway "$WORK/host-config"
+for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+	case "$socket" in *.lock) continue ;; esac
+	HOST_DISPLAY=$socket
+done
+
+# WL-1 is 1280x480 and yellow. LEFT (red) takes its left 640 pixels and
+# RIGHT (blue) the next 480, so its last 160 pixels belong to no part. MID
+# (cyan) comes with a later split.
+cat > "$WORK/nested-config" <<EOF2
+xwayland disable
+output WL-1 mode 1280x480 position 0 0 bg #ffff00 solid_color
+output LEFT bg #ff0000 solid_color
+output RIGHT bg #0000ff solid_color
+output MID bg #00ffff solid_color
+output WL-1 split LEFT 640x480+0+0 RIGHT 480x480+640+0
+EOF2
+mkdir -m 700 "$WORK/nested"
+XDG_RUNTIME_DIR="$WORK/nested" WAYLAND_DISPLAY="$HOST_DISPLAY" \
+	WLR_BACKENDS=wayland WLR_WL_OUTPUTS=1 \
+	sway -c "$WORK/nested-config" > "$WORK/nested.log" 2>&1 &
+NESTED_PID=$!
+host_cleanup() {
+	kill "$NESTED_PID" 2>/dev/null || true
+	wait "$NESTED_PID" 2>/dev/null || true
+	cleanup
+}
+trap host_cleanup EXIT
+
+i=0
+until NESTED_SWAYSOCK=$(ls "$WORK"/nested/sway-ipc.*.sock 2>/dev/null) &&
+		swaymsg -s "$NESTED_SWAYSOCK" -t get_version > /dev/null 2>&1; do
+	i=$((i + 1))
+	if [ "$i" -gt 50 ] || ! kill -0 "$NESTED_PID" 2>/dev/null; then
+		cat "$WORK/nested.log"
+		fail "nested sway did not start"
+	fi
+	sleep 0.2
+done
+for socket in "$WORK"/nested/wayland-*; do
+	case "$socket" in *.lock) continue ;; esac
+	NESTED_DISPLAY=$socket
+done
+
+nested() { swaymsg -s "$NESTED_SWAYSOCK" "$@"; }
+
+# wait_for DESCRIPTION COMMAND...: retry COMMAND for up to 10 s.
+wait_for() {
+	description=$1
+	shift
+	i=0
+	until "$@" > /dev/null 2>&1; do
+		i=$((i + 1))
+		if [ "$i" -gt 50 ]; then
+			nested -t get_outputs -r | jq -c '.[] | {name, active, rect,
+				split, split_of, current_workspace, current_mode}' || true
+			"$@" || true
+			fail "$description"
+		fi
+		sleep 0.2
+	done
+}
+
+# pixel_is X Y R G B: the pixel of the host output at X Y is within 24 of
+# R G B.
+pixel_is() {
+	WAYLAND_DISPLAY="$HOST_DISPLAY" grim -t ppm -o HEADLESS-1 "$WORK/shot.ppm" ||
+		return 1
+	python3 - "$WORK/shot.ppm" "$@" <<'EOF2'
+import re
+import sys
+data = open(sys.argv[1], "rb").read()
+header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+x, y, *want = map(int, sys.argv[2:])
+offset = header.end() + 3 * (y * int(header.group(1)) + x)
+got = data[offset:offset + 3]
+sys.exit(0 if all(abs(g - w) <= 24 for g, w in zip(got, want)) else 1)
+EOF2
+}
+
+outputs() { nested -t get_outputs -r; }
+
+split_as_configured() {
+	outputs | jq -e '
+		(map({(.name): .}) | add) as $o |
+		map(.name) == ["WL-1", "LEFT", "RIGHT"] and
+		$o["WL-1"].split == ["LEFT", "RIGHT"] and $o["WL-1"].active and
+		$o["WL-1"].current_workspace == null and
+		$o["LEFT"].split_of == "WL-1" and $o["RIGHT"].split_of == "WL-1" and
+		$o["LEFT"].rect == {"x": 0, "y": 0, "width": 640, "height": 480} and
+		$o["RIGHT"].rect == {"x": 640, "y": 0, "width": 480, "height": 480} and
+		$o["RIGHT"].current_mode.width == 480 and
+		$o["RIGHT"].current_mode.height == 480 and
+		$o["LEFT"].current_workspace != null and
+		$o["RIGHT"].current_workspace != null'
+}
+
+wl_output_names() {
+	WAYLAND_DISPLAY="$NESTED_DISPLAY" wayland-info -i wl_output |
+		sed -n 's/^[[:space:]]*name: //p' | sort | tr '\n' ' '
+}
+
+wait_for "WL-1 is not split into LEFT and RIGHT in get_outputs" split_as_configured
+if nested -t get_workspaces -r | jq -e 'any(.[]; .output == "WL-1")' > /dev/null; then
+	fail "a workspace is on the split output"
+fi
+[ "$(wl_output_names)" = "LEFT RIGHT " ] ||
+	fail "expected wl_outputs LEFT and RIGHT, got: $(wl_output_names)"
+wait_for "LEFT is not shown at its rectangle" pixel_is 320 240 255 0 0
+wait_for "RIGHT is not shown at its rectangle" pixel_is 880 240 0 0 255
+pixel_is 1200 240 0 0 0 || fail "the area no part covers is not black"
+echo "split: two parts with their own workspaces, wl_outputs and backgrounds"
+
+nested output RIGHT bg '#00ff00' solid_color > /dev/null
+wait_for "a background set on RIGHT is not shown" pixel_is 880 240 0 255 0
+pixel_is 320 240 255 0 0 || fail "a background set on RIGHT reached LEFT"
+echo "background: a part takes its own background"
+
+refused() {
+	if nested "$@" > /dev/null 2>&1; then
+		fail "accepted: $*"
+	fi
+}
+refused output WL-1 split A 640x480+0+0 B 640x480+320+0
+refused output WL-1 split A 640x480+0+0 a 320x480+640+0
+refused output WL-1 split A 0x480+0+0
+refused output WL-1 split A 640x480
+refused output WL-1 split off 640x480+0+0
+refused output WL-1 split wl-1 640x480+0+0
+refused output LEFT split A 320x480+0+0
+refused output LEFT split off
+refused output LEFT mode 320x240
+refused output LEFT scale 2
+refused output '*' split A 640x480+0+0
+refused output WL-1 mirror LEFT
+refused output WL-1 mirror NONE-1 split A 640x480+0+0
+split_as_configured > /dev/null || fail "a refused command changed the outputs"
+echo "rejections: overlaps, duplicates, empty rectangles, part settings refused"
+
+# Names match without regard to case: LEFT stays, under its first name
+ws_left=$(outputs | jq -r '.[] | select(.name == "LEFT") | .current_workspace')
+nested output WL-1 split left 640x480+640+0 MID 640x480+0+0 > /dev/null
+resplit() {
+	outputs | jq -e --arg ws "$ws_left" '
+		(map({(.name): .}) | add) as $o |
+		map(.name) == ["WL-1", "LEFT", "MID"] and
+		$o["LEFT"].current_workspace == $ws and $o["LEFT"].rect.x == 640'
+}
+wait_for "LEFT did not keep its workspace at its new rectangle" resplit
+wait_for "LEFT is not shown at its new rectangle" pixel_is 960 240 255 0 0
+wait_for "MID is not shown at its rectangle" pixel_is 320 240 0 255 255
+echo "re-split: LEFT kept its name and workspace at its new rectangle, MID was added"
+
+nested output WL-1 split LEFT 640x480+640+0 > /dev/null
+wait_for "MID did not go away" sh -c \
+	"swaymsg -s '$NESTED_SWAYSOCK' -t get_outputs -r | jq -e 'map(.name) == [\"WL-1\", \"LEFT\"]'"
+wait_for "the picture of MID stayed after MID went away" pixel_is 320 240 0 0 0
+echo "re-split: the area of a part that went away turned black"
+
+ws_focused=$(nested -t get_workspaces -r | jq -r '.[] | select(.focused) | .name')
+nested output WL-1 split off > /dev/null
+unsplit() {
+	outputs | jq -e --arg ws "$ws_focused" '
+		map(.name) == ["WL-1"] and .[0].split == null and
+		.[0].current_workspace == $ws and
+		.[0].rect == {"x": 0, "y": 0, "width": 1280, "height": 480}'
+}
+wait_for "WL-1 did not become a normal output again" unsplit
+[ "$(wl_output_names)" = "WL-1 " ] ||
+	fail "expected the wl_output WL-1 alone, got: $(wl_output_names)"
+wait_for "WL-1 does not show its own background" pixel_is 1200 240 255 255 0
+nested output WL-1 split off > /dev/null || fail "a second split off failed"
+echo "split off: WL-1 is a normal output with the focused workspace"
+
+echo "PASS: output-split"
