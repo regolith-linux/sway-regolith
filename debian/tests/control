@@ -159,3 +159,7 @@ Restrictions: allow-stderr
 Tests: font-scale
 Depends: sway-regolith, dbus, grim, python3, foot, fonts-dejavu-core
 Restrictions: allow-stderr
+
+Tests: output-split
+Depends: sway-regolith, dbus, jq, grim, python3, wayland-utils
+Restrictions: allow-stderr
