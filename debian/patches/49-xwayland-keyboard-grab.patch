@@ -1,0 +1,1105 @@
+Description: Honour X11 keyboard grabs from Xwayland, as i3 honours XGrabKeyboard
+ X11 clients that take an active keyboard grab (virtual machine and remote
+ desktop viewers, games, X11 menus such as dmenu, pinentry dialogs) got
+ nothing under sway: sway's bindings kept firing and keys went to whatever
+ window sway had focused. And while the session was locked, an
+ override-redirect X11 window that mapped and grabbed the keyboard got
+ every key typed into the lock screen.
+ .
+ sway now offers zwp_xwayland_keyboard_grab_manager_v1 (version 1,
+ generated from the wayland-protocols XML) to the Xwayland client only.
+ A grab Xwayland reports takes effect if the shortcuts_inhibitor policy
+ allows it, its window is visible (a managed window on a workspace shown
+ on an output and not in the hidden scratchpad, an override-redirect
+ window while mapped) and the session is not locked; otherwise it never
+ does, and only a new grab is considered again. While a grab is in
+ effect the seat's whole key stream goes to the grabbing surface and only
+ --inhibited bindings run; sway's own focus, the visible workspaces and
+ _NET_ACTIVE_WINDOW do not change, and the keyboard returns to whatever
+ sway has focused when the grab stops having effect. A grab ends on
+ release, replacement, unmap or destroy, and for good when its window
+ stops being visible.
+ .
+ Native Wayland popup menus lose to the grab: when it takes effect, the
+ wlroots keyboard grab an xdg_popup menu holds (on a window or on a layer
+ surface such as a launcher) is ended, which sends popup_done, and a
+ popup grab that starts while it is in effect is ended as soon as wlroots
+ has set it up. A drag keeps its keyboard grab until the drop, and the
+ keyboard then returns to the X11 grab. A layer surface holding the
+ keyboard exclusively gives it up while the grab is in effect. The input
+ method relay follows the surface that has the keyboard, so an active
+ input method stops taking keys for the window sway has focused while
+ the grab is in effect.
+ .
+ A session lock always wins: an active grab is suspended while locked and
+ resumes on unlock if still held and visible, a grab taken while locked
+ never takes effect, and while locked only lock surfaces take the
+ keyboard, so override-redirect windows that map or ask for focus get
+ nothing.
+ .
+ The existing shortcuts_inhibitor commands are the policy: a window's
+ enable or disable beats the seat's (override-redirect windows follow the
+ seat), a runtime disable ends the grab, and while the seat holds a grab
+ seat activate/deactivate/toggle steer it whichever window is focused, so
+ the documented --inhibited escape binding frees the keyboard. As on
+ X11, any visible X11 window can take the keyboard this way;
+ "seat * shortcuts_inhibitor disable" turns X11 grabs off.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Bug: https://github.com/swaywm/sway/issues/9429
+Bug-wlroots: https://gitlab.freedesktop.org/wlroots/wlroots/-/issues/624
+Forwarded: no
+Last-Update: 2026-12-05
+---
+--- a/include/sway/input/seat.h
++++ b/include/sway/input/seat.h
+@@ -11,6 +11,7 @@
+ #include "sway/input/input-manager.h"
+ #include "sway/input/tablet.h"
+ #include "sway/input/text_input.h"
++#include "sway/input/xwayland_keyboard_grab.h"
+ 
+ struct sway_seat;
+ 
+@@ -118,6 +119,18 @@ struct sway_seat {
+ 
+ 	struct sway_input_method_relay im_relay;
+ 
++	// The surface sway's focus gives keyboard input to. It only differs from
++	// the seat's keyboard focus while an X11 keyboard grab is active.
++	struct wlr_surface *keyboard_target;
++	struct wl_listener keyboard_target_destroy;
++
++	// The X11 keyboard grab held on this seat, if any
++	struct sway_xwayland_keyboard_grab *xwayland_keyboard_grab;
++	// A keyboard grab that starts while the X11 grab is active (a popup
++	// menu's) is ended from this idle callback, once wlroots has set it up
++	struct wl_listener keyboard_grab_begin;
++	struct wl_event_source *end_keyboard_grab_idle;
++
+ 	struct wl_listener focus_destroy;
+ 	struct wl_listener new_node;
+ 	struct wl_listener request_start_drag;
+@@ -214,6 +227,26 @@ void seat_set_focus_surface(struct sway_seat *seat,
+ void seat_set_focus_layer(struct sway_seat *seat,
+ 		struct wlr_layer_surface_v1 *layer);
+ 
++/**
++ * Returns the surface sway's focus gives keyboard input to: the focused
++ * view, layer surface, unmanaged surface or lock surface. While an X11
++ * keyboard grab is active the keyboard itself is on the grabbing surface
++ * instead.
++ */
++struct wlr_surface *seat_get_keyboard_target(struct sway_seat *seat);
++
++/**
++ * Forgets the keyboard target if it is the given surface.
++ */
++void seat_unset_keyboard_target(struct sway_seat *seat,
++		struct wlr_surface *surface);
++
++/**
++ * Sends the keyboard to the active X11 keyboard grab, or back to the
++ * keyboard target if no grab is active.
++ */
++void seat_refocus_keyboard(struct sway_seat *seat);
++
+ void seat_unfocus_unless_client(struct sway_seat *seat, struct wl_client *client);
+ 
+ struct sway_node *seat_get_focus(struct sway_seat *seat);
+--- /dev/null
++++ b/include/sway/input/xwayland_keyboard_grab.h
+@@ -0,0 +1,101 @@
++#ifndef _SWAY_INPUT_XWAYLAND_KEYBOARD_GRAB_H
++#define _SWAY_INPUT_XWAYLAND_KEYBOARD_GRAB_H
++
++#include <stdbool.h>
++#include <wayland-server-core.h>
++
++struct sway_seat;
++struct sway_view;
++struct wlr_surface;
++
++/**
++ * X11 keyboard grabs (XGrabKeyboard) as Xwayland reports them through
++ * xwayland-keyboard-grab-unstable-v1.
++ *
++ * A grab that takes effect owns the seat's keyboard: every key goes to the
++ * grabbing surface and only --inhibited bindings run, while sway's own focus
++ * stays where it is. A seat holds at most one grab.
++ */
++enum sway_xwayland_keyboard_grab_state {
++	// The grab owns the seat's keyboard
++	SWAY_XWAYLAND_KEYBOARD_GRAB_ACTIVE,
++	// The grab was active when the session locked and resumes on unlock
++	SWAY_XWAYLAND_KEYBOARD_GRAB_SUSPENDED,
++	// Deactivated with `seat <name> shortcuts_inhibitor deactivate`;
++	// `activate` puts it back into effect
++	SWAY_XWAYLAND_KEYBOARD_GRAB_DEACTIVATED,
++	// The grab never took effect or lost it for good; only a new grab from
++	// the client is considered again
++	SWAY_XWAYLAND_KEYBOARD_GRAB_INACTIVE,
++};
++
++struct sway_xwayland_keyboard_grab {
++	struct wl_resource *resource;
++	struct wlr_surface *surface; // NULL once inactive
++	struct sway_seat *seat; // NULL once inactive
++	enum sway_xwayland_keyboard_grab_state state;
++
++	struct wl_listener surface_unmap;
++	struct wl_listener surface_destroy;
++};
++
++/**
++ * Creates the zwp_xwayland_keyboard_grab_manager_v1 global. Only the Xwayland
++ * client may see it, which the global filter enforces.
++ */
++struct wl_global *xwayland_keyboard_grab_manager_create(
++		struct wl_display *display);
++
++/**
++ * Whether the seat's keyboard currently belongs to an X11 grab.
++ */
++bool seat_xwayland_keyboard_grab_is_active(struct sway_seat *seat);
++
++/**
++ * Whether the seat holds a grab that is active, suspended by the session
++ * lock, or deactivated.
++ */
++bool seat_has_xwayland_keyboard_grab(struct sway_seat *seat);
++
++/**
++ * Takes the keyboard from the seat's grab without ending it, or gives it
++ * back. Returns an error message, or NULL on success.
++ */
++const char *seat_xwayland_keyboard_grab_set_active(struct sway_seat *seat,
++		bool active);
++
++/**
++ * Toggles the seat's grab between active and deactivated. Returns an error
++ * message, or NULL on success.
++ */
++const char *seat_xwayland_keyboard_grab_toggle(struct sway_seat *seat);
++
++/**
++ * Ends the seat's grab for good (shortcuts_inhibitor disabled at runtime).
++ */
++void seat_xwayland_keyboard_grab_withdraw(struct sway_seat *seat);
++
++/**
++ * Ends the grabs of the given view on every seat for good.
++ */
++void xwayland_keyboard_grab_withdraw_view(struct sway_view *view);
++
++/**
++ * Ends every grab whose window is no longer visible. Called whenever the
++ * tree may have changed.
++ */
++void xwayland_keyboard_grab_check_visibility(void);
++
++/**
++ * Suspends active grabs when the session locks, and resumes them on unlock.
++ */
++void xwayland_keyboard_grab_handle_lock(void);
++void xwayland_keyboard_grab_handle_unlock(void);
++
++/**
++ * Drops the seat's grab without touching the keyboard focus, for a seat
++ * that is going away.
++ */
++void seat_xwayland_keyboard_grab_finish(struct sway_seat *seat);
++
++#endif
+--- a/include/sway/server.h
++++ b/include/sway/server.h
+@@ -63,6 +63,7 @@ struct sway_server {
+ 	struct sway_xwayland xwayland;
+ 	struct wl_listener xwayland_surface;
+ 	struct wl_listener xwayland_ready;
++	struct wl_global *xwayland_keyboard_grab_manager;
+ #endif
+ 
+ 	struct wlr_relative_pointer_manager_v1 *relative_pointer_manager;
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -18,6 +18,7 @@ protocols = [
+ 	wl_protocol_dir / 'unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml',
+ 	wl_protocol_dir / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml',
+ 	wl_protocol_dir / 'unstable/xdg-output/xdg-output-unstable-v1.xml',
++	wl_protocol_dir / 'unstable/xwayland-keyboard-grab/xwayland-keyboard-grab-unstable-v1.xml',
+ 	'wlr-layer-shell-unstable-v1.xml',
+ 	'idle.xml',
+ 	'wlr-output-power-management-unstable-v1.xml',
+--- a/sway/commands/seat/shortcuts_inhibitor.c
++++ b/sway/commands/seat/shortcuts_inhibitor.c
+@@ -2,6 +2,7 @@
+ #include "sway/commands.h"
+ #include "sway/input/seat.h"
+ #include "sway/input/input-manager.h"
++#include "sway/input/xwayland_keyboard_grab.h"
+ #include "sway/server.h"
+ #include "util.h"
+ 
+@@ -18,6 +19,26 @@ static struct cmd_results *handle_action(struct seat_config *sc,
+ 		}
+ 
+ 		sway_log(SWAY_DEBUG, "Deactivated all keyboard shortcuts inhibitors");
++
++		// An X11 keyboard grab on the seat ends for good
++		seat_xwayland_keyboard_grab_withdraw(seat);
++	} else if (seat_has_xwayland_keyboard_grab(seat)) {
++		// While the seat holds an X11 keyboard grab, the commands steer the
++		// grab, whichever window is focused
++		const char *error = NULL;
++		if (strcmp(action, "activate") == 0) {
++			error = seat_xwayland_keyboard_grab_set_active(seat, true);
++		} else if (strcmp(action, "deactivate") == 0) {
++			error = seat_xwayland_keyboard_grab_set_active(seat, false);
++		} else if (strcmp(action, "toggle") == 0) {
++			error = seat_xwayland_keyboard_grab_toggle(seat);
++		} else {
++			return cmd_results_new(CMD_INVALID, "Expected enable|"
++					"disable|activate|deactivate|toggle");
++		}
++		if (error) {
++			return cmd_results_new(CMD_FAILURE, "%s", error);
++		}
+ 	} else {
+ 		sway_inhibitor = keyboard_shortcuts_inhibitor_get_for_focused_surface(seat);
+ 		if (!sway_inhibitor) {
+--- a/sway/commands/shortcuts_inhibitor.c
++++ b/sway/commands/shortcuts_inhibitor.c
+@@ -3,6 +3,7 @@
+ #include "sway/commands.h"
+ #include "sway/config.h"
+ #include "sway/input/seat.h"
++#include "sway/input/xwayland_keyboard_grab.h"
+ #include "sway/server.h"
+ #include "sway/tree/container.h"
+ #include "sway/tree/view.h"
+@@ -41,6 +42,9 @@ struct cmd_results *cmd_shortcuts_inhibitor(int argc, char **argv) {
+ 					seat->wlr_seat->name);
+ 
+ 		}
++
++		// An X11 keyboard grab of the window ends for good
++		xwayland_keyboard_grab_withdraw_view(view);
+ 	} else {
+ 		return cmd_results_new(CMD_INVALID,
+ 				"Expected `shortcuts_inhibitor enable|disable`");
+--- a/sway/desktop/transaction.c
++++ b/sway/desktop/transaction.c
+@@ -9,6 +9,7 @@
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/input-manager.h"
++#include "sway/input/xwayland_keyboard_grab.h"
+ #include "sway/output.h"
+ #include "sway/server.h"
+ #include "sway/tree/container.h"
+@@ -943,6 +944,10 @@ static void _transaction_commit_dirty(bool server_request) {
+ 		return;
+ 	}
+ 
++	// The tree changed: an X11 keyboard grab whose window is no longer
++	// visible ends before the change is applied or reported over IPC
++	xwayland_keyboard_grab_check_visibility();
++
+ 	if (!server.pending_transaction) {
+ 		server.pending_transaction = transaction_create();
+ 		if (!server.pending_transaction) {
+--- a/sway/desktop/xwayland.c
++++ b/sway/desktop/xwayland.c
+@@ -92,7 +92,7 @@ static void unmanaged_handle_unmap(struct wl_listener *listener, void *data) {
+ 	}
+ 
+ 	struct sway_seat *seat = input_manager_current_seat();
+-	if (seat->wlr_seat->keyboard_state.focused_surface == xsurface->surface) {
++	if (seat_get_keyboard_target(seat) == xsurface->surface) {
+ 		// This simply returns focus to the parent surface if there's one available.
+ 		// This seems to handle JetBrains issues.
+ 		if (xsurface->parent && xsurface->parent->surface
+--- a/sway/input/cursor.c
++++ b/sway/input/cursor.c
+@@ -1332,7 +1332,7 @@ void handle_pointer_constraint(struct wl_listener *listener, void *data) {
+ 	sway_constraint->destroy.notify = handle_constraint_destroy;
+ 	wl_signal_add(&constraint->events.destroy, &sway_constraint->destroy);
+ 
+-	struct wlr_surface *surface = seat->wlr_seat->keyboard_state.focused_surface;
++	struct wlr_surface *surface = seat_get_keyboard_target(seat);
+ 	if (surface && surface == constraint->surface) {
+ 		sway_cursor_constrain(seat->cursor, constraint);
+ 	}
+--- a/sway/input/keyboard.c
++++ b/sway/input/keyboard.c
+@@ -582,7 +582,9 @@ void sway_keyboard_handle_key(struct sway_keyboard *keyboard,
+ 	bool locked = server.session_lock.lock;
+ 	struct sway_keyboard_shortcuts_inhibitor *sway_inhibitor =
+ 		keyboard_shortcuts_inhibitor_get_for_focused_surface(seat);
+-	bool shortcuts_inhibited = sway_inhibitor && sway_inhibitor->inhibitor->active;
++	// An active X11 keyboard grab inhibits shortcuts like a Wayland inhibitor
++	bool shortcuts_inhibited = (sway_inhibitor && sway_inhibitor->inhibitor->active) ||
++		seat_xwayland_keyboard_grab_is_active(seat);
+ 
+ 	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+ 		cursor_notify_key_press(seat->cursor);
+@@ -790,7 +792,7 @@ static void handle_keyboard_group_leave(struct wl_listener *listener,
+ 		seat_set_focus_layer(seat, NULL);
+ 		seat_set_focus_layer(seat, layer);
+ 	} else {
+-		struct wlr_surface *unmanaged = seat->wlr_seat->keyboard_state.focused_surface;
++		struct wlr_surface *unmanaged = seat_get_keyboard_target(seat);
+ 		seat_set_focus_surface(seat, NULL, false);
+ 		seat_set_focus_surface(seat, unmanaged, false);
+ 	}
+--- a/sway/input/seat.c
++++ b/sway/input/seat.c
+@@ -86,6 +86,12 @@ static void handle_seat_destroy(struct wl_listener *listener, void *data) {
+ 		seat_node_destroy(seat_node);
+ 	}
+ 	sway_input_method_relay_finish(&seat->im_relay);
++	seat_xwayland_keyboard_grab_finish(seat);
++	wl_list_remove(&seat->keyboard_target_destroy.link);
++	wl_list_remove(&seat->keyboard_grab_begin.link);
++	if (seat->end_keyboard_grab_idle) {
++		wl_event_source_remove(seat->end_keyboard_grab_idle);
++	}
+ 	sway_cursor_destroy(seat->cursor);
+ 	wl_list_remove(&seat->new_node.link);
+ 	wl_list_remove(&seat->request_start_drag.link);
+@@ -153,7 +159,7 @@ static struct sway_keyboard *sway_keyboard_for_wlr_keyboard(
+ 	return NULL;
+ }
+ 
+-static void seat_keyboard_notify_enter(struct sway_seat *seat,
++static void seat_keyboard_send_enter(struct sway_seat *seat,
+ 		struct wlr_surface *surface) {
+ 	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat->wlr_seat);
+ 	if (!keyboard) {
+@@ -170,6 +176,131 @@ static void seat_keyboard_notify_enter(struct sway_seat *seat,
+ 			state->pressed_keycodes, state->npressed, &keyboard->modifiers);
+ }
+ 
++static void seat_set_keyboard_target(struct sway_seat *seat,
++		struct wlr_surface *surface) {
++	if (seat->keyboard_target == surface) {
++		return;
++	}
++	wl_list_remove(&seat->keyboard_target_destroy.link);
++	wl_list_init(&seat->keyboard_target_destroy.link);
++	seat->keyboard_target = surface;
++	if (surface) {
++		wl_signal_add(&surface->events.destroy,
++			&seat->keyboard_target_destroy);
++	}
++}
++
++static void handle_keyboard_target_destroy(struct wl_listener *listener,
++		void *data) {
++	struct sway_seat *seat =
++		wl_container_of(listener, seat, keyboard_target_destroy);
++	seat_set_keyboard_target(seat, NULL);
++}
++
++struct wlr_surface *seat_get_keyboard_target(struct sway_seat *seat) {
++	return seat->keyboard_target;
++}
++
++void seat_unset_keyboard_target(struct sway_seat *seat,
++		struct wlr_surface *surface) {
++	if (seat->keyboard_target == surface) {
++		seat_set_keyboard_target(seat, NULL);
++	}
++}
++
++/**
++ * Ends the wlroots keyboard grab a native popup menu holds, which tells its
++ * client to dismiss the popup. A drag keeps its grab, the way a pointer grab
++ * does under X11: no keys go anywhere until the drop, and the keyboard is
++ * handed back when the drag ends.
++ */
++static void seat_end_foreign_keyboard_grab(struct sway_seat *seat) {
++	struct wlr_seat *wlr_seat = seat->wlr_seat;
++	struct wlr_seat_keyboard_grab *grab = wlr_seat->keyboard_state.grab;
++	if (grab == wlr_seat->keyboard_state.default_grab) {
++		return;
++	}
++	if (wlr_seat->drag && grab == &wlr_seat->drag->keyboard_grab) {
++		return;
++	}
++	wlr_seat_keyboard_end_grab(wlr_seat);
++}
++
++static void handle_end_keyboard_grab_idle(void *data) {
++	struct sway_seat *seat = data;
++	seat->end_keyboard_grab_idle = NULL;
++	if (seat_xwayland_keyboard_grab_is_active(seat)) {
++		seat_end_foreign_keyboard_grab(seat);
++	}
++}
++
++static void handle_keyboard_grab_begin(struct wl_listener *listener,
++		void *data) {
++	struct sway_seat *seat = wl_container_of(listener, seat, keyboard_grab_begin);
++	// A popup menu cannot take the keyboard from an active X11 grab. wlroots
++	// is still setting the grab up, so end it once that is done.
++	if (seat_xwayland_keyboard_grab_is_active(seat) &&
++			!seat->end_keyboard_grab_idle) {
++		seat->end_keyboard_grab_idle = wl_event_loop_add_idle(
++			server.wl_event_loop, handle_end_keyboard_grab_idle, seat);
++	}
++}
++
++/**
++ * The input method follows the surface that has the keyboard, so while an X11
++ * keyboard grab is active it does not get keys for sway's focused window.
++ */
++static void seat_im_relay_update_focus(struct sway_seat *seat) {
++	sway_input_method_relay_set_focus(&seat->im_relay,
++		seat->wlr_seat->keyboard_state.focused_surface);
++}
++
++void seat_refocus_keyboard(struct sway_seat *seat) {
++	struct wlr_surface *surface = seat->keyboard_target;
++	if (seat_xwayland_keyboard_grab_is_active(seat)) {
++		surface = seat->xwayland_keyboard_grab->surface;
++		// A popup menu holding the keyboard is closed; its grab would keep
++		// the keyboard from the X11 grab
++		seat_end_foreign_keyboard_grab(seat);
++	} else if (surface && !seat_is_input_allowed(seat, surface)) {
++		surface = NULL;
++	}
++
++	if (surface == seat->wlr_seat->keyboard_state.focused_surface) {
++		return;
++	}
++	if (surface) {
++		seat_keyboard_send_enter(seat, surface);
++	} else {
++		wlr_seat_keyboard_notify_clear_focus(seat->wlr_seat);
++	}
++	seat_im_relay_update_focus(seat);
++}
++
++/**
++ * Gives the keyboard to the surface sway focuses. An active X11 keyboard grab
++ * keeps the keyboard; the surface gets it when the grab ends.
++ */
++static void seat_keyboard_notify_enter(struct sway_seat *seat,
++		struct wlr_surface *surface) {
++	seat_set_keyboard_target(seat, surface);
++	if (seat_xwayland_keyboard_grab_is_active(seat)) {
++		// Hands the keyboard back to the grab if a drag kept it away
++		seat_refocus_keyboard(seat);
++		return;
++	}
++	seat_keyboard_send_enter(seat, surface);
++}
++
++static void seat_keyboard_notify_clear_focus(struct sway_seat *seat) {
++	seat_set_keyboard_target(seat, NULL);
++	if (seat_xwayland_keyboard_grab_is_active(seat)) {
++		seat_refocus_keyboard(seat);
++		return;
++	}
++	wlr_seat_keyboard_notify_clear_focus(seat->wlr_seat);
++}
++
+ static void seat_tablet_pads_set_focus(struct sway_seat *seat,
+ 		struct wlr_surface *surface) {
+ 	struct sway_seat_device *seat_device;
+@@ -199,7 +330,7 @@ static void seat_send_focus(struct sway_node *node, struct sway_seat *seat) {
+ 
+ 		seat_keyboard_notify_enter(seat, view->surface);
+ 		seat_tablet_pads_set_focus(seat, view->surface);
+-		sway_input_method_relay_set_focus(&seat->im_relay, view->surface);
++		seat_im_relay_update_focus(seat);
+ 
+ 		struct wlr_pointer_constraint_v1 *constraint =
+ 			wlr_pointer_constraints_v1_constraint_for_surface(
+@@ -401,7 +532,7 @@ static void drag_handle_destroy(struct wl_listener *listener, void *data) {
+ 		seat_set_focus_layer(seat, NULL);
+ 		seat_set_focus_layer(seat, layer);
+ 	} else {
+-		struct wlr_surface *unmanaged = seat->wlr_seat->keyboard_state.focused_surface;
++		struct wlr_surface *unmanaged = seat_get_keyboard_target(seat);
+ 		seat_set_focus_surface(seat, NULL, false);
+ 		seat_set_focus_surface(seat, unmanaged, false);
+ 	}
+@@ -583,6 +714,12 @@ struct sway_seat *seat_create(const char *seat_name) {
+ 	wl_list_init(&seat->keyboard_groups);
+ 	wl_list_init(&seat->keyboard_shortcuts_inhibitors);
+ 
++	seat->keyboard_target_destroy.notify = handle_keyboard_target_destroy;
++	wl_list_init(&seat->keyboard_target_destroy.link);
++	seat->keyboard_grab_begin.notify = handle_keyboard_grab_begin;
++	wl_signal_add(&seat->wlr_seat->events.keyboard_grab_begin,
++		&seat->keyboard_grab_begin);
++
+ 	sway_input_method_relay_init(seat, &seat->im_relay);
+ 
+ 	bool first = wl_list_empty(&server.input->seats);
+@@ -802,7 +939,7 @@ static void seat_configure_keyboard(struct sway_seat *seat,
+ 	// the current focused surface to avoid breaking input grabs.
+ 	struct wlr_surface *surface = seat->wlr_seat->keyboard_state.focused_surface;
+ 	if (surface) {
+-		seat_keyboard_notify_enter(seat, surface);
++		seat_keyboard_send_enter(seat, surface);
+ 	}
+ }
+ 
+@@ -1078,7 +1215,7 @@ static void send_unfocus(struct sway_container *con, void *data) {
+ // Unfocus the container and any children (eg. when leaving `focus parent`)
+ static void seat_send_unfocus(struct sway_node *node, struct sway_seat *seat) {
+ 	sway_cursor_constrain(seat->cursor, NULL);
+-	wlr_seat_keyboard_notify_clear_focus(seat->wlr_seat);
++	seat_keyboard_notify_clear_focus(seat);
+ 	if (node->type == N_WORKSPACE) {
+ 		workspace_for_each_container(node->sway_workspace, send_unfocus, seat);
+ 	} else {
+@@ -1248,7 +1385,7 @@ static void seat_set_workspace_focus(struct sway_seat *seat, struct sway_node *n
+ 			view_close_popups(last_focus->sway_container->view);
+ 		}
+ 		seat_send_unfocus(last_focus, seat);
+-		sway_input_method_relay_set_focus(&seat->im_relay, NULL);
++		seat_im_relay_update_focus(seat);
+ 		seat->has_focus = false;
+ 		return;
+ 	}
+@@ -1408,13 +1545,18 @@ void seat_set_focus_surface(struct sway_seat *seat,
+ 		seat->has_focus = false;
+ 	}
+ 
++	// While the session is locked, only the lock surface takes the keyboard
++	if (surface && !seat_is_input_allowed(seat, surface)) {
++		return;
++	}
++
+ 	if (surface) {
+ 		seat_keyboard_notify_enter(seat, surface);
+ 	} else {
+-		wlr_seat_keyboard_notify_clear_focus(seat->wlr_seat);
++		seat_keyboard_notify_clear_focus(seat);
+ 	}
+ 
+-	sway_input_method_relay_set_focus(&seat->im_relay, surface);
++	seat_im_relay_update_focus(seat);
+ 	seat_tablet_pads_set_focus(seat, surface);
+ }
+ 
+--- /dev/null
++++ b/sway/input/xwayland_keyboard_grab.c
+@@ -0,0 +1,376 @@
++#include <stdlib.h>
++#include <wayland-server-core.h>
++#include <wlr/config.h>
++#include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_seat.h>
++#if WLR_HAS_XWAYLAND
++#include <wlr/xwayland.h>
++#endif
++#include "log.h"
++#include "sway/config.h"
++#include "sway/input/input-manager.h"
++#include "sway/input/seat.h"
++#include "sway/input/xwayland_keyboard_grab.h"
++#include "sway/server.h"
++#include "sway/tree/container.h"
++#include "sway/tree/view.h"
++#include "sway/tree/workspace.h"
++#include "xwayland-keyboard-grab-unstable-v1-protocol.h"
++
++#define SWAY_XWAYLAND_KEYBOARD_GRAB_VERSION 1
++
++/**
++ * The managed view of a grab surface, or NULL for an override-redirect
++ * window.
++ */
++static struct sway_view *grab_surface_get_view(struct wlr_surface *surface) {
++#if WLR_HAS_XWAYLAND
++	struct wlr_xwayland_surface *xsurface =
++		wlr_xwayland_surface_try_from_wlr_surface(surface);
++	if (xsurface) {
++		return view_from_wlr_xwayland_surface(xsurface);
++	}
++#endif
++	return NULL;
++}
++
++/**
++ * A managed window is visible while its workspace is shown on an output (so
++ * not while it sits in the hidden scratchpad); an override-redirect window is
++ * visible while it is mapped.
++ */
++static bool grab_surface_is_visible(struct wlr_surface *surface) {
++	if (!surface || !surface->mapped) {
++		return false;
++	}
++	struct sway_view *view = grab_surface_get_view(surface);
++	if (!view) {
++		return true;
++	}
++	struct sway_container *con = view->container;
++	if (!con || con->node.destroying) {
++		return false;
++	}
++	struct sway_workspace *ws = con->pending.workspace;
++	return ws && workspace_is_visible(ws);
++}
++
++/**
++ * The shortcuts_inhibitor policy: a window's own setting wins, otherwise the
++ * seat's applies. Override-redirect windows always follow their seat.
++ */
++static bool grab_policy_allows(struct sway_seat *seat,
++		struct wlr_surface *surface) {
++	enum seat_config_shortcuts_inhibit inhibit = SHORTCUTS_INHIBIT_DEFAULT;
++	struct sway_view *view = grab_surface_get_view(surface);
++	if (view) {
++		inhibit = view->shortcuts_inhibit;
++	}
++	if (inhibit == SHORTCUTS_INHIBIT_DEFAULT) {
++		struct seat_config *sc = seat_get_config(seat);
++		if (!sc) {
++			sc = seat_get_config_by_name("*");
++		}
++		if (sc) {
++			inhibit = sc->shortcuts_inhibit;
++		}
++	}
++	return inhibit != SHORTCUTS_INHIBIT_DISABLE;
++}
++
++/**
++ * Makes the grab inactive for good and drops it from its seat, without
++ * touching the keyboard focus.
++ */
++static void grab_detach(struct sway_xwayland_keyboard_grab *grab) {
++	struct sway_seat *seat = grab->seat;
++	if (seat && seat->xwayland_keyboard_grab == grab) {
++		seat->xwayland_keyboard_grab = NULL;
++	}
++	grab->seat = NULL;
++	grab->surface = NULL;
++	grab->state = SWAY_XWAYLAND_KEYBOARD_GRAB_INACTIVE;
++	wl_list_remove(&grab->surface_unmap.link);
++	wl_list_init(&grab->surface_unmap.link);
++	wl_list_remove(&grab->surface_destroy.link);
++	wl_list_init(&grab->surface_destroy.link);
++}
++
++/**
++ * Ends the grab for good and gives the keyboard back to sway's focus.
++ */
++static void grab_end(struct sway_xwayland_keyboard_grab *grab,
++		const char *reason) {
++	struct sway_seat *seat = grab->seat;
++	if (!seat) {
++		return;
++	}
++	sway_log(SWAY_DEBUG, "X11 keyboard grab on seat %s ended: %s",
++		seat->wlr_seat->name, reason);
++	grab_detach(grab);
++	seat_refocus_keyboard(seat);
++}
++
++static void grab_handle_surface_unmap(struct wl_listener *listener,
++		void *data) {
++	struct sway_xwayland_keyboard_grab *grab =
++		wl_container_of(listener, grab, surface_unmap);
++	grab_end(grab, "window unmapped");
++}
++
++static void grab_handle_surface_destroy(struct wl_listener *listener,
++		void *data) {
++	struct sway_xwayland_keyboard_grab *grab =
++		wl_container_of(listener, grab, surface_destroy);
++	struct sway_seat *seat = grab->seat;
++	// The keyboard must not go back to the surface that is going away
++	seat_unset_keyboard_target(seat, grab->surface);
++	grab_end(grab, "window destroyed");
++}
++
++static void grab_handle_destroy(struct wl_client *client,
++		struct wl_resource *resource) {
++	wl_resource_destroy(resource);
++}
++
++static const struct zwp_xwayland_keyboard_grab_v1_interface grab_impl = {
++	.destroy = grab_handle_destroy,
++};
++
++static void grab_handle_resource_destroy(struct wl_resource *resource) {
++	struct sway_xwayland_keyboard_grab *grab =
++		wl_resource_get_user_data(resource);
++	grab_end(grab, "released");
++	free(grab);
++}
++
++static void grab_begin(struct sway_seat *seat,
++		struct sway_xwayland_keyboard_grab *grab) {
++	// Xwayland reports one grab at a time: a new one replaces the old one
++	struct sway_xwayland_keyboard_grab *previous = seat->xwayland_keyboard_grab;
++	if (previous) {
++		sway_log(SWAY_DEBUG, "X11 keyboard grab on seat %s replaced",
++			seat->wlr_seat->name);
++		grab_detach(previous);
++	}
++
++	// Whether the grab takes effect is decided now, once: if it does not,
++	// only a new grab from the client is considered again
++	const char *refusal = NULL;
++	if (server.session_lock.lock) {
++		refusal = "the session is locked";
++	} else if (!grab_policy_allows(seat, grab->surface)) {
++		refusal = "shortcuts_inhibitor is disabled";
++	} else if (!grab_surface_is_visible(grab->surface)) {
++		refusal = "the window is not visible";
++	}
++
++	if (refusal) {
++		sway_log(SWAY_DEBUG, "X11 keyboard grab on seat %s ignored: %s",
++			seat->wlr_seat->name, refusal);
++		grab->surface = NULL;
++	} else {
++		sway_log(SWAY_DEBUG, "X11 keyboard grab on seat %s active",
++			seat->wlr_seat->name);
++		grab->seat = seat;
++		grab->state = SWAY_XWAYLAND_KEYBOARD_GRAB_ACTIVE;
++		seat->xwayland_keyboard_grab = grab;
++		wl_signal_add(&grab->surface->events.unmap, &grab->surface_unmap);
++		wl_signal_add(&grab->surface->events.destroy, &grab->surface_destroy);
++	}
++
++	seat_refocus_keyboard(seat);
++}
++
++static void manager_handle_destroy(struct wl_client *client,
++		struct wl_resource *resource) {
++	wl_resource_destroy(resource);
++}
++
++static void manager_handle_grab_keyboard(struct wl_client *client,
++		struct wl_resource *resource, uint32_t id,
++		struct wl_resource *surface_resource,
++		struct wl_resource *seat_resource) {
++	struct wlr_surface *surface = wlr_surface_from_resource(surface_resource);
++	struct wlr_seat_client *seat_client =
++		wlr_seat_client_from_resource(seat_resource);
++
++	struct sway_xwayland_keyboard_grab *grab = calloc(1, sizeof(*grab));
++	if (!grab) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	grab->resource = wl_resource_create(client,
++		&zwp_xwayland_keyboard_grab_v1_interface,
++		wl_resource_get_version(resource), id);
++	if (!grab->resource) {
++		free(grab);
++		wl_client_post_no_memory(client);
++		return;
++	}
++	wl_resource_set_implementation(grab->resource, &grab_impl, grab,
++		grab_handle_resource_destroy);
++
++	grab->surface = surface;
++	grab->state = SWAY_XWAYLAND_KEYBOARD_GRAB_INACTIVE;
++	grab->surface_unmap.notify = grab_handle_surface_unmap;
++	wl_list_init(&grab->surface_unmap.link);
++	grab->surface_destroy.notify = grab_handle_surface_destroy;
++	wl_list_init(&grab->surface_destroy.link);
++
++	struct sway_seat *seat = seat_client ? seat_client->seat->data : NULL;
++	if (!seat) {
++		// The seat is gone: the grab stays inactive
++		grab->surface = NULL;
++		return;
++	}
++	grab_begin(seat, grab);
++}
++
++static const struct zwp_xwayland_keyboard_grab_manager_v1_interface
++		manager_impl = {
++	.destroy = manager_handle_destroy,
++	.grab_keyboard = manager_handle_grab_keyboard,
++};
++
++static void manager_bind(struct wl_client *client, void *data,
++		uint32_t version, uint32_t id) {
++	struct wl_resource *resource = wl_resource_create(client,
++		&zwp_xwayland_keyboard_grab_manager_v1_interface, version, id);
++	if (!resource) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	wl_resource_set_implementation(resource, &manager_impl, NULL, NULL);
++}
++
++struct wl_global *xwayland_keyboard_grab_manager_create(
++		struct wl_display *display) {
++	return wl_global_create(display,
++		&zwp_xwayland_keyboard_grab_manager_v1_interface,
++		SWAY_XWAYLAND_KEYBOARD_GRAB_VERSION, NULL, manager_bind);
++}
++
++bool seat_xwayland_keyboard_grab_is_active(struct sway_seat *seat) {
++	struct sway_xwayland_keyboard_grab *grab = seat->xwayland_keyboard_grab;
++	return grab && grab->state == SWAY_XWAYLAND_KEYBOARD_GRAB_ACTIVE &&
++		!server.session_lock.lock;
++}
++
++bool seat_has_xwayland_keyboard_grab(struct sway_seat *seat) {
++	return seat->xwayland_keyboard_grab != NULL;
++}
++
++const char *seat_xwayland_keyboard_grab_set_active(struct sway_seat *seat,
++		bool active) {
++	struct sway_xwayland_keyboard_grab *grab = seat->xwayland_keyboard_grab;
++	if (!grab) {
++		return "No X11 keyboard grab on this seat";
++	}
++
++	if (!active) {
++		if (grab->state != SWAY_XWAYLAND_KEYBOARD_GRAB_DEACTIVATED) {
++			sway_log(SWAY_DEBUG, "X11 keyboard grab on seat %s deactivated",
++				seat->wlr_seat->name);
++			grab->state = SWAY_XWAYLAND_KEYBOARD_GRAB_DEACTIVATED;
++			seat_refocus_keyboard(seat);
++		}
++		return NULL;
++	}
++
++	// While the session is locked, activate fails whether the grab is on
++	// hold for the lock or deactivated; an on-hold grab still resumes on
++	// unlock
++	if (server.session_lock.lock) {
++		return "Cannot activate an X11 keyboard grab while the session is locked";
++	}
++	if (grab->state != SWAY_XWAYLAND_KEYBOARD_GRAB_DEACTIVATED) {
++		return NULL;
++	}
++	if (!grab_surface_is_visible(grab->surface)) {
++		grab_end(grab, "window no longer visible");
++		return "The X11 keyboard grab's window is no longer visible";
++	}
++	sway_log(SWAY_DEBUG, "X11 keyboard grab on seat %s activated",
++		seat->wlr_seat->name);
++	grab->state = SWAY_XWAYLAND_KEYBOARD_GRAB_ACTIVE;
++	seat_refocus_keyboard(seat);
++	return NULL;
++}
++
++const char *seat_xwayland_keyboard_grab_toggle(struct sway_seat *seat) {
++	struct sway_xwayland_keyboard_grab *grab = seat->xwayland_keyboard_grab;
++	if (!grab) {
++		return "No X11 keyboard grab on this seat";
++	}
++	return seat_xwayland_keyboard_grab_set_active(seat,
++		grab->state == SWAY_XWAYLAND_KEYBOARD_GRAB_DEACTIVATED);
++}
++
++void seat_xwayland_keyboard_grab_withdraw(struct sway_seat *seat) {
++	struct sway_xwayland_keyboard_grab *grab = seat->xwayland_keyboard_grab;
++	if (grab) {
++		grab_end(grab, "withdrawn by the seat's shortcuts_inhibitor policy");
++	}
++}
++
++void xwayland_keyboard_grab_withdraw_view(struct sway_view *view) {
++	struct sway_seat *seat;
++	wl_list_for_each(seat, &server.input->seats, link) {
++		struct sway_xwayland_keyboard_grab *grab = seat->xwayland_keyboard_grab;
++		if (grab && grab_surface_get_view(grab->surface) == view) {
++			grab_end(grab, "withdrawn by the window's shortcuts_inhibitor policy");
++		}
++	}
++}
++
++void xwayland_keyboard_grab_check_visibility(void) {
++	if (!server.input) {
++		return;
++	}
++	struct sway_seat *seat;
++	wl_list_for_each(seat, &server.input->seats, link) {
++		struct sway_xwayland_keyboard_grab *grab = seat->xwayland_keyboard_grab;
++		if (grab && !grab_surface_is_visible(grab->surface)) {
++			grab_end(grab, "window no longer visible");
++		}
++	}
++}
++
++void xwayland_keyboard_grab_handle_lock(void) {
++	struct sway_seat *seat;
++	wl_list_for_each(seat, &server.input->seats, link) {
++		struct sway_xwayland_keyboard_grab *grab = seat->xwayland_keyboard_grab;
++		if (grab && grab->state == SWAY_XWAYLAND_KEYBOARD_GRAB_ACTIVE) {
++			sway_log(SWAY_DEBUG, "X11 keyboard grab on seat %s suspended "
++				"while the session is locked", seat->wlr_seat->name);
++			grab->state = SWAY_XWAYLAND_KEYBOARD_GRAB_SUSPENDED;
++			seat_refocus_keyboard(seat);
++		}
++	}
++}
++
++void xwayland_keyboard_grab_handle_unlock(void) {
++	struct sway_seat *seat;
++	wl_list_for_each(seat, &server.input->seats, link) {
++		struct sway_xwayland_keyboard_grab *grab = seat->xwayland_keyboard_grab;
++		if (!grab || grab->state != SWAY_XWAYLAND_KEYBOARD_GRAB_SUSPENDED) {
++			continue;
++		}
++		if (!grab_surface_is_visible(grab->surface)) {
++			grab_end(grab, "window no longer visible");
++			continue;
++		}
++		sway_log(SWAY_DEBUG, "X11 keyboard grab on seat %s resumed",
++			seat->wlr_seat->name);
++		grab->state = SWAY_XWAYLAND_KEYBOARD_GRAB_ACTIVE;
++		seat_refocus_keyboard(seat);
++	}
++}
++
++void seat_xwayland_keyboard_grab_finish(struct sway_seat *seat) {
++	struct sway_xwayland_keyboard_grab *grab = seat->xwayland_keyboard_grab;
++	if (grab) {
++		grab_detach(grab);
++	}
++}
+--- a/sway/lock.c
++++ b/sway/lock.c
+@@ -5,6 +5,7 @@
+ #include "sway/input/cursor.h"
+ #include "sway/input/keyboard.h"
+ #include "sway/input/seat.h"
++#include "sway/input/xwayland_keyboard_grab.h"
+ #include "sway/layers.h"
+ #include "sway/output.h"
+ #include "sway/server.h"
+@@ -237,6 +238,8 @@ static void handle_unlock(struct wl_listener *listener, void *data) {
+ 
+ 	// Views are now visible, so check if we need to activate inhibition again.
+ 	sway_idle_inhibit_v1_check_active();
++
++	xwayland_keyboard_grab_handle_unlock();
+ }
+ 
+ static void handle_abandon(struct wl_listener *listener, void *data) {
+@@ -301,6 +304,9 @@ static void handle_session_lock(struct wl_listener *listener, void *data) {
+ 	wlr_session_lock_v1_send_locked(lock);
+ 	server.session_lock.lock = sway_lock;
+ 
++	// The lock always wins over X11 keyboard grabs
++	xwayland_keyboard_grab_handle_lock();
++
+ 	// The lock screen covers everything, so check if any active inhibition got
+ 	// deactivated due to lost visibility.
+ 	sway_idle_inhibit_v1_check_active();
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -26,6 +26,7 @@ sway_sources = files(
+ 	'input/input-manager.c',
+ 	'input/cursor.c',
+ 	'input/keyboard.c',
++	'input/xwayland_keyboard_grab.c',
+ 	'input/seat.c',
+ 	'input/seatop_default.c',
+ 	'input/seatop_down.c',
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -55,6 +55,7 @@
+ #include "sway/config.h"
+ #include "sway/desktop/idle_inhibit_v1.h"
+ #include "sway/input/input-manager.h"
++#include "sway/input/xwayland_keyboard_grab.h"
+ #include "sway/output.h"
+ #include "sway/server.h"
+ #include "sway/input/cursor.h"
+@@ -131,6 +132,10 @@ static bool filter_global(const struct wl_client *client,
+ 	if (xwayland && global == xwayland->shell_v1->global) {
+ 		return xwayland->server != NULL && client == xwayland->server->client;
+ 	}
++	if (global == server.xwayland_keyboard_grab_manager) {
++		return xwayland && xwayland->server != NULL &&
++			client == xwayland->server->client;
++	}
+ #endif
+ 
+ 	// Restrict usage of privileged protocols to unsandboxed clients
+@@ -526,6 +531,13 @@ bool server_start(struct sway_server *server) {
+ 
+ 			setenv("DISPLAY", server->xwayland.wlr_xwayland->display_name, true);
+ 
++			server->xwayland_keyboard_grab_manager =
++				xwayland_keyboard_grab_manager_create(server->wl_display);
++			if (!server->xwayland_keyboard_grab_manager) {
++				sway_log(SWAY_ERROR, "Failed to create the Xwayland "
++					"keyboard grab manager");
++			}
++
+ 			/* xcursor configured by the default seat */
+ 		}
+ 	}
+--- a/sway/sway-input.5.scd
++++ b/sway/sway-input.5.scd
+@@ -363,6 +363,21 @@ correct seat.
+ 	visual indication that an inhibitor is present is currently left to the
+ 	client as well.
+ 
++	The subcommands apply to X11 keyboard grabs taken through Xwayland as
++	well (see *shortcuts_inhibitor* in *sway*(5)). _enable_ and _disable_
++	decide whether future grabs take effect, and _disable_ at runtime also
++	ends the seat's grab for good, including a deactivated one. While the
++	seat holds a grab, in effect, on hold for a session lock or deactivated,
++	_activate_, _deactivate_ and _toggle_ act on that grab instead of the
++	focused window's inhibitor: _deactivate_ gives the keyboard back to the
++	focused window without ending the grab (and cancels the resume of a grab
++	on hold), and _activate_ puts a deactivated grab back into effect unless
++	its window is no longer visible, dismissing Wayland popup menus that
++	hold the keyboard as it does so. While the session is locked, _activate_
++	fails. An _--inhibited_ binding running
++	_seat - shortcuts_inhibitor deactivate_ therefore also frees the
++	keyboard from an X11 client that holds on to it.
++
+ *seat* <name> xcursor_theme <theme> [<size>]
+ 	Override the system default XCursor theme. The default seat's
+ 	(_seat0_) theme is also used as the default cursor theme in
+--- a/sway/sway.5.scd
++++ b/sway/sway.5.scd
+@@ -363,6 +363,36 @@ set|plus|minus|toggle <amount>
+ 	established by the *seat* subcommand of the same name. See
+ 	*sway-input*(5) for more ways to affect inhibitors.
+ 
++	The same setting governs X11 keyboard grabs. When an X11 client running
++	under Xwayland takes an active keyboard grab (_XGrabKeyboard_, on its own
++	window or on the root window), the grab takes effect if the policy allows
++	it, its window is visible and the session is not locked; otherwise it
++	stays without effect until the client grabs again. While the grab is in
++	effect, every key event of the seat goes to the grabbing window and only
++	bindings declared with _--inhibited_ run. Sway's focus, the visible
++	workspaces and the X11 active window do not change, and the keyboard
++	returns to whatever sway has focused when the grab ends. Taking effect
++	dismisses the popup menus of Wayland clients that hold the keyboard
++	(_xdg_popup_ grabs, on windows as well as on panels and launchers), and
++	any popup menu that asks for the keyboard while the grab is in effect is
++	dismissed right away; a layer surface holding the keyboard exclusively
++	gives it up until the grab stops having effect. A grab ends when
++	the client releases it, grabs again, exits or unmaps the window, and for
++	good when its window stops being visible (its workspace is no longer
++	shown or it is moved to the scratchpad). _enable_ lets the window's grabs
++	take effect even while its seat is set to _disable_; _disable_ keeps them
++	from taking effect and ends a grab the window holds. Override-redirect
++	windows have no setting of their own and follow their seat. As on X11,
++	any visible X11 window can take the keyboard this way, whichever window
++	has the focus; _seat \* shortcuts_inhibitor disable_ turns X11 keyboard
++	grabs (and Wayland inhibitors) off unless a window enables them.
++
++	A locked session always wins: a grab in effect when the session locks is
++	suspended and resumes on unlock if it is still held and its window is
++	still visible, a grab taken while the session is locked never takes
++	effect, and override-redirect X11 windows do not get the keyboard while
++	the session is locked.
++
+ *split* vertical|v|horizontal|h|none|n|toggle|t
+ 	Splits the current container, vertically or horizontally. When _none_ is
+ 	specified, the effect of a previous split is undone if the current

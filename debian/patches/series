@@ -23,3 +23,7 @@
 24-output-mirroring-manager.patch
 27-swaybar-font-height-freeze.patch
 25-tiling-drag-i3-modes.patch
+48-floating-x11-size-hints.patch
+49-xwayland-keyboard-grab.patch
+50-output-split.patch
+51-xembed-tray.patch
