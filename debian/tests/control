@@ -99,3 +99,7 @@ Restrictions: allow-stderr
 Tests: workspace-global-fullscreen
 Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
 Restrictions: allow-stderr
+
+Tests: xdg-popups-before-map
+Depends: sway-regolith, python3
+Restrictions: allow-stderr

@@ -30,3 +30,4 @@
 52-seat-lock-unmanaged-keyboard.patch
 53-workspace-leaves-global-fullscreen.patch
 54-escape-parent-titles.patch
+55-xdg-popups-before-toplevel-maps.patch
