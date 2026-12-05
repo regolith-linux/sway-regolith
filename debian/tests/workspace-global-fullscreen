@@ -1,0 +1,114 @@
+#!/bin/sh
+# 53-workspace-leaves-global-fullscreen: the workspace command leaves global
+# fullscreen and switches, as in i3 4.23 and later. A workspace command that
+# fails keeps global fullscreen, and output fullscreen is unchanged.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+
+# new_session: restart headless sway with fresh state on one 1280x800 output.
+new_session() {
+	if [ -n "${SWAY_PID:-}" ]; then
+		kill "$SWAY_PID" 2>/dev/null || true
+		wait "$SWAY_PID" 2>/dev/null || true
+	fi
+	SESSION=$((${SESSION:-0} + 1))
+	export XDG_RUNTIME_DIR="$WORK/run-$SESSION"
+	mkdir -m 700 "$XDG_RUNTIME_DIR"
+	export WLR_HEADLESS_OUTPUTS=1
+	unset SWAYSOCK WAYLAND_DISPLAY
+	cat > "$WORK/config" <<-EOF
+	xwayland disable
+	focus_follows_mouse no
+	mouse_warping none
+	output HEADLESS-1 mode --custom 1280x800 position 0 0
+	EOF
+	start_sway "$WORK/config"
+	for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+		case "$socket" in *.lock) continue ;; esac
+		export WAYLAND_DISPLAY="${socket##*/}"
+	done
+	cmd "workspace 1"
+}
+
+cmd() {
+	swaymsg "$1" > /dev/null || fail "command failed: $1"
+}
+
+# try COMMAND: run COMMAND and print its success flag and error, if any.
+try() {
+	swaymsg -r "$1" | jq -r '.[0] | "\(.success) \(.error // "")"' | sed 's/ $//'
+}
+
+# open NAME: open a foot window whose app_id is NAME and wait for its focus.
+open() {
+	foot --app-id "$1" sh -c 'exec sleep 600' > /dev/null 2>&1 &
+	i=0
+	until swaymsg -t get_tree -r | jq -e --arg n "$1" \
+			'.. | objects | select(.app_id? == $n and .focused)' > /dev/null; do
+		i=$((i + 1))
+		[ "$i" -le 50 ] || fail "window $1 did not appear"
+		sleep 0.2
+	done
+}
+
+focused_ws() {
+	swaymsg -t get_workspaces -r | jq -r '.[] | select(.focused) | .name'
+}
+
+# mode NAME: fullscreen_mode of the window whose app_id is NAME
+mode() {
+	swaymsg -t get_tree -r | jq -r --arg n "$1" \
+		'first(.. | objects | select(.app_id? == $n)) | .fullscreen_mode'
+}
+
+# expect NAME GOT WANT
+expect() {
+	echo "$1: $2"
+	[ "$2" = "$3" ] || fail "$1: expected $3"
+}
+
+# Global fullscreen, then a switch to another workspace.
+new_session
+open w0
+cmd "fullscreen enable global"
+expect global-on "$(mode w0)" 2
+expect switch-reply "$(try 'workspace 2')" "true"
+expect switch-workspace "$(focused_ws)" 2
+expect switch-left-fullscreen "$(mode w0)" 0
+expect back-reply "$(try 'workspace back_and_forth')" "true"
+expect back-workspace "$(focused_ws)" 1
+expect back-still-tiled "$(mode w0)" 0
+
+# Commands that fail keep global fullscreen and the workspace.
+new_session
+open w0
+cmd "fullscreen enable global"
+expect no-previous-reply "$(try 'workspace back_and_forth')" "false There is no previous workspace"
+expect invalid-number-reply "$(try 'workspace number abc')" "false Invalid workspace number 'abc'"
+expect failed-kept-fullscreen "$(mode w0)" 2
+expect failed-kept-workspace "$(focused_ws)" 1
+
+# The other forms of the command leave it too.
+new_session
+open w0
+cmd "fullscreen enable global"
+expect number-reply "$(try 'workspace number 3')" "true"
+expect number-workspace "$(focused_ws)" 3
+expect number-left-fullscreen "$(mode w0)" 0
+cmd "workspace 1"
+cmd "fullscreen enable global"
+expect current-reply "$(try 'workspace current')" "true"
+expect current-workspace "$(focused_ws)" 1
+expect current-left-fullscreen "$(mode w0)" 0
+
+# Output fullscreen is unchanged: the window is still fullscreen on return.
+new_session
+open w0
+cmd "fullscreen enable"
+expect output-switch-reply "$(try 'workspace 2')" "true"
+cmd "workspace 1"
+expect output-kept-fullscreen "$(mode w0)" 1
+
+echo "PASS: workspace-global-fullscreen"
