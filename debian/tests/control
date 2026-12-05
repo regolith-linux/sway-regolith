@@ -107,3 +107,7 @@ Restrictions: allow-stderr
 Tests: xwayland-keyboard-grab
 Depends: sway-regolith, xvfb, xwayland, python3, python3-xlib, wev, wayland-utils
 Restrictions: allow-stderr
+
+Tests: output-split
+Depends: sway-regolith, dbus, jq, grim, python3, wayland-utils
+Restrictions: allow-stderr
