@@ -1,0 +1,2344 @@
+Description: Add output splitting
+ In Regolith's X11 session, one wide monitor can be divided into areas
+ that i3 treats as monitors of their own (xrandr --setmonitor): each has
+ its own workspaces and bar, fullscreen covers exactly that area, and
+ the pointer moves focus between them. sway has nothing like this: a
+ physical screen is always one output, with one bar across it and
+ fullscreen covering all of it.
+ .
+ Add `output <name> split <part> <W>x<H>+<X>+<Y>...|off`. Each part is an
+ output of its own, created by sway under the name the user gives it,
+ with its own wl_output and xdg-output, workspaces, bars, background,
+ layer surfaces, exclusive zones and fullscreen area. Rectangles count
+ pixels of the picture the output shows (its mode with its transform
+ applied, before its scale); a part is placed at the output's position
+ plus its offset divided by the output's scale. The split output takes
+ no layout space, has no workspaces and no wl_output, and shows each
+ part's picture at its rectangle, black where no part is. Its mode,
+ transform, scale, position and power still apply, and output management
+ clients see it as one enabled output and never see its parts.
+ .
+ The split takes effect while the output is connected, enabled and big
+ enough for every part; otherwise the output works as a normal one and
+ keeps the setting. Workspaces move as with i3's RandR monitors: on a
+ split they go to the first part, unless assigned to another part; a
+ re-split keeps parts whose names stay, with their workspaces; when the
+ split ends they come back and the focused one stays visible. Parts only
+ accept a background, and splits and mirrors never combine. get_outputs
+ gains a "split" key on the split output and a "split_of" key on its
+ parts, which are listed right after it.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Bug: https://github.com/swaywm/sway/issues/8645
+Forwarded: no
+Last-Update: 2026-12-05
+---
+--- a/include/sway/commands.h
++++ b/include/sway/commands.h
+@@ -310,6 +310,7 @@ sway_cmd output_cmd_power;
+ sway_cmd output_cmd_render_bit_depth;
+ sway_cmd output_cmd_scale;
+ sway_cmd output_cmd_scale_filter;
++sway_cmd output_cmd_split;
+ sway_cmd output_cmd_subpixel;
+ sway_cmd output_cmd_toggle;
+ sway_cmd output_cmd_transform;
+--- a/include/sway/config.h
++++ b/include/sway/config.h
+@@ -278,6 +278,24 @@ enum render_bit_depth {
+ 	RENDER_BIT_DEPTH_10,
+ };
+ 
++/**
++ * One part of a split output: its name, and its rectangle in pixels of the
++ * picture the split output shows (after its transform, before its scale).
++ */
++struct output_split_part {
++	char *name;
++	struct wlr_box box;
++};
++
++/**
++ * The parts an output is split into, in command order. No parts means that
++ * the split was explicitly turned off.
++ */
++struct output_split {
++	struct output_split_part *parts;
++	int parts_len;
++};
++
+ /**
+  * Size and position configuration for a particular output.
+  *
+@@ -310,6 +328,9 @@ struct output_config {
+ 	// Name of the output this output mirrors. NULL when not configured, an
+ 	// empty string when mirroring was explicitly turned off.
+ 	char *mirror;
++
++	// Parts this output is split into. NULL when not configured.
++	struct output_split *split;
+ };
+ 
+ /**
+@@ -734,6 +755,26 @@ struct output_config *find_output_config(struct sway_output *output);
+ 
+ void free_output_config(struct output_config *oc);
+ 
++struct output_split *output_split_copy(const struct output_split *split);
++
++void output_split_free(struct output_split *split);
++
++/**
++ * Returns true if the merged config oc splits its output into parts.
++ */
++bool output_config_has_split(const struct output_config *oc);
++
++/**
++ * Returns true if the merged config oc makes its output mirror another one.
++ */
++bool output_config_has_mirror(const struct output_config *oc);
++
++/**
++ * Returns true if the stored configs split the output with the given name or
++ * identifier into parts.
++ */
++bool output_name_has_split(const char *name_or_id);
++
+ void request_modeset(void);
+ void force_modeset(void);
+ bool modeset_is_pending(void);
+--- a/include/sway/output.h
++++ b/include/sway/output.h
+@@ -21,6 +21,19 @@ struct sway_output_state {
+ 	struct sway_workspace *active_workspace;
+ };
+ 
++/**
++ * The latest frame an output committed, kept to be drawn on another output:
++ * its buffer, the timeline point to wait on before reading it, and the
++ * output's transform and logical size for that frame.
++ */
++struct sway_output_frame {
++	struct wlr_buffer *buffer;
++	struct wlr_drm_syncobj_timeline *wait_timeline;
++	uint64_t wait_point;
++	enum wl_output_transform transform;
++	int width, height;
++};
++
+ struct sway_output {
+ 	struct sway_node node;
+ 
+@@ -86,16 +99,27 @@ struct sway_output {
+ 	struct sway_output *mirror_suspended_source;
+ 	struct {
+ 		struct wl_listener source_commit;
+-		// Latest frame committed by the source, the timeline point to wait
+-		// on before reading it, and the source's transform and logical size
+-		// for that frame
+-		struct wlr_buffer *buffer;
+-		struct wlr_drm_syncobj_timeline *wait_timeline;
+-		uint64_t wait_point;
+-		enum wl_output_transform transform;
+-		int width, height;
++		// Latest frame committed by the source
++		struct sway_output_frame frame;
+ 		bool needs_frame;
+ 	} mirror;
++
++	// Split state. On an output that is split, parts lists the outputs it is
++	// divided into, in command order; like a mirror, it is enabled at the
++	// wlr_output level but disabled for the tree, and shows its parts'
++	// frames. On a part, physical is the output it belongs to.
++	struct {
++		list_t *parts; // struct sway_output *
++		struct sway_output *physical;
++		// Part: its rectangle in the physical output's shown pixels, and the
++		// latest frame it committed
++		struct wlr_box box;
++		struct wl_listener commit;
++		struct sway_output_frame frame;
++		// Split output: its layout position, which it keeps while split
++		int lx, ly;
++		bool needs_frame;
++	} split;
+ };
+ 
+ struct sway_output_non_desktop {
+@@ -106,6 +130,13 @@ struct sway_output_non_desktop {
+ 
+ struct sway_output *output_create(struct wlr_output *wlr_output);
+ 
++/**
++ * Sets up a new desktop output: its renderer, scene output, sway output and
++ * listeners. physical is the output it is a part of, if any.
++ */
++struct sway_output *output_create_desktop(struct wlr_output *wlr_output,
++		struct sway_output *physical);
++
+ void output_destroy(struct sway_output *output);
+ 
+ void output_begin_destroy(struct sway_output *output);
+@@ -154,6 +185,76 @@ bool output_mirror_build_state(struct sway_output *output,
+ 		struct wlr_swapchain *swapchain,
+ 		struct wlr_color_transform *color_transform);
+ 
++/**
++ * Renders the frame of a split output into state, with the given swapchain
++ * (or the output's own one if NULL) and color transform: each part's latest
++ * frame at the part's rectangle, black elsewhere.
++ */
++bool output_split_build_state(struct sway_output *output,
++		struct wlr_output_state *state, struct wlr_swapchain *swapchain,
++		struct wlr_color_transform *color_transform);
++
++/**
++ * Returns true while the output is split into parts.
++ */
++bool output_is_split(struct sway_output *output);
++
++/**
++ * Returns true if the output is a part of a split output.
++ */
++bool output_is_split_part(struct sway_output *output);
++
++/**
++ * Returns the part with the given name, if one exists.
++ */
++struct sway_output *output_split_part_by_name(const char *name);
++
++/**
++ * Makes the split take effect on output, or applies a changed split, after
++ * the output's own configuration was committed. lx and ly are its layout
++ * position.
++ */
++void output_split_apply(struct sway_output *output,
++		const struct output_split *split, int lx, int ly);
++
++/**
++ * Ends the split of output. If the output stays enabled, the parts'
++ * workspaces move back to it; otherwise they move as when outputs disappear.
++ */
++void output_split_end(struct sway_output *output, bool stays_enabled);
++
++/**
++ * Updates the layout boxes of a split output and of its parts after the
++ * layout changed.
++ */
++void output_split_update_geometry(struct sway_output *output);
++
++/**
++ * Draws a part's committed frames on its split output from now on, or stops.
++ */
++void output_split_start_composing(struct sway_output *part);
++
++void output_split_stop_composing(struct sway_output *part);
++
++/**
++ * Detaches a part that is being destroyed from its split output.
++ */
++void output_split_remove_part(struct sway_output *part);
++
++/**
++ * Removes the output from the tree without moving its workspaces anywhere.
++ */
++void output_remove_from_tree(struct sway_output *output);
++
++/**
++ * Moves the workspaces of an output that left the tree to other outputs, as
++ * when it disappears: each goes to the available output it prefers (only
++ * outputs it is assigned to if assigned_only), else to fallback, else to the
++ * first output.
++ */
++void output_evacuate(struct sway_output *output, struct sway_output *fallback,
++		bool assigned_only);
++
+ struct sway_workspace *output_get_active_workspace(struct sway_output *output);
+ 
+ void output_for_each_workspace(struct sway_output *output,
+--- a/include/sway/server.h
++++ b/include/sway/server.h
+@@ -33,6 +33,9 @@ struct sway_server {
+ 	struct wlr_session *session;
+ 	// secondary headless backend used for creating virtual outputs on-the-fly
+ 	struct wlr_backend *headless_backend;
++	// backend of the outputs that split outputs are divided into, kept out of
++	// the main backend so that sway creates and names them itself
++	struct wlr_backend *split_backend;
+ 	struct wlr_renderer *renderer;
+ 	struct wlr_allocator *allocator;
+ 
+--- a/include/sway/tree/workspace.h
++++ b/include/sway/tree/workspace.h
+@@ -98,6 +98,20 @@ void workspace_output_add_priority(struct sway_workspace *workspace,
+ struct sway_output *workspace_output_get_highest_available(
+ 		struct sway_workspace *ws);
+ 
++/**
++ * Returns the first available output that the workspace is assigned to with
++ * `workspace <name> output <outputs...>`, if any.
++ */
++struct sway_output *workspace_output_get_assigned_available(
++		struct sway_workspace *ws);
++
++/**
++ * Drops a part of a split output that goes away from the output priority of
++ * every workspace that isn't assigned to it, so that only assigned workspaces
++ * return when a part of that name appears again.
++ */
++void workspace_output_forget_split_part(struct sway_output *part);
++
+ void workspace_detect_urgent(struct sway_workspace *workspace);
+ 
+ void workspace_for_each_container(struct sway_workspace *ws,
+--- a/sway/commands/output.c
++++ b/sway/commands/output.c
+@@ -28,6 +28,7 @@ static const struct cmd_handler output_handlers[] = {
+ 	{ "resolution", output_cmd_mode },
+ 	{ "scale", output_cmd_scale },
+ 	{ "scale_filter", output_cmd_scale_filter },
++	{ "split", output_cmd_split },
+ 	{ "subpixel", output_cmd_subpixel },
+ 	{ "toggle", output_cmd_toggle },
+ 	{ "transform", output_cmd_transform },
+@@ -63,7 +64,8 @@ struct cmd_results *cmd_output(int argc, char **argv) {
+ 			return cmd_results_new(CMD_FAILURE,
+ 					"Refusing to configure the no op output");
+ 		}
+-		if (strcmp(argv[0], "-") == 0) {
++		// Parts of split outputs are only known by their names
++		if (strcmp(argv[0], "-") == 0 || output_is_split_part(sway_output)) {
+ 			output = new_output_config(sway_output->wlr_output->name);
+ 		} else {
+ 			char identifier[128];
+@@ -81,11 +83,21 @@ struct cmd_results *cmd_output(int argc, char **argv) {
+ 
+ 	config->handler_context.output_config = output;
+ 
++	// A part of a split output takes everything but its background from the
++	// output it belongs to
++	struct sway_output *part = output_split_part_by_name(output->name);
++
+ 	while (argc > 0) {
+ 		config->handler_context.leftovers.argc = 0;
+ 		config->handler_context.leftovers.argv = NULL;
+ 
+-		if (find_handler(*argv, output_handlers, sizeof(output_handlers))) {
++		if (part && strcasecmp(*argv, "bg") != 0 &&
++				strcasecmp(*argv, "background") != 0) {
++			error = cmd_results_new(CMD_FAILURE,
++				"Output %s is a part of %s: only its background can be set.",
++				part->wlr_output->name,
++				part->split.physical->wlr_output->name);
++		} else if (find_handler(*argv, output_handlers, sizeof(output_handlers))) {
+ 			error = config_subcommand(argv, argc, output_handlers,
+ 					sizeof(output_handlers));
+ 		} else {
+--- a/sway/commands/output/mirror.c
++++ b/sway/commands/output/mirror.c
+@@ -2,6 +2,7 @@
+ #include <strings.h>
+ #include "sway/commands.h"
+ #include "sway/config.h"
++#include "sway/output.h"
+ #include "log.h"
+ 
+ // Returns the source that the output config named `name` mirrors, or NULL if
+@@ -70,6 +71,20 @@ struct cmd_results *output_cmd_mirror(int argc, char **argv) {
+ 					"Output %s is the mirror source of %s and cannot "
+ 					"mirror another output.", oc->name, mirror);
+ 		}
++		// Split outputs and their parts neither mirror nor are mirrored
++		const char *names[] = { oc->name, source };
++		for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
++			if (output_split_part_by_name(names[i])) {
++				return cmd_results_new(CMD_FAILURE,
++						"Output %s is a part of a split output and "
++						"cannot take part in mirroring.", names[i]);
++			}
++			if (output_name_has_split(names[i])) {
++				return cmd_results_new(CMD_FAILURE,
++						"Output %s is split and cannot take part in "
++						"mirroring.", names[i]);
++			}
++		}
+ 	}
+ 
+ 	free(oc->mirror);
+--- /dev/null
++++ b/sway/commands/output/split.c
+@@ -0,0 +1,216 @@
++#include <errno.h>
++#include <limits.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++#include "sway/commands.h"
++#include "sway/config.h"
++#include "sway/output.h"
++#include "sway/tree/root.h"
++#include "list.h"
++#include "log.h"
++
++// Parses a non-negative decimal number made of digits only, up to an upper
++// bound that keeps sums of two of them within an int. Returns the character
++// after it, or NULL.
++static const char *parse_number(const char *s, int *value) {
++	if (*s < '0' || *s > '9') {
++		return NULL;
++	}
++	long v = 0;
++	while (*s >= '0' && *s <= '9') {
++		v = v * 10 + (*s - '0');
++		if (v > INT_MAX / 4) {
++			return NULL;
++		}
++		s++;
++	}
++	*value = v;
++	return s;
++}
++
++// Parses <W>x<H>+<X>+<Y>
++static bool parse_rect(const char *s, struct wlr_box *box) {
++	if (!(s = parse_number(s, &box->width)) || *s++ != 'x' ||
++			!(s = parse_number(s, &box->height)) || *s++ != '+' ||
++			!(s = parse_number(s, &box->x)) || *s++ != '+' ||
++			!(s = parse_number(s, &box->y))) {
++		return false;
++	}
++	return *s == '\0';
++}
++
++// Returns the output that is not a part and matches name_or_id, if any
++static struct sway_output *find_physical(const char *name_or_id) {
++	struct sway_output *output;
++	wl_list_for_each(output, &root->all_outputs, link) {
++		if (!output_is_split_part(output) &&
++				output_match_name_or_id(output, name_or_id)) {
++			return output;
++		}
++	}
++	return NULL;
++}
++
++// Returns true if name is the name of an output other than physical's own
++// parts, which a new split list for physical may name again
++static bool name_in_use(const char *name, struct sway_output *physical) {
++	struct sway_output *output;
++	wl_list_for_each(output, &root->all_outputs, link) {
++		if (physical && output->split.physical == physical) {
++			continue;
++		}
++		if (strcasecmp(output->wlr_output->name, name) == 0) {
++			return true;
++		}
++	}
++	for (int i = 0; i < root->non_desktop_outputs->length; i++) {
++		struct sway_output_non_desktop *non_desktop =
++			root->non_desktop_outputs->items[i];
++		if (strcasecmp(non_desktop->wlr_output->name, name) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++// Returns true if the output named name, under the configs stored so far, is
++// configured to mirror another output, or another output is configured to
++// mirror it
++static bool configured_mirroring(const char *name,
++		struct sway_output *physical) {
++	for (int i = 0; i < config->output_configs->length; i++) {
++		struct output_config *oc = config->output_configs->items[i];
++		if (!oc->mirror || oc->mirror[0] == '\0') {
++			continue;
++		}
++		if (strcmp(oc->name, name) == 0 ||
++				(physical && strcmp(oc->mirror,
++					physical->wlr_output->name) == 0) ||
++				strcmp(oc->mirror, name) == 0) {
++			return true;
++		}
++	}
++	if (physical) {
++		struct output_config *oc = find_output_config(physical);
++		bool mirrors = output_config_has_mirror(oc);
++		free_output_config(oc);
++		if (mirrors) {
++			return true;
++		}
++	}
++	return false;
++}
++
++struct cmd_results *output_cmd_split(int argc, char **argv) {
++	struct output_config *oc = config->handler_context.output_config;
++	if (!oc) {
++		return cmd_results_new(CMD_FAILURE, "Missing output config");
++	}
++	if (!argc) {
++		return cmd_results_new(CMD_INVALID, "Missing split argument.");
++	}
++	if (strcmp(oc->name, "*") == 0) {
++		return cmd_results_new(CMD_INVALID,
++			"Cannot split all outputs.");
++	}
++
++	struct output_split *split = calloc(1, sizeof(*split));
++	if (!split) {
++		return cmd_results_new(CMD_FAILURE, "Unable to allocate resource");
++	}
++
++	struct cmd_results *error = NULL;
++	if (argc == 1 && strcasecmp(argv[0], "off") == 0) {
++		// Turning the split off is always allowed
++		goto store;
++	}
++
++	struct sway_output *physical = find_physical(oc->name);
++	if (argc % 2 != 0) {
++		error = cmd_results_new(CMD_INVALID,
++			"Missing rectangle for part '%s'.", argv[argc - 1]);
++		goto fail;
++	}
++	// A mirror given earlier in the same command counts as well
++	if (output_config_has_mirror(oc) ||
++			configured_mirroring(oc->name, physical)) {
++		error = cmd_results_new(CMD_FAILURE,
++			"Output %s mirrors or is mirrored and cannot be split.",
++			oc->name);
++		goto fail;
++	}
++
++	split->parts_len = argc / 2;
++	split->parts = calloc(split->parts_len, sizeof(*split->parts));
++	if (!split->parts) {
++		error = cmd_results_new(CMD_FAILURE, "Unable to allocate resource");
++		goto fail;
++	}
++	for (int i = 0; i < split->parts_len; i++) {
++		const char *name = argv[2 * i];
++		const char *rect = argv[2 * i + 1];
++		struct output_split_part *part = &split->parts[i];
++		if (!parse_rect(rect, &part->box)) {
++			error = cmd_results_new(CMD_INVALID,
++				"Invalid rectangle '%s' for part '%s', expected "
++				"<width>x<height>+<x>+<y>.", rect, name);
++			goto fail;
++		}
++		if (part->box.width == 0 || part->box.height == 0) {
++			error = cmd_results_new(CMD_INVALID,
++				"Part '%s' has an empty rectangle.", name);
++			goto fail;
++		}
++		if (name[0] == '\0' || strcmp(name, "*") == 0 ||
++				strcmp(name, "-") == 0 || strcmp(name, "--") == 0 ||
++				strcasecmp(name, "off") == 0) {
++			error = cmd_results_new(CMD_INVALID,
++				"Invalid part name '%s'.", name);
++			goto fail;
++		}
++		if (strcasecmp(name, oc->name) == 0 || (physical &&
++				strcasecmp(name, physical->wlr_output->name) == 0)) {
++			error = cmd_results_new(CMD_FAILURE,
++				"A part cannot be named after the output it splits.");
++			goto fail;
++		}
++		if (name_in_use(name, physical)) {
++			error = cmd_results_new(CMD_FAILURE,
++				"An output named '%s' already exists.", name);
++			goto fail;
++		}
++		for (int j = 0; j < i; j++) {
++			if (strcasecmp(split->parts[j].name, name) == 0) {
++				error = cmd_results_new(CMD_INVALID,
++					"Part '%s' is given twice.", name);
++				goto fail;
++			}
++			struct wlr_box overlap;
++			if (wlr_box_intersection(&overlap, &split->parts[j].box,
++					&part->box)) {
++				error = cmd_results_new(CMD_INVALID,
++					"Parts '%s' and '%s' overlap.",
++					split->parts[j].name, name);
++				goto fail;
++			}
++		}
++		part->name = strdup(name);
++		if (!part->name) {
++			error = cmd_results_new(CMD_FAILURE,
++				"Unable to allocate resource");
++			goto fail;
++		}
++	}
++
++store:
++	output_split_free(oc->split);
++	oc->split = split;
++	config->handler_context.leftovers.argc = 0;
++	config->handler_context.leftovers.argv = NULL;
++	return NULL;
++
++fail:
++	output_split_free(split);
++	return error;
++}
+--- a/sway/config/output.c
++++ b/sway/config/output.c
+@@ -2,6 +2,7 @@
+ #include <drm_fourcc.h>
+ #include <stdbool.h>
+ #include <string.h>
++#include <strings.h>
+ #include <sys/socket.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+@@ -159,6 +160,10 @@ static void supersede_output_config(struct output_config *dst, struct output_con
+ 		free(dst->mirror);
+ 		dst->mirror = NULL;
+ 	}
++	if (src->split) {
++		output_split_free(dst->split);
++		dst->split = NULL;
++	}
+ }
+ 
+ // merge_output_config sets all fields in dst that were set in src
+@@ -238,6 +243,81 @@ static void merge_output_config(struct output_config *dst, struct output_config
+ 		free(dst->mirror);
+ 		dst->mirror = strdup(src->mirror);
+ 	}
++	if (src->split) {
++		// A newer split list replaces the older one as a whole
++		output_split_free(dst->split);
++		dst->split = output_split_copy(src->split);
++	}
++}
++
++void output_split_free(struct output_split *split) {
++	if (!split) {
++		return;
++	}
++	for (int i = 0; split->parts && i < split->parts_len; i++) {
++		free(split->parts[i].name);
++	}
++	free(split->parts);
++	free(split);
++}
++
++struct output_split *output_split_copy(const struct output_split *split) {
++	struct output_split *copy = calloc(1, sizeof(*copy));
++	if (!copy) {
++		sway_log(SWAY_ERROR, "Failed to allocate split config");
++		return NULL;
++	}
++	if (split->parts_len == 0) {
++		return copy;
++	}
++	copy->parts = calloc(split->parts_len, sizeof(*copy->parts));
++	if (!copy->parts) {
++		sway_log(SWAY_ERROR, "Failed to allocate split config");
++		free(copy);
++		return NULL;
++	}
++	copy->parts_len = split->parts_len;
++	for (int i = 0; i < split->parts_len; i++) {
++		copy->parts[i].box = split->parts[i].box;
++		copy->parts[i].name = strdup(split->parts[i].name);
++		if (!copy->parts[i].name) {
++			sway_log(SWAY_ERROR, "Failed to allocate split config");
++			output_split_free(copy);
++			return NULL;
++		}
++	}
++	return copy;
++}
++
++bool output_config_has_split(const struct output_config *oc) {
++	return oc && oc->split && oc->split->parts_len > 0;
++}
++
++bool output_config_has_mirror(const struct output_config *oc) {
++	return oc && oc->mirror && oc->mirror[0] != '\0';
++}
++
++bool output_name_has_split(const char *name_or_id) {
++	struct sway_output *output;
++	wl_list_for_each(output, &root->all_outputs, link) {
++		if (output_is_split_part(output) ||
++				!output_match_name_or_id(output, name_or_id)) {
++			continue;
++		}
++		struct output_config *oc = find_output_config(output);
++		bool split = output_config_has_split(oc);
++		free_output_config(oc);
++		return split;
++	}
++	// Not connected: only the configs given for that name count
++	for (int i = 0; i < config->output_configs->length; i++) {
++		struct output_config *oc = config->output_configs->items[i];
++		if (strcmp(oc->name, name_or_id) == 0 &&
++				output_config_has_split(oc)) {
++			return true;
++		}
++	}
++	return false;
+ }
+ 
+ void store_output_config(struct output_config *oc) {
+@@ -511,8 +591,68 @@ static void queue_output_config(struct output_config *oc,
+ 	}
+ }
+ 
++// The layout position of a split output: the configured one, else the one it
++// already has, else the one an output added now would get
++static void get_split_position(struct output_config *oc,
++		struct sway_output *output, int *lx, int *ly) {
++	if (oc && oc->x != INT_MAX && oc->y != INT_MAX) {
++		*lx = oc->x;
++		*ly = oc->y;
++		return;
++	}
++	if (output_is_split(output)) {
++		*lx = output->split.lx;
++		*ly = output->split.ly;
++		return;
++	}
++	struct wlr_box box;
++	wlr_output_layout_get_box(root->output_layout, output->wlr_output, &box);
++	if (!wlr_box_empty(&box)) {
++		*lx = box.x;
++		*ly = box.y;
++		return;
++	}
++	*lx = *ly = 0;
++	int max_x = INT_MIN;
++	struct wlr_output_layout_output *l_output;
++	wl_list_for_each(l_output, &root->output_layout->outputs, link) {
++		wlr_output_layout_get_box(root->output_layout, l_output->output, &box);
++		if (box.x + box.width > max_x) {
++			max_x = box.x + box.width;
++			*lx = max_x;
++			*ly = box.y;
++		}
++	}
++}
++
++static void set_scale_filter(struct sway_output *output,
++		struct output_config *oc, float scale) {
++	enum scale_filter_mode scale_filter_old = output->scale_filter;
++	enum scale_filter_mode scale_filter_new = oc ? oc->scale_filter : SCALE_FILTER_DEFAULT;
++	switch (scale_filter_new) {
++		case SCALE_FILTER_DEFAULT:
++		case SCALE_FILTER_SMART:
++			output->scale_filter = ceilf(scale) == scale ?
++				SCALE_FILTER_NEAREST : SCALE_FILTER_LINEAR;
++			break;
++		case SCALE_FILTER_LINEAR:
++		case SCALE_FILTER_NEAREST:
++			output->scale_filter = scale_filter_new;
++			break;
++	}
++	if (scale_filter_old != output->scale_filter) {
++		sway_log(SWAY_DEBUG, "Set %s scale_filter to %s",
++			output->wlr_output->name,
++			sway_output_scale_filter_to_string(output->scale_filter));
++		if (output->scene_output) {
++			wlr_damage_ring_add_whole(&output->scene_output->damage_ring);
++		}
++	}
++}
++
+ static bool finalize_output_config(struct output_config *oc,
+-		struct sway_output *output, struct sway_output *mirror_source) {
++		struct sway_output *output, struct sway_output *mirror_source,
++		const struct output_split *split) {
+ 	if (output == root->fallback_output) {
+ 		return false;
+ 	}
+@@ -534,6 +674,7 @@ static bool finalize_output_config(struct output_config *oc,
+ 		// the tree, it is a disabled output
+ 		sway_log(SWAY_DEBUG, "Output %s mirrors %s", wlr_output->name,
+ 			mirror_source->wlr_output->name);
++		output_split_end(output, false);
+ 		if (output->enabled) {
+ 			output_disable(output);
+ 			wlr_output_layout_remove(root->output_layout, wlr_output);
+@@ -543,6 +684,22 @@ static bool finalize_output_config(struct output_config *oc,
+ 	}
+ 	output_stop_mirroring(output);
+ 
++	if (split) {
++		int lx, ly;
++		get_split_position(oc, output, &lx, &ly);
++		output_split_apply(output, split, lx, ly);
++		// The parts render at the output's scale, with its scale filter
++		for (int i = 0; i < output->split.parts->length; i++) {
++			set_scale_filter(output->split.parts->items[i], oc,
++				wlr_output->scale);
++		}
++		return true;
++	}
++	if (output_is_split(output)) {
++		// The split no longer takes effect
++		output_split_end(output, !(oc && !oc->enabled));
++	}
++
+ 	if (oc && !oc->enabled) {
+ 		sway_log(SWAY_DEBUG, "Disabling output %s", oc->name);
+ 		if (output->enabled) {
+@@ -552,24 +709,7 @@ static bool finalize_output_config(struct output_config *oc,
+ 		return true;
+ 	}
+ 
+-	enum scale_filter_mode scale_filter_old = output->scale_filter;
+-	enum scale_filter_mode scale_filter_new = oc ? oc->scale_filter : SCALE_FILTER_DEFAULT;
+-	switch (scale_filter_new) {
+-		case SCALE_FILTER_DEFAULT:
+-		case SCALE_FILTER_SMART:
+-			output->scale_filter = ceilf(wlr_output->scale) == wlr_output->scale ?
+-				SCALE_FILTER_NEAREST : SCALE_FILTER_LINEAR;
+-			break;
+-		case SCALE_FILTER_LINEAR:
+-		case SCALE_FILTER_NEAREST:
+-			output->scale_filter = scale_filter_new;
+-			break;
+-	}
+-	if (scale_filter_old != output->scale_filter) {
+-		sway_log(SWAY_DEBUG, "Set %s scale_filter to %s", oc->name,
+-			sway_output_scale_filter_to_string(output->scale_filter));
+-		wlr_damage_ring_add_whole(&output->scene_output->damage_ring);
+-	}
++	set_scale_filter(output, oc, wlr_output->scale);
+ 
+ 	// Find position for it
+ 	if (oc && oc->x != INT_MAX && oc->y != INT_MAX) {
+@@ -661,6 +801,9 @@ struct matched_output_config {
+ 	// The head of the output manager configuration being applied for this
+ 	// output, if it has one
+ 	struct wlr_output_configuration_head_v1 *manager_head;
++	// The split that takes effect on this output with this configuration,
++	// if any
++	const struct output_split *split;
+ };
+ 
+ struct search_context {
+@@ -902,10 +1045,6 @@ static void sort_output_configs_by_priority(
+ 	qsort(configs, configs_len, sizeof(*configs), compare_matched_output_config_priority);
+ }
+ 
+-static bool config_mirrors(struct output_config *oc) {
+-	return oc && oc->mirror && oc->mirror[0] != '\0';
+-}
+-
+ static bool config_is_disabled(struct output_config *oc) {
+ 	return oc && oc->enabled == 0;
+ }
+@@ -913,11 +1052,13 @@ static bool config_is_disabled(struct output_config *oc) {
+ // Returns the index of the output that the output of configs[idx] can mirror
+ // under this configuration, or -1 if it works as a normal output. Mirroring
+ // needs both outputs connected and enabled; powering one of them off doesn't
+-// end it. There are no chains.
++// end it. There are no chains, and an output with a split setting neither
++// mirrors nor is mirrored.
+ static int find_mirror_source(struct matched_output_config *configs,
+ 		size_t configs_len, size_t idx) {
+ 	struct output_config *oc = configs[idx].config;
+-	if (!config_mirrors(oc) || config_is_disabled(oc)) {
++	if (!output_config_has_mirror(oc) || config_is_disabled(oc) ||
++			output_config_has_split(oc)) {
+ 		return -1;
+ 	}
+ 	for (size_t i = 0; i < configs_len; i++) {
+@@ -927,7 +1068,8 @@ static int find_mirror_source(struct matched_output_config *configs,
+ 			continue;
+ 		}
+ 		if (config_is_disabled(other->config) ||
+-				config_mirrors(other->config)) {
++				output_config_has_mirror(other->config) ||
++				output_config_has_split(other->config)) {
+ 			return -1;
+ 		}
+ 		return i;
+@@ -935,9 +1077,9 @@ static int find_mirror_source(struct matched_output_config *configs,
+ 	return -1;
+ }
+ 
+-// Size of the output in the layout once state is committed, computed as
+-// wlr_output_effective_resolution() does
+-static void get_layout_size(struct wlr_output *wlr_output,
++// Size of the picture the output shows once state is committed: its mode with
++// its transform applied, in pixels
++static void get_shown_size(struct wlr_output *wlr_output,
+ 		const struct wlr_output_state *state, int *width, int *height) {
+ 	struct wlr_box box = { .width = wlr_output->width, .height = wlr_output->height };
+ 	if (state->committed & WLR_OUTPUT_STATE_MODE) {
+@@ -956,13 +1098,100 @@ static void get_layout_size(struct wlr_output *wlr_output,
+ 	if (state->committed & WLR_OUTPUT_STATE_TRANSFORM) {
+ 		transform = state->transform;
+ 	}
++	wlr_box_transform(&box, &box, transform, box.width, box.height);
++	*width = box.width;
++	*height = box.height;
++}
++
++// Size of the output in the layout once state is committed, computed as
++// wlr_output_effective_resolution() does
++static void get_layout_size(struct wlr_output *wlr_output,
++		const struct wlr_output_state *state, int *width, int *height) {
++	get_shown_size(wlr_output, state, width, height);
+ 	float scale = wlr_output->scale;
+ 	if (state->committed & WLR_OUTPUT_STATE_SCALE) {
+ 		scale = state->scale;
+ 	}
+-	wlr_box_transform(&box, &box, transform, box.width, box.height);
+-	*width = box.width / scale;
+-	*height = box.height / scale;
++	*width /= scale;
++	*height /= scale;
++}
++
++// Returns true if no output other than the parts of output, desktop or not,
++// already has one of the names of the split's parts
++static bool split_names_free(const struct output_split *split,
++		struct sway_output *output) {
++	for (int i = 0; i < split->parts_len; i++) {
++		struct sway_output *other;
++		wl_list_for_each(other, &root->all_outputs, link) {
++			if (other->split.physical != output && strcasecmp(
++					other->wlr_output->name, split->parts[i].name) == 0) {
++				return false;
++			}
++		}
++		for (int j = 0; j < root->non_desktop_outputs->length; j++) {
++			struct sway_output_non_desktop *non_desktop =
++				root->non_desktop_outputs->items[j];
++			if (strcasecmp(non_desktop->wlr_output->name,
++					split->parts[i].name) == 0) {
++				return false;
++			}
++		}
++	}
++	return true;
++}
++
++// Decides which outputs are split under this configuration. A split takes
++// effect while the output is enabled and every part fits in the picture it
++// shows; otherwise the output works as an unsplit output and keeps its split
++// setting.
++static void resolve_splits(struct matched_output_config *configs,
++		size_t configs_len, struct wlr_backend_output_state *states) {
++	for (size_t idx = 0; idx < configs_len; idx++) {
++		struct matched_output_config *cfg = &configs[idx];
++		cfg->split = NULL;
++		struct output_config *oc = cfg->config;
++		if (!output_config_has_split(oc) || config_is_disabled(oc) ||
++				cfg->mirror_source) {
++			continue;
++		}
++		int width, height;
++		get_shown_size(cfg->output->wlr_output, &states[idx].base,
++			&width, &height);
++		bool fits = true;
++		for (int i = 0; i < oc->split->parts_len; i++) {
++			struct wlr_box *box = &oc->split->parts[i].box;
++			if (box->x + box->width > width ||
++					box->y + box->height > height) {
++				fits = false;
++				break;
++			}
++		}
++		if (!fits) {
++			sway_log(SWAY_DEBUG, "Parts of %s don't fit in %dx%d, "
++				"not splitting it", cfg->output->wlr_output->name,
++				width, height);
++			continue;
++		}
++		bool taken = !split_names_free(oc->split, cfg->output);
++		for (size_t j = 0; j < idx && !taken; j++) {
++			const struct output_split *other = configs[j].split;
++			for (int a = 0; other && a < other->parts_len && !taken; a++) {
++				for (int b = 0; b < oc->split->parts_len; b++) {
++					if (strcasecmp(other->parts[a].name,
++							oc->split->parts[b].name) == 0) {
++						taken = true;
++						break;
++					}
++				}
++			}
++		}
++		if (taken) {
++			sway_log(SWAY_ERROR, "A part of %s has the name of another "
++				"output, not splitting it", cfg->output->wlr_output->name);
++			continue;
++		}
++		cfg->split = oc->split;
++	}
+ }
+ 
+ // Computes the position that each output taking space in the layout gets
+@@ -1152,6 +1381,9 @@ static bool apply_resolved_output_configs(struct matched_output_config *configs,
+ 		}
+ 	}
+ 
++	// Which outputs are split depends on the pictures they will show
++	resolve_splits(configs, configs_len, states);
++
+ 	if (test_only) {
+ 		// The swapchain manager already did a test for us
+ 		goto out;
+@@ -1176,8 +1408,22 @@ static bool apply_resolved_output_configs(struct matched_output_config *configs,
+ 			}
+ 			continue;
+ 		}
++		if (cfg->split) {
++			// The scene output goes before the commit, which may replace the
++			// swapchain whose buffers it tracks
++			wlr_scene_output_destroy(cfg->output->scene_output);
++			cfg->output->scene_output = NULL;
++			if (!output_split_build_state(cfg->output, state,
++					opts.swapchain, opts.color_transform)) {
++				sway_log(SWAY_ERROR, "Building split state for '%s' failed",
++					backend_state->output->name);
++				goto out;
++			}
++			continue;
++		}
+ 		if (!cfg->output->scene_output) {
+-			// The output stops mirroring and needs its scene output back
++			// The output stops mirroring or being split and needs its scene
++			// output back
+ 			cfg->output->scene_output = wlr_scene_output_create(
+ 				root->root_scene, cfg->output->wlr_output);
+ 			if (!cfg->output->scene_output) {
+@@ -1215,7 +1461,8 @@ static bool apply_resolved_output_configs(struct matched_output_config *configs,
+ 		struct matched_output_config *cfg = &configs[idx];
+ 		sway_log(SWAY_DEBUG, "Finalizing config for %s",
+ 			cfg->output->wlr_output->name);
+-		finalize_output_config(cfg->config, cfg->output, cfg->mirror_source);
++		finalize_output_config(cfg->config, cfg->output, cfg->mirror_source,
++			cfg->split);
+ 	}
+ 
+ 	// Output layout being applied in finalize_output_config can shift outputs
+@@ -1235,6 +1482,11 @@ static bool apply_resolved_output_configs(struct matched_output_config *configs,
+ 			output->width = output->mirror_source->width;
+ 			output->height = output->mirror_source->height;
+ 		}
++		// A split output keeps its own position, and its parts take theirs
++		// from it
++		if (output_is_split(output)) {
++			output_split_update_geometry(output);
++		}
+ 	}
+ 
+ 	arrange_root();
+@@ -1251,6 +1503,13 @@ out:
+ 			wlr_scene_output_destroy(output->scene_output);
+ 			output->scene_output = NULL;
+ 		}
++		// Outputs that stay unsplit (for instance after a failed commit)
++		// need back the scene output dropped above for a split
++		if (!output->mirror_source && !output_is_split(output) &&
++				!output->scene_output) {
++			output->scene_output = wlr_scene_output_create(root->root_scene,
++				output->wlr_output);
++		}
+ 	}
+ 	wlr_output_swapchain_manager_finish(&swapchain_mgr);
+ 	for (size_t idx = 0; idx < configs_len; idx++) {
+@@ -1287,7 +1546,9 @@ bool apply_output_configs(struct output_config **ocs, size_t ocs_len,
+ 	int config_idx = 0;
+ 	struct sway_output *sway_output;
+ 	wl_list_for_each(sway_output, &root->all_outputs, link) {
+-		if (sway_output == root->fallback_output) {
++		// Parts are configured through the output they belong to
++		if (sway_output == root->fallback_output ||
++				output_is_split_part(sway_output)) {
+ 			configs_len--;
+ 			continue;
+ 		}
+@@ -1332,6 +1593,7 @@ void free_output_config(struct output_config *oc) {
+ 	free(oc->background_option);
+ 	free(oc->background_fallback);
+ 	free(oc->mirror);
++	output_split_free(oc->split);
+ 	wlr_color_transform_unref(oc->color_transform);
+ 	free(oc);
+ }
+--- a/sway/desktop/output.c
++++ b/sway/desktop/output.c
+@@ -51,10 +51,16 @@ bool output_match_name_or_id(struct sway_output *output,
+ 		return true;
+ 	}
+ 
++	if (strcasecmp(output->wlr_output->name, name_or_id) == 0) {
++		return true;
++	}
++	// Parts are only known by their names
++	if (output_is_split_part(output)) {
++		return false;
++	}
+ 	char identifier[128];
+ 	output_get_identifier(identifier, sizeof(identifier), output);
+-	return strcasecmp(identifier, name_or_id) == 0
+-		|| strcasecmp(output->wlr_output->name, name_or_id) == 0;
++	return strcasecmp(identifier, name_or_id) == 0;
+ }
+ 
+ struct sway_output *output_by_name_or_id(const char *name_or_id) {
+@@ -309,10 +315,88 @@ static int output_repaint_timer_handler(void *data) {
+ 	return 0;
+ }
+ 
+-bool output_mirror_build_state(struct sway_output *output,
+-		struct sway_output *source, struct wlr_output_state *state,
+-		struct wlr_swapchain *swapchain,
+-		struct wlr_color_transform *color_transform) {
++static void output_frame_clear(struct sway_output_frame *frame) {
++	wlr_buffer_unlock(frame->buffer);
++	frame->buffer = NULL;
++	if (frame->wait_timeline != NULL) {
++		wlr_drm_syncobj_timeline_unref(frame->wait_timeline);
++		frame->wait_timeline = NULL;
++	}
++}
++
++// Keeps the frame of a commit, if the commit has one. The committing output's
++// swapchain doesn't reuse the buffer while it is locked.
++static bool output_frame_store(struct sway_output_frame *frame,
++		const struct wlr_output_event_commit *event) {
++	const struct wlr_output_state *state = event->state;
++	if (!(state->committed & WLR_OUTPUT_STATE_BUFFER) || !state->buffer) {
++		return false;
++	}
++
++	output_frame_clear(frame);
++	frame->buffer = wlr_buffer_lock(state->buffer);
++	if ((state->committed & WLR_OUTPUT_STATE_WAIT_TIMELINE) &&
++			state->wait_timeline != NULL) {
++		frame->wait_timeline =
++			wlr_drm_syncobj_timeline_ref(state->wait_timeline);
++		frame->wait_point = state->wait_point;
++	}
++	frame->transform = event->output->transform;
++	wlr_output_effective_resolution(event->output, &frame->width,
++		&frame->height);
++	return true;
++}
++
++// Draws a stored frame at box, given in the coordinates of the picture the
++// output shows (width by height pixels, with transform applied). The texture
++// is added to textures, to be destroyed once the pass is submitted.
++static void output_frame_render(struct sway_output *output,
++		struct wlr_render_pass *pass, list_t *textures,
++		const struct sway_output_frame *frame, const struct wlr_box *box,
++		enum wl_output_transform transform, int width, int height,
++		enum wlr_scale_filter_mode filter_mode) {
++	if (frame->buffer == NULL || wlr_box_empty(box)) {
++		return;
++	}
++	struct wlr_renderer *renderer = output->wlr_output->renderer;
++	struct wlr_texture *texture =
++		wlr_texture_from_buffer(renderer, frame->buffer);
++	if (texture == NULL) {
++		return;
++	}
++	list_add(textures, texture);
++
++	struct wlr_box dst_box;
++	wlr_box_transform(&dst_box, box, wlr_output_transform_invert(transform),
++		width, height);
++
++	// The buffer holds its content with the transform of the output that
++	// committed it applied: undo it, then apply this output's
++	struct wlr_render_texture_options options = {
++		.texture = texture,
++		.dst_box = dst_box,
++		.transform = wlr_output_transform_compose(
++			wlr_output_transform_invert(frame->transform), transform),
++		.filter_mode = filter_mode,
++		.blend_mode = WLR_RENDER_BLEND_MODE_NONE,
++	};
++	if (renderer->features.timeline) {
++		options.wait_timeline = frame->wait_timeline;
++		options.wait_point = frame->wait_point;
++	}
++	wlr_render_pass_add_texture(pass, &options);
++}
++
++typedef void (*output_composite_func_t)(struct sway_output *output,
++	struct wlr_render_pass *pass, list_t *textures,
++	enum wl_output_transform transform, int width, int height, void *data);
++
++// Renders a frame of an output that shows frames of other outputs instead of
++// the scene into state: black, with whatever draw adds on top
++static bool output_composite_build_state(struct sway_output *output,
++		struct wlr_output_state *state, struct wlr_swapchain *swapchain,
++		struct wlr_color_transform *color_transform,
++		output_composite_func_t draw, void *data) {
+ 	struct wlr_output *wlr_output = output->wlr_output;
+ 	bool enabled = wlr_output->enabled;
+ 	if (state->committed & WLR_OUTPUT_STATE_ENABLED) {
+@@ -344,97 +428,123 @@ bool output_mirror_build_state(struct sway_output *output,
+ 		return false;
+ 	}
+ 
+-	// Black wherever the picture doesn't reach
++	// Black wherever nothing is drawn
+ 	wlr_render_pass_add_rect(pass, &(struct wlr_render_rect_options){
+ 		.box = { .width = buffer->width, .height = buffer->height },
+ 		.color = { .r = 0, .g = 0, .b = 0, .a = 1 },
+ 		.blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+ 	});
+ 
+-	// The stored frame is only valid for the source it came from
+-	struct wlr_texture *texture = NULL;
+-	if (output->mirror_source == source && output->mirror.buffer != NULL) {
+-		texture = wlr_texture_from_buffer(wlr_output->renderer,
+-			output->mirror.buffer);
++	enum wl_output_transform transform = wlr_output->transform;
++	if (state->committed & WLR_OUTPUT_STATE_TRANSFORM) {
++		transform = state->transform;
++	}
++	int width = buffer->width, height = buffer->height;
++	if (transform & WL_OUTPUT_TRANSFORM_90) {
++		width = buffer->height;
++		height = buffer->width;
+ 	}
+ 
+-	if (texture != NULL && output->mirror.width > 0 &&
+-			output->mirror.height > 0) {
+-		enum wl_output_transform transform = wlr_output->transform;
+-		if (state->committed & WLR_OUTPUT_STATE_TRANSFORM) {
+-			transform = state->transform;
+-		}
+-
+-		// Fit the source's logical size into the mirror's transformed size
+-		// with the same factor on both axes, and centre it. Output scales
+-		// don't change the picture, only the aspect ratios matter.
+-		int width = buffer->width, height = buffer->height;
+-		if (transform & WL_OUTPUT_TRANSFORM_90) {
+-			width = buffer->height;
+-			height = buffer->width;
+-		}
+-		double fit = fmin((double)width / output->mirror.width,
+-			(double)height / output->mirror.height);
+-		struct wlr_box box = {
+-			.width = fmin(round(output->mirror.width * fit), width),
+-			.height = fmin(round(output->mirror.height * fit), height),
+-		};
+-		box.x = (width - box.width) / 2;
+-		box.y = (height - box.height) / 2;
+-
+-		struct wlr_box dst_box;
+-		wlr_box_transform(&dst_box, &box,
+-			wlr_output_transform_invert(transform), width, height);
+-
+-		// The source's buffer holds its content with the source's transform
+-		// applied: undo it, then apply the mirror's
+-		struct wlr_render_texture_options options = {
+-			.texture = texture,
+-			.dst_box = dst_box,
+-			.transform = wlr_output_transform_compose(
+-				wlr_output_transform_invert(output->mirror.transform),
+-				transform),
+-			.filter_mode = WLR_SCALE_FILTER_BILINEAR,
+-			.blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+-		};
+-		if (wlr_output->renderer->features.timeline) {
+-			options.wait_timeline = output->mirror.wait_timeline;
+-			options.wait_point = output->mirror.wait_point;
+-		}
+-		wlr_render_pass_add_texture(pass, &options);
++	list_t *textures = create_list();
++	if (textures) {
++		draw(output, pass, textures, transform, width, height, data);
+ 	}
+ 
+ 	bool ok = wlr_render_pass_submit(pass);
+-	wlr_texture_destroy(texture);
++	for (int i = 0; textures && i < textures->length; i++) {
++		wlr_texture_destroy(textures->items[i]);
++	}
++	list_free(textures);
+ 	if (ok) {
+ 		wlr_output_state_set_buffer(state, buffer);
++		// The whole buffer was drawn: a backend that only updates the
++		// damaged area of each buffer must take all of it
++		pixman_region32_t damage;
++		pixman_region32_init_rect(&damage, 0, 0, buffer->width,
++			buffer->height);
++		wlr_output_state_set_damage(state, &damage);
++		pixman_region32_fini(&damage);
+ 	}
+ 	wlr_buffer_unlock(buffer);
+ 	return ok;
+ }
+ 
+-static void mirror_repaint(struct sway_output *output) {
+-	output->mirror.needs_frame = false;
++static void draw_mirror(struct sway_output *output,
++		struct wlr_render_pass *pass, list_t *textures,
++		enum wl_output_transform transform, int width, int height,
++		void *data) {
++	struct sway_output *source = data;
++	const struct sway_output_frame *frame = &output->mirror.frame;
++	// The stored frame is only valid for the source it came from
++	if (output->mirror_source != source || frame->width <= 0 ||
++			frame->height <= 0) {
++		return;
++	}
+ 
+-	struct wlr_output_state pending;
+-	wlr_output_state_init(&pending);
+-	if (output_mirror_build_state(output, output->mirror_source, &pending,
+-			NULL, output->color_transform)) {
+-		if (!wlr_output_commit_state(output->wlr_output, &pending)) {
+-			sway_log(SWAY_ERROR, "Page-flip failed on mirror output %s",
+-				output->wlr_output->name);
+-		}
++	// Fit the source's logical size into the mirror's transformed size with
++	// the same factor on both axes, and centre it. Output scales don't change
++	// the picture, only the aspect ratios matter.
++	double fit = fmin((double)width / frame->width,
++		(double)height / frame->height);
++	struct wlr_box box = {
++		.width = fmin(round(frame->width * fit), width),
++		.height = fmin(round(frame->height * fit), height),
++	};
++	box.x = (width - box.width) / 2;
++	box.y = (height - box.height) / 2;
++
++	output_frame_render(output, pass, textures, frame, &box, transform,
++		width, height, WLR_SCALE_FILTER_BILINEAR);
++}
++
++bool output_mirror_build_state(struct sway_output *output,
++		struct sway_output *source, struct wlr_output_state *state,
++		struct wlr_swapchain *swapchain,
++		struct wlr_color_transform *color_transform) {
++	return output_composite_build_state(output, state, swapchain,
++		color_transform, draw_mirror, source);
++}
++
++static void draw_split(struct sway_output *output,
++		struct wlr_render_pass *pass, list_t *textures,
++		enum wl_output_transform transform, int width, int height,
++		void *data) {
++	// Each part's picture at its rectangle, pixel for pixel
++	for (int i = 0; output->split.parts && i < output->split.parts->length;
++			i++) {
++		struct sway_output *part = output->split.parts->items[i];
++		output_frame_render(output, pass, textures, &part->split.frame,
++			&part->split.box, transform, width, height,
++			WLR_SCALE_FILTER_NEAREST);
+ 	}
+-	wlr_output_state_finish(&pending);
+ }
+ 
+-static void mirror_clear_frame(struct sway_output *output) {
+-	wlr_buffer_unlock(output->mirror.buffer);
+-	output->mirror.buffer = NULL;
+-	if (output->mirror.wait_timeline != NULL) {
+-		wlr_drm_syncobj_timeline_unref(output->mirror.wait_timeline);
+-		output->mirror.wait_timeline = NULL;
++bool output_split_build_state(struct sway_output *output,
++		struct wlr_output_state *state, struct wlr_swapchain *swapchain,
++		struct wlr_color_transform *color_transform) {
++	return output_composite_build_state(output, state, swapchain,
++		color_transform, draw_split, NULL);
++}
++
++// Repaints a mirror or a split output
++static void output_composite_repaint(struct sway_output *output) {
++	struct wlr_output_state pending;
++	wlr_output_state_init(&pending);
++	bool ok;
++	if (output->mirror_source) {
++		output->mirror.needs_frame = false;
++		ok = output_mirror_build_state(output, output->mirror_source,
++			&pending, NULL, output->color_transform);
++	} else {
++		output->split.needs_frame = false;
++		ok = output_split_build_state(output, &pending, NULL,
++			output->color_transform);
++	}
++	if (ok && !wlr_output_commit_state(output->wlr_output, &pending)) {
++		sway_log(SWAY_ERROR, "Page-flip failed on output %s",
++			output->wlr_output->name);
+ 	}
++	wlr_output_state_finish(&pending);
+ }
+ 
+ static void handle_mirror_source_commit(struct wl_listener *listener,
+@@ -446,29 +556,11 @@ static void handle_mirror_source_commit(struct wl_listener *listener,
+ 	if ((state->committed & WLR_OUTPUT_STATE_ENABLED) && !state->enabled) {
+ 		// The source shows nothing while it is powered off, and neither
+ 		// does the mirror
+-		mirror_clear_frame(output);
+-		output->mirror.needs_frame = true;
+-		wlr_output_schedule_frame(output->wlr_output);
+-		return;
+-	}
+-	if (!(state->committed & WLR_OUTPUT_STATE_BUFFER) || !state->buffer) {
++		output_frame_clear(&output->mirror.frame);
++	} else if (!output_frame_store(&output->mirror.frame, event)) {
+ 		return;
+ 	}
+ 
+-	// Keep the source's latest frame. The source's swapchain doesn't reuse
+-	// the buffer while it is locked.
+-	mirror_clear_frame(output);
+-	output->mirror.buffer = wlr_buffer_lock(state->buffer);
+-	if ((state->committed & WLR_OUTPUT_STATE_WAIT_TIMELINE) &&
+-			state->wait_timeline != NULL) {
+-		output->mirror.wait_timeline =
+-			wlr_drm_syncobj_timeline_ref(state->wait_timeline);
+-		output->mirror.wait_point = state->wait_point;
+-	}
+-	output->mirror.transform = event->output->transform;
+-	wlr_output_effective_resolution(event->output, &output->mirror.width,
+-		&output->mirror.height);
+-
+ 	output->mirror.needs_frame = true;
+ 	wlr_output_schedule_frame(output->wlr_output);
+ }
+@@ -510,17 +602,57 @@ void output_stop_mirroring(struct sway_output *output) {
+ 	wlr_output_lock_attach_render(source->wlr_output, false);
+ 	wlr_output_lock_software_cursors(source->wlr_output, false);
+ 	wl_list_remove(&output->mirror.source_commit.link);
+-	mirror_clear_frame(output);
++	output_frame_clear(&output->mirror.frame);
+ 	output->mirror_source = NULL;
+ 	output->mirror.needs_frame = false;
+ }
+ 
++static void handle_split_part_commit(struct wl_listener *listener,
++		void *data) {
++	struct sway_output *part =
++		wl_container_of(listener, part, split.commit);
++	struct wlr_output_event_commit *event = data;
++	const struct wlr_output_state *state = event->state;
++	if ((state->committed & WLR_OUTPUT_STATE_ENABLED) && !state->enabled) {
++		output_frame_clear(&part->split.frame);
++	} else if (!output_frame_store(&part->split.frame, event)) {
++		return;
++	}
++
++	struct sway_output *physical = part->split.physical;
++	physical->split.needs_frame = true;
++	wlr_output_schedule_frame(physical->wlr_output);
++}
++
++void output_split_start_composing(struct sway_output *part) {
++	part->split.commit.notify = handle_split_part_commit;
++	wl_signal_add(&part->wlr_output->events.commit, &part->split.commit);
++
++	// Every frame of a part has to be composited by the renderer: a buffer
++	// scanned out directly may be a client buffer that doesn't hold
++	// everything the part shows.
++	wlr_output_lock_attach_render(part->wlr_output, true);
++	wlr_output_update_needs_frame(part->wlr_output);
++}
++
++void output_split_stop_composing(struct sway_output *part) {
++	wlr_output_lock_attach_render(part->wlr_output, false);
++	wl_list_remove(&part->split.commit.link);
++	output_frame_clear(&part->split.frame);
++}
++
+ static void handle_frame(struct wl_listener *listener, void *user_data) {
+ 	struct sway_output *output =
+ 		wl_container_of(listener, output, frame);
+ 	if (output->mirror_source) {
+ 		if (output->mirror.needs_frame && output->wlr_output->enabled) {
+-			mirror_repaint(output);
++			output_composite_repaint(output);
++		}
++		return;
++	}
++	if (output_is_split(output)) {
++		if (output->split.needs_frame && output->wlr_output->enabled) {
++			output_composite_repaint(output);
+ 		}
+ 		return;
+ 	}
+@@ -591,11 +723,20 @@ void update_output_manager_config(struct sway_server *server) {
+ 
+ 	struct sway_output *output;
+ 	wl_list_for_each(output, &root->all_outputs, link) {
+-		if (output == root->fallback_output) {
++		// Parts aren't heads: clients configure the output they belong to
++		if (output == root->fallback_output || output_is_split_part(output)) {
+ 			continue;
+ 		}
+ 		struct wlr_output_configuration_head_v1 *config_head =
+ 			wlr_output_configuration_head_v1_create(config, output->wlr_output);
++		if (output_is_split(output)) {
++			// A split output takes no space in the layout itself, but is
++			// enabled at its own position
++			config_head->state.enabled = true;
++			config_head->state.x = output->split.lx;
++			config_head->state.y = output->split.ly;
++			continue;
++		}
+ 		// A mirror is shown at the position of its source, which is the
+ 		// area of the layout it shows
+ 		struct wlr_output *layout_output = output->mirror_source ?
+@@ -662,6 +803,15 @@ static void begin_destroy(struct sway_output *output) {
+ 	}
+ 	output_stop_mirroring(output);
+ 
++	// The parts of an output that goes away disappear with it, and a part
++	// that goes away leaves its output
++	if (output_is_split(output)) {
++		output_split_end(output, false);
++	}
++	if (output_is_split_part(output)) {
++		output_split_remove_part(output);
++	}
++
+ 	wl_list_remove(&output->layout_destroy.link);
+ 	wl_list_remove(&output->destroy.link);
+ 	wl_list_remove(&output->present.link);
+@@ -786,30 +936,40 @@ void handle_new_output(struct wl_listener *listener, void *data) {
+ 		return;
+ 	}
+ 
+-	if (!wlr_output_init_render(wlr_output, server->allocator,
+-			server->renderer)) {
+-		sway_log(SWAY_ERROR, "Failed to init output render");
++	if (!output_create_desktop(wlr_output, NULL)) {
+ 		return;
+ 	}
+ 
++	request_modeset();
++}
++
++struct sway_output *output_create_desktop(struct wlr_output *wlr_output,
++		struct sway_output *physical) {
++	if (!wlr_output_init_render(wlr_output, server.allocator,
++			server.renderer)) {
++		sway_log(SWAY_ERROR, "Failed to init output render");
++		return NULL;
++	}
++
+ 	// Create the scene output here so we're not accidentally creating one for
+ 	// the fallback output
+ 	struct wlr_scene_output *scene_output =
+ 		wlr_scene_output_create(root->root_scene, wlr_output);
+ 	if (!scene_output) {
+ 		sway_log(SWAY_ERROR, "Failed to create a scene output");
+-		return;
++		return NULL;
+ 	}
+ 
+ 	struct sway_output *output = output_create(wlr_output);
+ 	if (!output) {
+ 		sway_log(SWAY_ERROR, "Failed to create a sway output");
+ 		wlr_scene_output_destroy(scene_output);
+-		return;
++		return NULL;
+ 	}
+ 
+-	output->server = server;
++	output->server = &server;
+ 	output->scene_output = scene_output;
++	output->split.physical = physical;
+ 
+ 	wl_signal_add(&root->output_layout->events.destroy, &output->layout_destroy);
+ 	output->layout_destroy.notify = handle_layout_destroy;
+@@ -822,14 +982,14 @@ void handle_new_output(struct wl_listener *listener, void *data) {
+ 	wl_signal_add(&wlr_output->events.request_state, &output->request_state);
+ 	output->request_state.notify = handle_request_state;
+ 
+-	output->repaint_timer = wl_event_loop_add_timer(server->wl_event_loop,
++	output->repaint_timer = wl_event_loop_add_timer(server.wl_event_loop,
+ 		output_repaint_timer_handler, output);
+ 
+-	if (server->session_lock.lock) {
+-		sway_session_lock_add_output(server->session_lock.lock, output);
++	if (server.session_lock.lock) {
++		sway_session_lock_add_output(server.session_lock.lock, output);
+ 	}
+ 
+-	request_modeset();
++	return output;
+ }
+ 
+ static struct output_config *output_config_for_config_head(
+@@ -946,6 +1106,11 @@ void handle_output_power_manager_set_mode(struct wl_listener *listener,
+ 		void *data) {
+ 	struct wlr_output_power_v1_set_mode_event *event = data;
+ 	struct sway_output *output = event->output->data;
++	if (output_is_split_part(output)) {
++		// Clients only see the parts of a split output, which are powered
++		// with it
++		output = output->split.physical;
++	}
+ 
+ 	struct output_config *oc = new_output_config(output->wlr_output->name);
+ 	if (!oc) {
+--- /dev/null
++++ b/sway/desktop/output_split.c
+@@ -0,0 +1,344 @@
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++#include <wlr/backend/headless.h>
++#include <wlr/types/wlr_output.h>
++#include <wlr/types/wlr_output_layout.h>
++#include "log.h"
++#include "sway/config.h"
++#include "sway/input/input-manager.h"
++#include "sway/input/seat.h"
++#include "sway/ipc-server.h"
++#include "sway/layers.h"
++#include "sway/output.h"
++#include "sway/server.h"
++#include "sway/tree/root.h"
++#include "sway/tree/workspace.h"
++
++bool output_is_split(struct sway_output *output) {
++	return output->split.parts != NULL;
++}
++
++bool output_is_split_part(struct sway_output *output) {
++	return output->split.physical != NULL;
++}
++
++struct sway_output *output_split_part_by_name(const char *name) {
++	struct sway_output *output;
++	wl_list_for_each(output, &root->all_outputs, link) {
++		if (output_is_split_part(output) &&
++				strcasecmp(output->wlr_output->name, name) == 0) {
++			return output;
++		}
++	}
++	return NULL;
++}
++
++// Gives the part the physical output's refresh rate, scale, subpixel layout
++// and power, and the size of its rectangle as its mode
++static void part_commit_state(struct sway_output *part) {
++	struct wlr_output *physical = part->split.physical->wlr_output;
++	struct wlr_output *wlr_output = part->wlr_output;
++	struct wlr_box *box = &part->split.box;
++
++	// While the output is off, a part that is off already keeps its mode
++	// until something changes it, so that it isn't turned on and off again
++	bool reconfigure = (physical->enabled && !wlr_output->enabled) ||
++		wlr_output->width != box->width ||
++		wlr_output->height != box->height ||
++		wlr_output->refresh != physical->refresh ||
++		wlr_output->scale != physical->scale ||
++		wlr_output->subpixel != physical->subpixel;
++	if (!reconfigure && wlr_output->enabled == physical->enabled) {
++		return;
++	}
++
++	// A mode change or powering off replaces the part's swapchain. Its scene
++	// output tracks the buffers it rendered to, so it is made again around
++	// the change instead of being left with buffers that are gone.
++	wlr_scene_output_destroy(part->scene_output);
++	part->scene_output = NULL;
++
++	if (reconfigure) {
++		// A disabled output can't change its mode, so the part is enabled
++		// for the change even if it is then powered off with its output
++		struct wlr_output_state state;
++		wlr_output_state_init(&state);
++		wlr_output_state_set_enabled(&state, true);
++		wlr_output_state_set_custom_mode(&state, box->width, box->height,
++			physical->refresh);
++		wlr_output_state_set_scale(&state, physical->scale);
++		wlr_output_state_set_transform(&state, WL_OUTPUT_TRANSFORM_NORMAL);
++		wlr_output_state_set_subpixel(&state, physical->subpixel);
++		if (!wlr_output_commit_state(wlr_output, &state)) {
++			sway_log(SWAY_ERROR, "Failed to configure part %s",
++				wlr_output->name);
++		}
++		wlr_output_state_finish(&state);
++	}
++
++	if (wlr_output->enabled != physical->enabled) {
++		struct wlr_output_state state;
++		wlr_output_state_init(&state);
++		wlr_output_state_set_enabled(&state, physical->enabled);
++		if (!wlr_output_commit_state(wlr_output, &state)) {
++			sway_log(SWAY_ERROR, "Failed to power part %s %s",
++				wlr_output->name, physical->enabled ? "on" : "off");
++		}
++		wlr_output_state_finish(&state);
++	}
++
++	part->scene_output = wlr_scene_output_create(root->root_scene, wlr_output);
++	if (!part->scene_output) {
++		sway_log(SWAY_ERROR, "Failed to create a scene output for part %s",
++			wlr_output->name);
++		return;
++	}
++	wlr_scene_output_set_position(part->scene_output, part->lx, part->ly);
++}
++
++static struct sway_output *part_create(struct sway_output *physical,
++		const struct output_split_part *part_config) {
++	struct wlr_output *wlr_output = wlr_headless_add_output(
++		server.split_backend, part_config->box.width, part_config->box.height);
++	if (!wlr_output) {
++		sway_log(SWAY_ERROR, "Failed to create part %s", part_config->name);
++		return NULL;
++	}
++	wlr_output_set_name(wlr_output, part_config->name);
++	char description[128];
++	snprintf(description, sizeof(description), "Part of %s",
++		physical->wlr_output->name);
++	wlr_output_set_description(wlr_output, description);
++
++	struct sway_output *part = output_create_desktop(wlr_output, physical);
++	if (!part) {
++		sway_log(SWAY_ERROR, "Failed to set up part %s", part_config->name);
++		wlr_output_destroy(wlr_output);
++		return NULL;
++	}
++	part->split.box = part_config->box;
++	output_split_start_composing(part);
++	sway_log(SWAY_DEBUG, "Created part %s of %s", part_config->name,
++		physical->wlr_output->name);
++	return part;
++}
++
++void output_split_remove_part(struct sway_output *part) {
++	struct sway_output *physical = part->split.physical;
++	if (!physical) {
++		return;
++	}
++	output_split_stop_composing(part);
++	part->split.physical = NULL;
++	if (physical->split.parts) {
++		int index = list_find(physical->split.parts, part);
++		if (index >= 0) {
++			list_del(physical->split.parts, index);
++		}
++	}
++}
++
++// Takes a part out of the tree and the layout, without moving its workspaces
++static void part_leave(struct sway_output *part) {
++	if (part->enabled) {
++		output_remove_from_tree(part);
++	}
++	wlr_output_layout_remove(root->output_layout, part->wlr_output);
++}
++
++// Destroys a part that left the tree and has no workspaces left
++static void part_destroy(struct sway_output *part) {
++	sway_log(SWAY_DEBUG, "Destroying part %s", part->wlr_output->name);
++	workspace_output_forget_split_part(part);
++	output_split_remove_part(part);
++	wlr_output_destroy(part->wlr_output);
++}
++
++static void part_update_position(struct sway_output *part) {
++	struct wlr_box box;
++	wlr_output_layout_get_box(root->output_layout, part->wlr_output, &box);
++	part->lx = box.x;
++	part->ly = box.y;
++	part->width = box.width;
++	part->height = box.height;
++}
++
++// Moves every workspace of from to to, keeping their order
++static void move_workspaces(struct sway_output *from, struct sway_output *to) {
++	while (from->workspaces->length) {
++		struct sway_workspace *ws = from->workspaces->items[0];
++		workspace_detach(ws);
++		output_add_workspace(to, ws);
++		ipc_event_workspace(NULL, ws, "move");
++	}
++	output_sort_workspaces(to);
++}
++
++void output_split_apply(struct sway_output *output,
++		const struct output_split *split, int lx, int ly) {
++	// Like a mirror, a split output shows other outputs' frames, not the
++	// scene
++	wlr_scene_output_destroy(output->scene_output);
++	output->scene_output = NULL;
++	output->split.lx = lx;
++	output->split.ly = ly;
++
++	// Parts named in the old and in the new list stay, the others go
++	list_t *removed = output->split.parts ? output->split.parts : create_list();
++	list_t *parts = create_list();
++	output->split.parts = parts;
++	for (int i = 0; i < split->parts_len; i++) {
++		const struct output_split_part *part_config = &split->parts[i];
++		struct sway_output *part = NULL;
++		for (int j = 0; j < removed->length; j++) {
++			struct sway_output *old = removed->items[j];
++			// Names match without regard to case, as everywhere else; a
++			// part that stays keeps the name it was created with
++			if (strcasecmp(old->wlr_output->name, part_config->name) == 0) {
++				part = old;
++				list_del(removed, j);
++				break;
++			}
++		}
++		if (part) {
++			part->split.box = part_config->box;
++		} else {
++			part = part_create(output, part_config);
++		}
++		if (part) {
++			list_add(parts, part);
++		}
++	}
++	if (parts->length == 0) {
++		// Out of memory: there is nothing to show
++		sway_log(SWAY_ERROR, "No part of %s could be created",
++			output->wlr_output->name);
++	}
++
++	for (int i = 0; i < parts->length; i++) {
++		part_commit_state(parts->items[i]);
++	}
++
++	if (output->enabled && parts->length > 0) {
++		// The output's workspaces go to the first part, so the one it shows
++		// stays visible there and focus stays where it is
++		move_workspaces(output, parts->items[0]);
++	}
++	if (output->enabled) {
++		output_disable(output);
++	}
++	wlr_output_layout_remove(root->output_layout, output->wlr_output);
++
++	for (int i = 0; i < removed->length; i++) {
++		part_leave(removed->items[i]);
++	}
++
++	// Each part takes its place in the layout, and new ones get workspaces
++	// as any output that appears
++	float scale = output->wlr_output->scale;
++	for (int i = 0; i < parts->length; i++) {
++		struct sway_output *part = parts->items[i];
++		wlr_output_layout_add(root->output_layout, part->wlr_output,
++			lx + (int)(part->split.box.x / scale),
++			ly + (int)(part->split.box.y / scale));
++		part_update_position(part);
++		if (!part->enabled) {
++			output_enable(part);
++		}
++	}
++
++	// Workspaces of parts that went land on the first part, unless they are
++	// assigned to another output that is there
++	struct sway_output *first = parts->length ? parts->items[0] : NULL;
++	for (int i = 0; i < removed->length; i++) {
++		struct sway_output *part = removed->items[i];
++		output_evacuate(part, first, true);
++		part_destroy(part);
++	}
++	list_free(removed);
++	// The configuration commit showed the parts of the previous list, which
++	// may include parts that are gone now
++	output->split.needs_frame = true;
++	wlr_output_schedule_frame(output->wlr_output);
++}
++
++void output_split_end(struct sway_output *output, bool stays_enabled) {
++	list_t *parts = output->split.parts;
++	if (!parts) {
++		return;
++	}
++	output->split.parts = NULL;
++	output->split.needs_frame = false;
++	sway_log(SWAY_DEBUG, "Ending the split of %s", output->wlr_output->name);
++
++	if (stays_enabled && parts->length > 0) {
++		// Every part's workspaces go back to the output. A focused workspace
++		// stays focused and visible; with the focus elsewhere, the workspace
++		// the first part shows becomes the visible one.
++		struct sway_seat *seat = input_manager_current_seat();
++		struct sway_node *focus = seat_get_focus(seat);
++		struct sway_workspace *focused_ws = seat_get_focused_workspace(seat);
++		struct sway_workspace *visible = NULL;
++		if (!focused_ws || !focused_ws->output ||
++				focused_ws->output->split.physical != output) {
++			visible = output_get_active_workspace(parts->items[0]);
++		}
++
++		for (int i = 0; i < parts->length; i++) {
++			move_workspaces(parts->items[i], output);
++		}
++		if (visible) {
++			seat_set_raw_focus(seat, &visible->node);
++			if (focus) {
++				seat_set_raw_focus(seat, focus);
++			}
++		}
++
++		// As everywhere else, hidden empty workspaces don't stay
++		for (int i = 0; i < output->workspaces->length; i++) {
++			struct sway_workspace *ws = output->workspaces->items[i];
++			if (output_get_active_workspace(output) == ws ||
++					!workspace_is_empty(ws)) {
++				continue;
++			}
++			workspace_consider_destroy(ws);
++			if (ws->node.destroying) {
++				i--;
++			}
++		}
++
++		for (int i = 0; i < parts->length; i++) {
++			part_leave(parts->items[i]);
++		}
++	} else {
++		// The parts disappear as outputs do: they all leave first, so that
++		// no workspace lands on another part
++		for (int i = 0; i < parts->length; i++) {
++			part_leave(parts->items[i]);
++		}
++		for (int i = 0; i < parts->length; i++) {
++			output_evacuate(parts->items[i], NULL, false);
++		}
++	}
++
++	while (parts->length) {
++		part_destroy(parts->items[0]);
++		list_del(parts, 0);
++	}
++	list_free(parts);
++}
++
++void output_split_update_geometry(struct sway_output *output) {
++	output->lx = output->split.lx;
++	output->ly = output->split.ly;
++	wlr_output_effective_resolution(output->wlr_output, &output->width,
++		&output->height);
++
++	for (int i = 0; i < output->split.parts->length; i++) {
++		struct sway_output *part = output->split.parts->items[i];
++		part_update_position(part);
++		arrange_layers(part);
++	}
++}
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -326,6 +326,19 @@ static void ipc_json_describe_output(struct sway_output *output,
+ 	ipc_json_describe_wlr_output(output->wlr_output, object);
+ 	json_object_object_add(object, "mirror", output->mirror_source ?
+ 		json_object_new_string(output->mirror_source->wlr_output->name) : NULL);
++	if (output_is_split(output)) {
++		json_object *parts = json_object_new_array();
++		for (int i = 0; i < output->split.parts->length; i++) {
++			struct sway_output *part = output->split.parts->items[i];
++			json_object_array_add(parts,
++				json_object_new_string(part->wlr_output->name));
++		}
++		json_object_object_add(object, "split", parts);
++	}
++	if (output_is_split_part(output)) {
++		json_object_object_add(object, "split_of", json_object_new_string(
++			output->split.physical->wlr_output->name));
++	}
+ }
+ 
+ static void ipc_json_describe_enabled_output(struct sway_output *output,
+@@ -357,8 +370,8 @@ static void ipc_json_describe_enabled_output(struct sway_output *output,
+ 	json_object_object_add(object, "adaptive_sync_status",
+ 		json_object_new_string(adaptive_sync_status));
+ 
+-	if (output->mirror_source) {
+-		// A mirror has no workspaces
++	if (output->mirror_source || output_is_split(output)) {
++		// Mirrors and split outputs have no workspaces
+ 		json_object_object_add(object, "current_workspace", NULL);
+ 	} else {
+ 		struct sway_workspace *ws = output_get_active_workspace(output);
+--- a/sway/ipc-server.c
++++ b/sway/ipc-server.c
+@@ -609,6 +609,26 @@ static void ipc_get_marks_callback(struct sway_container *con, void *data) {
+ 	}
+ }
+ 
++// Describes an active output for the get_outputs reply. Mirrors and split
++// outputs never hold the focused workspace, so they are never focused.
++static json_object *describe_active_output(struct sway_output *output) {
++	json_object *output_json = ipc_json_describe_node(&output->node);
++
++	// override the default focused indicator because it's set
++	// differently for the get_outputs reply
++	struct sway_seat *seat = input_manager_get_default_seat();
++	struct sway_workspace *focused_ws =
++		seat_get_focused_workspace(seat);
++	bool focused = focused_ws && output == focused_ws->output;
++	json_object_object_del(output_json, "focused");
++	json_object_object_add(output_json, "focused",
++		json_object_new_boolean(focused));
++
++	const char *subpixel = sway_wl_output_subpixel_to_string(output->wlr_output->subpixel);
++	json_object_object_add(output_json, "subpixel_hinting", json_object_new_string(subpixel));
++	return output_json;
++}
++
+ void ipc_client_handle_command(struct ipc_client *client, uint32_t payload_length,
+ 		enum ipc_command_type payload_type) {
+ 	if (!sway_assert(client != NULL, "client != NULL")) {
+@@ -680,36 +700,26 @@ void ipc_client_handle_command(struct ipc_client *client, uint32_t payload_lengt
+ 		json_object *outputs = json_object_new_array();
+ 		for (int i = 0; i < root->outputs->length; ++i) {
+ 			struct sway_output *output = root->outputs->items[i];
+-			json_object *output_json = ipc_json_describe_node(&output->node);
+-
+-			// override the default focused indicator because it's set
+-			// differently for the get_outputs reply
+-			struct sway_seat *seat = input_manager_get_default_seat();
+-			struct sway_workspace *focused_ws =
+-				seat_get_focused_workspace(seat);
+-			bool focused = focused_ws && output == focused_ws->output;
+-			json_object_object_del(output_json, "focused");
+-			json_object_object_add(output_json, "focused",
+-				json_object_new_boolean(focused));
+-
+-			const char *subpixel = sway_wl_output_subpixel_to_string(output->wlr_output->subpixel);
+-			json_object_object_add(output_json, "subpixel_hinting", json_object_new_string(subpixel));
+-			json_object_array_add(outputs, output_json);
++			// Parts are listed right after the output they belong to
++			if (output_is_split_part(output)) {
++				continue;
++			}
++			json_object_array_add(outputs, describe_active_output(output));
+ 		}
+ 		struct sway_output *output;
+ 		wl_list_for_each(output, &root->all_outputs, link) {
+-			if (output->mirror_source) {
++			if (output_is_split(output)) {
++				// A split output is active, but not part of the tree; its
++				// parts are, in command order
++				json_object_array_add(outputs, describe_active_output(output));
++				for (int i = 0; i < output->split.parts->length; i++) {
++					struct sway_output *part = output->split.parts->items[i];
++					json_object_array_add(outputs,
++						describe_active_output(part));
++				}
++			} else if (output->mirror_source) {
+ 				// A mirror is active, but not part of the tree
+-				json_object *output_json =
+-					ipc_json_describe_node(&output->node);
+-				json_object_object_del(output_json, "focused");
+-				json_object_object_add(output_json, "focused",
+-					json_object_new_boolean(false));
+-				const char *subpixel = sway_wl_output_subpixel_to_string(
+-					output->wlr_output->subpixel);
+-				json_object_object_add(output_json, "subpixel_hinting",
+-					json_object_new_string(subpixel));
+-				json_object_array_add(outputs, output_json);
++				json_object_array_add(outputs, describe_active_output(output));
+ 			} else if (!output->enabled && output != root->fallback_output) {
+ 				json_object_array_add(outputs,
+ 						ipc_json_describe_disabled_output(output));
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -18,6 +18,7 @@ sway_sources = files(
+ 	'desktop/idle_inhibit_v1.c',
+ 	'desktop/layer_shell.c',
+ 	'desktop/output.c',
++	'desktop/output_split.c',
+ 	'desktop/tearing.c',
+ 	'desktop/transaction.c',
+ 	'desktop/xdg_shell.c',
+@@ -214,6 +215,7 @@ sway_sources = files(
+ 	'commands/output/render_bit_depth.c',
+ 	'commands/output/scale.c',
+ 	'commands/output/scale_filter.c',
++	'commands/output/split.c',
+ 	'commands/output/subpixel.c',
+ 	'commands/output/toggle.c',
+ 	'commands/output/transform.c',
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -454,6 +454,15 @@ bool server_init(struct sway_server *server) {
+ 		wlr_multi_backend_add(server->backend, server->headless_backend);
+ 	}
+ 
++	// Never started nor added to the main backend: sway creates the parts of
++	// split outputs itself, under the names the user chose
++	server->split_backend = wlr_headless_backend_create(server->wl_event_loop);
++	if (!server->split_backend) {
++		sway_log(SWAY_ERROR, "Failed to create the backend for split outputs");
++		wlr_backend_destroy(server->backend);
++		return false;
++	}
++
+ 	struct wlr_output *wlr_output =
+ 			wlr_headless_add_output(server->headless_backend, 800, 600);
+ 	wlr_output_set_name(wlr_output, "FALLBACK");
+@@ -504,6 +513,7 @@ void server_fini(struct sway_server *server) {
+ 	}
+ #endif
+ 	wl_display_destroy_clients(server->wl_display);
++	wlr_backend_destroy(server->split_backend);
+ 	wlr_backend_destroy(server->backend);
+ 	wl_display_destroy(server->wl_display);
+ 	list_free(server->dirty_nodes);
+--- a/sway/sway-ipc.7.scd
++++ b/sway/sway-ipc.7.scd
+@@ -251,6 +251,21 @@ following properties:
+    doesn't mirror an output. A mirror is active, has its own _current\_mode_,
+    _scale_ and _transform_, no _current\_workspace_, and is not part of the
+    tree
++|- split
++:  array
++:  Only present on an output that is currently split: the names of its parts,
++   in the order they were given. A split output is active, has its own
++   _current\_mode_, _scale_, _transform_ and _power_, the rect its own mode
++   and scale give at its configured position (or the layout position it had
++   when the split took effect), no _current\_workspace_, and is not part of
++   the tree. Its parts are listed right after it. Every split, re-split
++   (including one that only moves rectangles) and unsplit sends an _output_
++   event
++|- split_of
++:  string
++:  Only present on a part of a split output: the name of the output it is a
++   part of. A part has a _current\_mode_ of the size of its rectangle at the
++   refresh rate of that output, and that output's _scale_ and _power_
+ 
+ 
+ *Example Reply:*
+--- a/sway/sway-output.5.scd
++++ b/sway/sway-output.5.scd
+@@ -160,6 +160,68 @@ must be separated by one space. For example:
+ 	*output* command for the mirror, or a config reload. It also resumes when
+ 	_source_ is connected again after being disconnected.
+ 
++*output* <name> split <part> <width>x<height>+<x>+<y> [<part> <width>x<height>+<x>+<y>...]|off
++	Divides the output _name_ into parts that work as outputs of their own,
++	or ends the division with _off_. Each _part_ is the name of a part,
++	followed by its rectangle: _width_ by _height_ pixels at _x_,_y_, counted
++	in the picture the output shows, that is its current mode with its
++	_transform_ applied, before its _scale_. For example, a 3840x1080 monitor
++	can be split into two halves with:
++
++		output DP-1 split LEFT 1920x1080+0+0 RIGHT 1920x1080+1920+0
++
++	Rectangles can't be empty or overlap (sharing an edge is fine), part
++	names must differ from each other, from _off_ and from the names of
++	existing outputs, all compared without regard to case, and _name_ can't
++	be _\*_ or a part. _split off_ also succeeds on an output that isn't
++	split, or that mirrors or is mirrored. _split_ takes the rest of the
++	command, so other settings for the output must come before it. A new
++	_split_ for the same output replaces the previous one.
++
++	While the output is split, every part is an output named after it, with
++	its own _wl\_output_ and xdg-output, workspaces, bars, background, layer
++	surfaces, exclusive zones and fullscreen area. A part is placed at the
++	output's position plus _x_ and _y_ divided by the output's scale, with
++	_width_ and _height_ divided by that scale as its size (fractions
++	dropped), and has the output's scale and refresh rate. Areas of the
++	output that no part covers are not part of the layout, so the pointer
++	can't enter them. Parts are only matched by name, never by an
++	identifier. A part only accepts a background (*output* <part> bg ...);
++	any other setting fails while the part exists.
++
++	The split output itself takes no space in the layout, has no workspaces
++	and is not advertised to clients as a _wl\_output_. It shows each part's
++	picture at the part's rectangle, black where no part is. Its _mode_,
++	_transform_, _scale_, _position_ and _power_ still apply, and its parts
++	follow them; while it is powered off, its parts stay with their
++	workspaces. A client that sets the power mode of a part through the
++	output power management protocol powers the split output. Output
++	management clients see the split output as an enabled output and never
++	see its parts.
++
++	When the output is split, its workspaces move to the first part, and the
++	one it showed stays visible. With a new list, parts whose names are in
++	both lists stay, with their workspaces and windows, at their new
++	rectangles (a part named again with different case keeps its name);
++	workspaces of parts that go move to the first part, unless
++	they are assigned to another output that is present. When the split ends
++	while the output stays enabled, every part's workspaces move back to it:
++	a focused workspace stays focused and visible, and otherwise the
++	workspace the first part showed becomes visible; empty workspaces that
++	end up hidden are removed. When the output is disabled or disconnected,
++	its parts disappear as any output does. Workspaces assigned to a part
++	move to it whenever it appears; other workspaces, including ones moved
++	to the part with *move workspace to output*, don't follow a part that
++	disappears and appears again.
++
++	The split only takes effect while the output is connected and enabled,
++	every part fits in the picture it shows, and no other output has the
++	name of one of its parts. Otherwise, for instance when a _transform_
++	turns the picture so that a part sticks out, the output works as a
++	normal output and keeps its _split_ setting. Rectangles are not rescaled
++	when the mode changes. A split output can't mirror or be mirrored, and
++	neither can its parts; *mirror off* and *split off* still succeed.
++
+ *output* <name> power on|off|toggle
+ 	Turns on or off the specified output.
+ 
+--- a/sway/tree/output.c
++++ b/sway/tree/output.c
+@@ -200,12 +200,13 @@ static void evacuate_sticky(struct sway_workspace *old_ws,
+ 	workspace_detect_urgent(new_ws);
+ }
+ 
+-static void output_evacuate(struct sway_output *output) {
++void output_evacuate(struct sway_output *output, struct sway_output *fallback,
++		bool assigned_only) {
+ 	if (!output->workspaces->length) {
+ 		return;
+ 	}
+-	struct sway_output *fallback_output = NULL;
+-	if (root->outputs->length > 0) {
++	struct sway_output *fallback_output = fallback;
++	if (!fallback_output && root->outputs->length > 0) {
+ 		fallback_output = root->outputs->items[0];
+ 	}
+ 
+@@ -214,7 +215,8 @@ static void output_evacuate(struct sway_output *output) {
+ 
+ 		workspace_detach(workspace);
+ 
+-		struct sway_output *new_output =
++		struct sway_output *new_output = assigned_only ?
++			workspace_output_get_assigned_available(workspace) :
+ 			workspace_output_get_highest_available(workspace);
+ 		if (!new_output) {
+ 			new_output = fallback_output;
+@@ -274,7 +276,7 @@ void output_destroy(struct sway_output *output) {
+ 	free(output);
+ }
+ 
+-void output_disable(struct sway_output *output) {
++void output_remove_from_tree(struct sway_output *output) {
+ 	if (!sway_assert(output->enabled, "Expected an enabled output")) {
+ 		return;
+ 	}
+@@ -291,8 +293,14 @@ void output_disable(struct sway_output *output) {
+ 	// output destroyed.
+ 	list_del(root->outputs, index);
+ 	output->enabled = false;
++}
+ 
+-	output_evacuate(output);
++void output_disable(struct sway_output *output) {
++	if (!sway_assert(output->enabled, "Expected an enabled output")) {
++		return;
++	}
++	output_remove_from_tree(output);
++	output_evacuate(output, NULL, false);
+ }
+ 
+ void output_begin_destroy(struct sway_output *output) {
+--- a/sway/tree/workspace.c
++++ b/sway/tree/workspace.c
+@@ -620,13 +620,27 @@ static int find_output(const void *id1, const void *id2) {
+ 	return strcmp(id1, id2);
+ }
+ 
++// The entry that stands for the output in priority lists: its identifier, or
++// the name of a part of a split output, which is only known by its name
++static void get_priority_entry(struct sway_output *output, char *entry,
++		size_t size) {
++	if (output_is_split_part(output)) {
++		snprintf(entry, size, "%s", output->wlr_output->name);
++	} else {
++		output_get_identifier(entry, size, output);
++	}
++}
++
+ static int workspace_output_get_priority(struct sway_workspace *ws,
+ 		struct sway_output *output) {
++	int index_name = list_seq_find(ws->output_priority, find_output,
++			output->wlr_output->name);
++	if (output_is_split_part(output)) {
++		return index_name;
++	}
+ 	char identifier[128];
+ 	output_get_identifier(identifier, sizeof(identifier), output);
+ 	int index_id = list_seq_find(ws->output_priority, find_output, identifier);
+-	int index_name = list_seq_find(ws->output_priority, find_output,
+-			output->wlr_output->name);
+ 	return index_name < 0 || index_id < index_name ? index_id : index_name;
+ }
+ 
+@@ -639,9 +653,9 @@ void workspace_output_raise_priority(struct sway_workspace *ws,
+ 
+ 	int new_index = workspace_output_get_priority(ws, output);
+ 	if (new_index < 0) {
+-		char identifier[128];
+-		output_get_identifier(identifier, sizeof(identifier), output);
+-		list_insert(ws->output_priority, old_index, strdup(identifier));
++		char entry[128];
++		get_priority_entry(output, entry, sizeof(entry));
++		list_insert(ws->output_priority, old_index, strdup(entry));
+ 	} else if (new_index > old_index) {
+ 		char *name = ws->output_priority->items[new_index];
+ 		list_del(ws->output_priority, new_index);
+@@ -652,9 +666,32 @@ void workspace_output_raise_priority(struct sway_workspace *ws,
+ void workspace_output_add_priority(struct sway_workspace *workspace,
+ 		struct sway_output *output) {
+ 	if (workspace_output_get_priority(workspace, output) < 0) {
+-		char identifier[128];
+-		output_get_identifier(identifier, sizeof(identifier), output);
+-		list_add(workspace->output_priority, strdup(identifier));
++		char entry[128];
++		get_priority_entry(output, entry, sizeof(entry));
++		list_add(workspace->output_priority, strdup(entry));
++	}
++}
++
++static void forget_split_part(struct sway_workspace *ws, void *data) {
++	struct sway_output *part = data;
++	struct workspace_config *wsc = workspace_find_config(ws->name);
++	for (int i = ws->output_priority->length - 1; i >= 0; i--) {
++		char *entry = ws->output_priority->items[i];
++		if (strcasecmp(entry, part->wlr_output->name) != 0 || (wsc &&
++				list_seq_find(wsc->outputs, find_output, entry) >= 0)) {
++			continue;
++		}
++		list_del(ws->output_priority, i);
++		free(entry);
++	}
++}
++
++void workspace_output_forget_split_part(struct sway_output *part) {
++	// Workspaces may sit on an output that isn't in the tree, such as a
++	// split output taking back the workspaces of its parts
++	struct sway_output *output;
++	wl_list_for_each(output, &root->all_outputs, link) {
++		output_for_each_workspace(output, forget_split_part, part);
+ 	}
+ }
+ 
+@@ -671,6 +708,25 @@ struct sway_output *workspace_output_get_highest_available(
+ 	return NULL;
+ }
+ 
++struct sway_output *workspace_output_get_assigned_available(
++		struct sway_workspace *ws) {
++	struct workspace_config *wsc = workspace_find_config(ws->name);
++	if (!wsc) {
++		return NULL;
++	}
++	for (int i = 0; i < wsc->outputs->length; i++) {
++		const char *name = wsc->outputs->items[i];
++		if (strcmp(name, "*") == 0) {
++			continue;
++		}
++		struct sway_output *output = output_by_name_or_id(name);
++		if (output) {
++			return output;
++		}
++	}
++	return NULL;
++}
++
+ static bool find_urgent_iterator(struct sway_container *con, void *data) {
+ 	return con->view && view_is_urgent(con->view);
+ }
