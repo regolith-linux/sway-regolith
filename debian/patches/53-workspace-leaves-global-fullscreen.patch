@@ -1,0 +1,75 @@
+From: Tudor Brindus <me@tbrindus.ca>
+Date: Sun, 29 Nov 2026 19:26:42 -0500
+Subject: commands/workspace: disable global fullscreen on switch
+Origin: upstream, https://github.com/swaywm/sway/commit/6e9e089f74cb9e2b7a9e7aaadd4360dbded21668
+Bug: https://github.com/swaywm/sway/issues/9413
+Applied-Upstream: commit:6e9e089f74cb9e2b7a9e7aaadd4360dbded21668
+Last-Update: 2026-12-10
+
+Sway's refusal to switch workspaces in global fullscreen came with
+20aa8ee67 ("Implement fullscreen global") and matched i3 at the
+time. i3 has since dropped it in 74785f4795 ("Allow switching
+workspaces when in global fullscreen mode", i3 4.23):
+`cmd_workspace`, `cmd_workspace_number`,
+`cmd_workspace_back_and_forth` and `cmd_workspace_name` now call
+`disable_global_fullscreen` and then switch, and i3's
+`100-fullscreen.t` expects this.
+
+Do the same in `cmd_workspace`: instead of failing with "Can't switch
+workspaces while fullscreen global", disable active global fullscreen
+with `container_fullscreen_disable` and `arrange_root`, as `cmd_focus`
+does for an obstructing fullscreen container, before switching.
+Focus still never leaves a container that is global fullscreen.
+
+Global fullscreen is only left once a target workspace has been
+found, so a command that fails leaves it untouched: an invalid
+number, no previous workspace, or no workspace to switch to.
+
+Backported unchanged from swaywm/sway#9415.
+
+Rebased on 2026-12-07 directly onto packaging/v1.11-regolith, so it
+no longer depends on any other open sway-regolith pull request.
+
+Refreshed on 2026-12-10 on top of 42-command-failures-like-i3, which
+moved the refusal below the checks of the number argument: the refusal
+is removed from there, and 42's no-outputs check stays where 42 put it.
+---
+ sway/commands/workspace.c | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/sway/commands/workspace.c b/sway/commands/workspace.c
+index a14ebb2..1acf489 100644
+--- a/sway/commands/workspace.c
++++ b/sway/commands/workspace.c
+@@ -5,6 +5,8 @@
+ #include "sway/commands.h"
+ #include "sway/config.h"
+ #include "sway/input/seat.h"
++#include "sway/tree/arrange.h"
++#include "sway/tree/container.h"
+ #include "sway/tree/workspace.h"
+ #include "list.h"
+ #include "log.h"
+@@ -194,11 +196,6 @@ struct cmd_results *cmd_workspace(int argc, char **argv) {
+ 					"Can't run this command while there's no outputs connected.");
+ 		}
+ 
+-		if (root->fullscreen_global) {
+-			return cmd_results_new(CMD_FAILURE,
+-				"Can't switch workspaces while fullscreen global");
+-		}
+-
+ 		struct sway_seat *seat = config->handler_context.seat;
+ 
+ 		struct sway_workspace *ws = NULL;
+@@ -238,6 +235,10 @@ struct cmd_results *cmd_workspace(int argc, char **argv) {
+ 		if (!ws) {
+ 			return cmd_results_new(CMD_FAILURE, "No workspace to switch to");
+ 		}
++		if (root->fullscreen_global) {
++			container_fullscreen_disable(root->fullscreen_global);
++			arrange_root();
++		}
+ 		workspace_switch(ws);
+ 		seat_consider_warp_to_focus(seat);
+ 	}
