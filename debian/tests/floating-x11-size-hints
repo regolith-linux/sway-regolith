@@ -1,0 +1,16 @@
+#!/bin/sh
+# 48-floating-x11-size-hints: floating X11 windows are sized from their
+# WM_NORMAL_HINTS (increments, base size, aspect ratio, minimum and maximum)
+# as in i3: at mapping, in resize set, resize grow/shrink and mouse resizes,
+# when sent to the scratchpad, and for floating tabbed containers through
+# their focused child; floating_minimum_size/floating_maximum_size limit the
+# window's own size.
+set -eu
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+echo "sway under test: $(dpkg-query -W -f '${Package} ${Version}' sway-regolith)"
+if ! python3 debian/tests/floating-x11-size-hints.py "$WORK"; then
+	echo "FAIL: floating-x11-size-hints"
+	exit 1
+fi
+echo "PASS: floating-x11-size-hints"
