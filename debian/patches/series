@@ -43,3 +43,4 @@
 56-popups-below-overlay-layer.patch
 46-tiling-resize-preview.patch
 52-seat-lock-unmanaged-keyboard.patch
+53-workspace-leaves-global-fullscreen.patch
