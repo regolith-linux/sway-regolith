@@ -21,5 +21,6 @@
 30-keyboard-lock-state.patch
 14-output-mirroring.patch
 24-output-mirroring-manager.patch
+23-swaynag-keyboard-control.patch
 27-swaybar-font-height-freeze.patch
 25-tiling-drag-i3-modes.patch
