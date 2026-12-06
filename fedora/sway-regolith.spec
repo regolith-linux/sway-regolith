@@ -48,7 +48,6 @@ Requires:       mesa-dri-drivers
 Requires:       swaybg
 Requires:       libtrawldb
 Recommends:     polkit
-Recommends:     foot
 Recommends:     wmenu
 Suggests:       sway-wallpapers
 Suggests:       swayidle
@@ -84,5 +83,5 @@ supports trawl integration.
 %files -f sway-regolith.files
 
 %changelog
-* Thu Dec 03 2026 Joseph Moon <joemoonmeta@meta.com> - 1.11.2-2
+* Sat Dec 05 2026 Joseph Moon <joemoonmeta@meta.com> - 1.11.2-2
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
