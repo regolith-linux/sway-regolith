@@ -18,3 +18,4 @@
 18-move-direction-ppt.patch
 30-keyboard-lock-state.patch
 27-swaybar-font-height-freeze.patch
+25-tiling-drag-i3-modes.patch
