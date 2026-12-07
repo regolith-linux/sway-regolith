@@ -43,6 +43,7 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/17-sticky-keeps-focus-on-workspace-switch.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/18-move-direction-ppt.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/31-libinput-scroll-circular.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/40-floating-follow-output-resize.patch
 	touch $@
 
 build: .fedora-patched
