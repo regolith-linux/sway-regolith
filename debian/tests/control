@@ -91,3 +91,7 @@ Restrictions: allow-stderr
 Tests: primary-output
 Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
 Restrictions: allow-stderr
+
+Tests: floating-output-resize
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
