@@ -39,6 +39,7 @@ BuildRequires:  gcc
 BuildRequires:  patch
 BuildRequires:  pkgconfig(libsystemd)
 BuildRequires:  pkgconfig(trawldb-0)
+BuildRequires:  wayland-devel
 BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  scdoc
@@ -73,6 +74,9 @@ supports trawl integration.
 %set_build_flags
 %make_build -f fedora/Makefile build MESON_FLAGS="--buildtype=plain"
 
+%check
+make -f fedora/Makefile check
+
 %install
 %make_install -f fedora/Makefile PREFIX=%{_prefix} LIBDIR=%{_libdir} SYSCONFDIR=%{_sysconfdir}
 # single-binary compiled package: own everything the build installed
@@ -83,5 +87,5 @@ supports trawl integration.
 %files -f sway-regolith.files
 
 %changelog
-* Sat Dec 05 2026 Joseph Moon <joemoonmeta@meta.com> - 1.11.2-2
+* Mon Dec 07 2026 Joseph Moon <joemoonmeta@meta.com> - 1.11.2-2
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)

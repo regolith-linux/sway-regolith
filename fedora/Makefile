@@ -58,7 +58,11 @@ build: .fedora-patched
 
 .PHONY: check
 check:
-	@echo 'no upstream tests'
+	meson test -C $(BUILDDIR) --print-errorlogs
+	sh debian/tests/tiling-drag-config.sh $(BUILDDIR)/sway/sway
+	sh debian/tests/set-from-resource-fallback.sh $(BUILDDIR)/sway/sway
+	sh debian/tests/bind-none.sh $(BUILDDIR)/sway/sway
+	sh debian/tests/validate-includes.sh $(BUILDDIR)/sway/sway
 
 .PHONY: install-stage
 install-stage:
