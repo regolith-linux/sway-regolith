@@ -25,4 +25,5 @@
 27-swaybar-font-height-freeze.patch
 25-tiling-drag-i3-modes.patch
 33-swaybar-mouse-dispatch-i3bar-parity.patch
+45-click-assist.patch
 34-primary-output.patch

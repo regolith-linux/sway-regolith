@@ -84,6 +84,10 @@ Tests: swaybar-font-height
 Depends: sway-regolith, dbus, grim, python3, fonts-dejavu-core
 Restrictions: allow-stderr
 
+Tests: click-assist
+Depends: sway-regolith, dbus, python3, wev
+Restrictions: allow-stderr
+
 Tests: primary-output
 Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
 Restrictions: allow-stderr
