@@ -236,7 +236,7 @@ Last-Update: 2026-11-30
  	criteria (non-empty workspaces only) or _workspace_ command (to switch
 --- a/sway/tree/workspace.c
 +++ b/sway/tree/workspace.c
-@@ -30,17 +30,140 @@
+@@ -30,17 +30,142 @@
  	return NULL;
  }
  
@@ -346,7 +346,9 @@ Last-Update: 2026-11-30
 +	return NULL;
 +}
 +
-+static int find_output(const void *id1, const void *id2);
++static int find_output(const void *id1, const void *id2) {
++	return strcmp(id1, id2);
++}
 +
 +/**
 + * Appends the outputs assigned to the workspace's name to its output
@@ -386,7 +388,7 @@ Last-Update: 2026-11-30
  	}
  	// Otherwise try to put it on the focused output
  	struct sway_seat *seat = input_manager_current_seat();
-@@ -93,7 +216,7 @@
+@@ -93,7 +218,7 @@
  	ws->gaps_outer = config->gaps_outer;
  	ws->gaps_inner = config->gaps_inner;
  	if (name) {
@@ -395,7 +397,7 @@ Last-Update: 2026-11-30
  		if (wsc) {
  			if (wsc->gaps_outer.top != INT_MIN) {
  				ws->gaps_outer.top = wsc->gaps_outer.top;
-@@ -110,17 +233,11 @@
+@@ -110,17 +235,11 @@
  			if (wsc->gaps_inner != INT_MIN) {
  				ws->gaps_inner = wsc->gaps_inner;
  			}
@@ -415,7 +417,7 @@ Last-Update: 2026-11-30
  	// If not already added, add the output to the lowest priority
  	workspace_output_add_priority(ws, output);
  
-@@ -192,22 +309,28 @@
+@@ -192,22 +311,28 @@
  
  static bool workspace_valid_on_output(const char *output_name,
  		const char *ws_name) {
@@ -454,7 +456,7 @@ Last-Update: 2026-11-30
  }
  
  static void workspace_name_from_binding(const struct sway_binding * binding,
-@@ -263,8 +386,8 @@
+@@ -263,8 +388,8 @@
  			}
  		}
  
@@ -465,7 +467,7 @@ Last-Update: 2026-11-30
  			free(_target);
  			free(dup);
  			return;
-@@ -315,31 +438,34 @@
+@@ -315,31 +440,34 @@
  	for (int i = 0; i < config->workspace_configs->length; ++i) {
  		// Unlike with bindings, this does not guarantee order
  		const struct workspace_config *wsc = config->workspace_configs->items[i];
@@ -516,7 +518,7 @@ Last-Update: 2026-11-30
  	return strdup(name);
  }
  
-@@ -634,6 +760,9 @@
+@@ -634,6 +762,9 @@
  	if (old_index < 0) {
  		return;
  	}
@@ -526,7 +528,7 @@ Last-Update: 2026-11-30
  
  	int new_index = workspace_output_get_priority(ws, output);
  	if (new_index < 0) {
-@@ -656,6 +785,21 @@
+@@ -656,6 +787,21 @@
  	}
  }
  
