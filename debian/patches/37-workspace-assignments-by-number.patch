@@ -35,7 +35,7 @@ Last-Update: 2026-11-30
 ---
 --- a/include/sway/tree/workspace.h
 +++ b/include/sway/tree/workspace.h
-@@ -48,6 +48,9 @@ struct sway_workspace {
+@@ -48,6 +48,9 @@
  	list_t *floating;           // struct sway_container
  	list_t *tiling;             // struct sway_container
  	list_t *output_priority;
@@ -45,7 +45,7 @@ Last-Update: 2026-11-30
  	bool urgent;
  
  	struct sway_workspace_state current;
-@@ -55,6 +58,14 @@ struct sway_workspace {
+@@ -55,6 +58,14 @@
  
  struct workspace_config *workspace_find_config(const char *ws_name);
  
@@ -60,7 +60,7 @@ Last-Update: 2026-11-30
  struct sway_output *workspace_get_initial_output(const char *name);
  
  struct sway_workspace *workspace_create(struct sway_output *output,
-@@ -89,12 +100,25 @@ bool workspace_is_visible(struct sway_wo
+@@ -89,12 +100,25 @@
  
  bool workspace_is_empty(struct sway_workspace *ws);
  
@@ -100,7 +100,7 @@ Last-Update: 2026-11-30
  #include "sway/tree/container.h"
  #include "sway/tree/workspace.h"
  #include "sway/tree/root.h"
-@@ -16,6 +18,77 @@ static const char expected_syntax[] =
+@@ -16,6 +18,77 @@
  	"Expected 'rename workspace <old_name> to <new_name>' or "
  	"'rename workspace to <new_name>'";
  
@@ -178,7 +178,7 @@ Last-Update: 2026-11-30
  struct cmd_results *cmd_rename(int argc, char **argv) {
  	struct cmd_results *error = NULL;
  	if ((error = checkarg(argc, "rename", EXPECTED_AT_LEAST, 3))) {
-@@ -98,5 +171,14 @@ struct cmd_results *cmd_rename(int argc,
+@@ -98,5 +171,14 @@
  	output_sort_workspaces(workspace->output);
  	ipc_event_workspace(NULL, workspace, "rename");
  
@@ -195,7 +195,7 @@ Last-Update: 2026-11-30
  }
 --- a/sway/sway.5.scd
 +++ b/sway/sway.5.scd
-@@ -301,7 +301,9 @@ set|plus|minus|toggle <amount>
+@@ -316,7 +316,9 @@
  	otherwise according to the priority stated in *sway*(1).
  
  *rename* workspace [<old_name>] to <new_name>
@@ -206,7 +206,7 @@ Last-Update: 2026-11-30
  
  *resize* shrink|grow width|height [<amount> [px|ppt]]
  	Resizes the currently focused container by _amount_, specified in pixels or
-@@ -962,6 +964,12 @@ The default colors are:
+@@ -998,6 +1000,12 @@
  	Specifies that workspace _name_ should have the given gaps settings when it
  	is created.
  
@@ -219,9 +219,9 @@ Last-Update: 2026-11-30
  	This command does not affect existing workspaces. To alter the gaps of an
  	existing workspace, use the _gaps_ command.
  
-@@ -972,6 +980,14 @@ The default colors are:
- 	is higher on the list becomes available, the workspace will be moved to the
- 	higher priority output.
+@@ -1009,6 +1017,14 @@
+ 	higher priority output. _primary_ and _nonprimary_ can be listed as well
+ 	(see *primary* in *sway-output*(5)).
  
 +	If _name_ consists of digits only, the outputs are also used for every
 +	workspace whose name starts with the same number (e.g. _workspace 3_
@@ -236,7 +236,7 @@ Last-Update: 2026-11-30
  	criteria (non-empty workspaces only) or _workspace_ command (to switch
 --- a/sway/tree/workspace.c
 +++ b/sway/tree/workspace.c
-@@ -30,17 +30,140 @@ struct workspace_config *workspace_find_
+@@ -30,17 +30,140 @@
  	return NULL;
  }
  
@@ -386,7 +386,7 @@ Last-Update: 2026-11-30
  	}
  	// Otherwise try to put it on the focused output
  	struct sway_seat *seat = input_manager_current_seat();
-@@ -93,7 +216,7 @@ struct sway_workspace *workspace_create(
+@@ -93,7 +216,7 @@
  	ws->gaps_outer = config->gaps_outer;
  	ws->gaps_inner = config->gaps_inner;
  	if (name) {
@@ -395,7 +395,7 @@ Last-Update: 2026-11-30
  		if (wsc) {
  			if (wsc->gaps_outer.top != INT_MIN) {
  				ws->gaps_outer.top = wsc->gaps_outer.top;
-@@ -110,17 +233,11 @@ struct sway_workspace *workspace_create(
+@@ -110,17 +233,11 @@
  			if (wsc->gaps_inner != INT_MIN) {
  				ws->gaps_inner = wsc->gaps_inner;
  			}
@@ -415,7 +415,7 @@ Last-Update: 2026-11-30
  	// If not already added, add the output to the lowest priority
  	workspace_output_add_priority(ws, output);
  
-@@ -192,22 +309,28 @@ void workspace_consider_destroy(struct s
+@@ -192,22 +309,28 @@
  
  static bool workspace_valid_on_output(const char *output_name,
  		const char *ws_name) {
@@ -454,7 +454,7 @@ Last-Update: 2026-11-30
  }
  
  static void workspace_name_from_binding(const struct sway_binding * binding,
-@@ -263,8 +386,8 @@ static void workspace_name_from_binding(
+@@ -263,8 +386,8 @@
  			}
  		}
  
@@ -465,7 +465,7 @@ Last-Update: 2026-11-30
  			free(_target);
  			free(dup);
  			return;
-@@ -315,31 +438,34 @@ char *workspace_next_name(const char *ou
+@@ -315,31 +438,34 @@
  	for (int i = 0; i < config->workspace_configs->length; ++i) {
  		// Unlike with bindings, this does not guarantee order
  		const struct workspace_config *wsc = config->workspace_configs->items[i];
@@ -516,7 +516,7 @@ Last-Update: 2026-11-30
  	return strdup(name);
  }
  
-@@ -636,6 +762,9 @@ void workspace_output_raise_priority(str
+@@ -634,6 +760,9 @@
  	if (old_index < 0) {
  		return;
  	}
@@ -526,7 +526,7 @@ Last-Update: 2026-11-30
  
  	int new_index = workspace_output_get_priority(ws, output);
  	if (new_index < 0) {
-@@ -658,6 +787,21 @@ void workspace_output_add_priority(struc
+@@ -656,6 +785,21 @@
  	}
  }
  
