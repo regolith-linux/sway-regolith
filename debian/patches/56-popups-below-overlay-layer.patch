@@ -1,0 +1,702 @@
+Description: Keep window popups below overlay layer surfaces
+ All xdg popups were drawn in one tree above the overlay layer. A menu,
+ popover or dropdown that was open when the launcher or a full-screen
+ prompt came up covered part of it, and clicks on the covered part went
+ to the menu. A menu opened while the launcher was shown covered it too.
+ Menus of X11 programs already stayed below the overlay layer.
+ .
+ Popups now go into two trees around the overlay layer:
+ .
+  - popups of windows and of background, bottom and top layer surfaces
+    go below the overlay surfaces of their output, and stay above
+    everything they covered before (windows, fullscreen windows, X11
+    menus, bars and panels);
+  - popups of overlay surfaces go above all overlay surfaces, so the
+    launcher's own dropdowns still show.
+ .
+ The first tree also holds each output's overlay layer, so an output's
+ overlay surfaces only cover the popups shown on that output, even where
+ outputs overlap. Within a tree, popups stack in the order their
+ surfaces mapped, across windows and layer surfaces, and a nested popup
+ stays above its parent.
+ .
+ A layer surface that changes layer takes its open popups along. Input
+ method popups (candidate lists) join the tree of the surface holding
+ text input focus, and move along when the focus changes or the focused
+ layer surface changes layer.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Forwarded: no, carried in the Regolith package for now
+Applied-Upstream: no
+Last-Update: 2026-12-08
+---
+--- a/include/sway/input/text_input.h
++++ b/include/sway/input/text_input.h
+@@ -66,6 +66,11 @@ void sway_input_method_relay_finish(struct sway_input_method_relay *relay);
+ void sway_input_method_relay_set_focus(struct sway_input_method_relay *relay,
+ 	struct wlr_surface *surface);
+ 
++// Moves the input method popups along when the surface they are for, holding
++// text input focus, is restacked, e.g. a layer surface changing layer.
++void sway_input_method_relay_restack_popups(struct sway_input_method_relay *relay,
++	struct wlr_surface *surface);
++
+ struct sway_text_input *sway_text_input_create(
+ 	struct sway_input_method_relay *relay,
+ 	struct wlr_text_input_v3 *text_input);
+--- a/include/sway/layers.h
++++ b/include/sway/layers.h
+@@ -14,9 +14,10 @@ struct sway_layer_surface {
+ 	struct wl_listener new_popup;
+ 
+ 	bool mapped;
++	// the layer the surface is currently stacked in
++	enum zwlr_layer_shell_v1_layer layer;
+ 
+-	struct wlr_scene_tree *popups;
+-	struct sway_popup_desc desc;
++	struct wl_list popups; // sway_layer_popup::link
+ 
+ 	struct sway_output *output;
+ 	struct wlr_scene_layer_surface_v1 *scene;
+@@ -29,9 +30,16 @@ struct sway_layer_popup {
+ 	struct wlr_scene_tree *scene;
+ 	struct sway_layer_surface *toplevel;
+ 
++	// Only set for popups whose parent is the layer surface itself: the tree
++	// holding the popup and its children in the popup layer
++	struct wlr_scene_tree *tree;
++	struct sway_popup_desc desc;
++	struct wl_list link; // sway_layer_surface::popups
++
+ 	struct wl_listener destroy;
+ 	struct wl_listener new_popup;
+ 	struct wl_listener commit;
++	struct wl_listener map;
+ };
+ 
+ struct sway_output;
+@@ -39,6 +47,11 @@ struct sway_output;
+ struct wlr_layer_surface_v1 *toplevel_layer_surface_from_surface(
+ 		struct wlr_surface *surface);
+ 
++/**
++ * Returns the scene tree popups of a layer surface on the given layer go into.
++ */
++struct wlr_scene_tree *layer_get_popup_scene(enum zwlr_layer_shell_v1_layer layer);
++
+ void arrange_layers(struct sway_output *output);
+ 
+ #endif
+--- a/include/sway/tree/root.h
++++ b/include/sway/tree/root.h
+@@ -48,8 +48,12 @@ struct sway_root {
+ #if WLR_HAS_XWAYLAND
+ 		struct wlr_scene_tree *unmanaged;
+ #endif
+-		struct wlr_scene_tree *shell_overlay;
++		// popups of views and of background, bottom and top layer surfaces,
++		// along with each output's overlay layer tree, see
++		// root_stack_popup_layer
+ 		struct wlr_scene_tree *popup;
++		// popups of overlay layer surfaces
++		struct wlr_scene_tree *overlay_popup;
+ 		struct wlr_scene_tree *seat;
+ 		struct wlr_scene_tree *session_lock;
+ 	} layers;
+@@ -69,6 +73,9 @@ struct sway_root {
+ 
+ 	struct sway_container *fullscreen_global;
+ 
++	// serial given to the most recently mapped popup
++	uint64_t popup_map_serial;
++
+ 	struct {
+ 		struct wl_signal new_node;
+ 	} events;
+@@ -78,6 +85,23 @@ struct sway_root *root_create(struct wl_display *display);
+ 
+ void root_destroy(struct sway_root *root);
+ 
++/**
++ * Moves a popup's scene node into one of the popup layers, stacked by when the
++ * popup mapped: above the popups that mapped before it and below those that
++ * mapped after it.
++ */
++void root_stack_popup(struct wlr_scene_tree *popup_layer,
++	struct wlr_scene_node *node, uint64_t map_serial);
++
++/**
++ * Restacks the layer holding the popups of views and of background, bottom
++ * and top layer surfaces, and the overlay layer tree of each output: the
++ * popups shown on an output with overlay surfaces go right below that
++ * output's overlay tree, and above those of other outputs, even where outputs
++ * overlap. The popups of an output keep the order they mapped in.
++ */
++void root_stack_popup_layer(void);
++
+ /**
+  * Move a container to the scratchpad.
+  * If a workspace is passed, the container is assumed to have been in
+--- a/include/sway/tree/view.h
++++ b/include/sway/tree/view.h
+@@ -204,6 +204,8 @@ struct sway_xwayland_unmanaged {
+ struct sway_popup_desc {
+ 	struct wlr_scene_node *relative;
+ 	struct sway_view *view;
++	// when the popup last mapped, see root_stack_popup; 0 if it never did
++	uint64_t map_serial;
+ };
+ 
+ struct sway_xdg_popup {
+@@ -216,6 +218,7 @@ struct sway_xdg_popup {
+ 	struct sway_popup_desc desc;
+ 
+ 	struct wl_listener surface_commit;
++	struct wl_listener surface_map;
+ 	struct wl_listener new_popup;
+ 	struct wl_listener reposition;
+ 	struct wl_listener destroy;
+--- a/sway/desktop/layer_shell.c
++++ b/sway/desktop/layer_shell.c
+@@ -98,6 +98,7 @@ void arrange_layers(struct sway_output *output) {
+ 		arrange_output(output);
+ 	} else {
+ 		arrange_popups(root->layers.popup);
++		arrange_popups(root->layers.overlay_popup);
+ 	}
+ 
+ 	// Find topmost keyboard interactive layer, if such a layer exists
+@@ -155,6 +156,15 @@ static struct wlr_scene_tree *sway_layer_get_scene(struct sway_output *output,
+ 	return NULL;
+ }
+ 
++struct wlr_scene_tree *layer_get_popup_scene(enum zwlr_layer_shell_v1_layer layer) {
++	// Popups of overlay surfaces go above all overlay surfaces, everything
++	// else's popups below them.
++	if (layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY) {
++		return root->layers.overlay_popup;
++	}
++	return root->layers.popup;
++}
++
+ static struct sway_layer_surface *sway_layer_surface_create(
+ 		struct wlr_scene_layer_surface_v1 *scene) {
+ 	struct sway_layer_surface *surface = calloc(1, sizeof(*surface));
+@@ -163,27 +173,10 @@ static struct sway_layer_surface *sway_layer_surface_create(
+ 		return NULL;
+ 	}
+ 
+-	struct wlr_scene_tree *popups = wlr_scene_tree_create(root->layers.popup);
+-	if (!popups) {
+-		sway_log(SWAY_ERROR, "Could not allocate a scene_layer popup node");
+-		free(surface);
+-		return NULL;
+-	}
+-
+-	surface->desc.relative = &scene->tree->node;
+-
+-	if (!scene_descriptor_assign(&popups->node,
+-			SWAY_SCENE_DESC_POPUP, &surface->desc)) {
+-		sway_log(SWAY_ERROR, "Failed to allocate a popup scene descriptor");
+-		wlr_scene_node_destroy(&popups->node);
+-		free(surface);
+-		return NULL;
+-	}
+-
+ 	surface->tree = scene->tree;
+ 	surface->scene = scene;
+ 	surface->layer_surface = scene->layer_surface;
+-	surface->popups = popups;
++	wl_list_init(&surface->popups);
+ 	surface->layer_surface->data = surface;
+ 
+ 	return surface;
+@@ -250,7 +243,12 @@ static void handle_node_destroy(struct wl_listener *listener, void *data) {
+ 		transaction_commit_dirty();
+ 	}
+ 
+-	wlr_scene_node_destroy(&layer->popups->node);
++	// Popups normally go away with their layer surface before its scene node
++	// does. Don't leave any behind in the popup layer if they didn't.
++	struct sway_layer_popup *popup, *tmp;
++	wl_list_for_each_safe(popup, tmp, &layer->popups, link) {
++		wlr_xdg_popup_destroy(popup->wlr_popup);
++	}
+ 
+ 	wl_list_remove(&layer->map.link);
+ 	wl_list_remove(&layer->unmap.link);
+@@ -270,11 +268,23 @@ static void handle_surface_commit(struct wl_listener *listener, void *data) {
+ 
+ 	struct wlr_layer_surface_v1 *layer_surface = surface->layer_surface;
+ 	uint32_t committed = layer_surface->current.committed;
++	bool layer_changed = false;
+ 	if (layer_surface->initialized && committed & WLR_LAYER_SURFACE_V1_STATE_LAYER) {
+ 		enum zwlr_layer_shell_v1_layer layer_type = layer_surface->current.layer;
+ 		struct wlr_scene_tree *output_layer = sway_layer_get_scene(
+ 			surface->output, layer_type);
+ 		wlr_scene_node_reparent(&surface->scene->tree->node, output_layer);
++
++		// take the open popups along to the new layer's popup tree, keeping
++		// the order they mapped in
++		surface->layer = layer_type;
++		struct wlr_scene_tree *popup_layer = layer_get_popup_scene(layer_type);
++		struct sway_layer_popup *popup;
++		wl_list_for_each(popup, &surface->popups, link) {
++			root_stack_popup(popup_layer, &popup->tree->node,
++				popup->desc.map_serial);
++		}
++		layer_changed = true;
+ 	}
+ 
+ 	if (layer_surface->initial_commit || committed || layer_surface->surface->mapped != surface->mapped) {
+@@ -282,6 +292,16 @@ static void handle_surface_commit(struct wl_listener *listener, void *data) {
+ 		arrange_layers(surface->output);
+ 		transaction_commit_dirty();
+ 	}
++
++	if (layer_changed) {
++		// the input method popups go along too if the surface has text input
++		// focus
++		struct sway_seat *seat;
++		wl_list_for_each(seat, &server.input->seats, link) {
++			sway_input_method_relay_restack_popups(&seat->im_relay,
++				layer_surface->surface);
++		}
++	}
+ }
+ 
+ static void handle_map(struct wl_listener *listener, void *data) {
+@@ -329,6 +349,11 @@ static void popup_handle_destroy(struct wl_listener *listener, void *data) {
+ 	wl_list_remove(&popup->destroy.link);
+ 	wl_list_remove(&popup->new_popup.link);
+ 	wl_list_remove(&popup->commit.link);
++	wl_list_remove(&popup->map.link);
++	wl_list_remove(&popup->link);
++	if (popup->tree) {
++		wlr_scene_node_destroy(&popup->tree->node);
++	}
+ 	free(popup);
+ }
+ 
+@@ -364,6 +389,19 @@ static void popup_handle_commit(struct wl_listener *listener, void *data) {
+ 	}
+ }
+ 
++static void popup_handle_map(struct wl_listener *listener, void *data) {
++	struct sway_layer_popup *popup = wl_container_of(listener, popup, map);
++	// a popup that maps covers the popups mapped before it, wherever they
++	// were created
++	if (popup->tree) {
++		popup->desc.map_serial = ++root->popup_map_serial;
++		wlr_scene_node_raise_to_top(&popup->tree->node);
++	} else {
++		wlr_scene_node_raise_to_top(&popup->scene->node);
++	}
++	root_stack_popup_layer();
++}
++
+ static void popup_handle_new_popup(struct wl_listener *listener, void *data);
+ 
+ static struct sway_layer_popup *create_popup(struct wlr_xdg_popup *wlr_popup,
+@@ -375,20 +413,55 @@ static struct sway_layer_popup *create_popup(struct wlr_xdg_popup *wlr_popup,
+ 
+ 	popup->toplevel = toplevel;
+ 	popup->wlr_popup = wlr_popup;
++	wl_list_init(&popup->link);
++
++	if (!parent) {
++		// A popup of the layer surface itself gets its own tree in the popup
++		// layer matching the layer surface's layer. Its children go inside.
++		popup->tree = wlr_scene_tree_create(layer_get_popup_scene(toplevel->layer));
++		if (!popup->tree) {
++			free(popup);
++			return NULL;
++		}
++
++		popup->desc.relative = &toplevel->scene->tree->node;
++		if (!scene_descriptor_assign(&popup->tree->node,
++				SWAY_SCENE_DESC_POPUP, &popup->desc)) {
++			sway_log(SWAY_ERROR, "Failed to allocate a popup scene descriptor");
++			wlr_scene_node_destroy(&popup->tree->node);
++			free(popup);
++			return NULL;
++		}
++		parent = popup->tree;
++	}
++
+ 	popup->scene = wlr_scene_xdg_surface_create(parent,
+ 		wlr_popup->base);
+ 
+ 	if (!popup->scene) {
++		if (popup->tree) {
++			wlr_scene_node_destroy(&popup->tree->node);
++		}
+ 		free(popup);
+ 		return NULL;
+ 	}
+ 
+ 	popup->destroy.notify = popup_handle_destroy;
+-	wl_signal_add(&wlr_popup->base->events.destroy, &popup->destroy);
++	wl_signal_add(&wlr_popup->events.destroy, &popup->destroy);
+ 	popup->new_popup.notify = popup_handle_new_popup;
+ 	wl_signal_add(&wlr_popup->base->events.new_popup, &popup->new_popup);
+ 	popup->commit.notify = popup_handle_commit;
+ 	wl_signal_add(&wlr_popup->base->surface->events.commit, &popup->commit);
++	popup->map.notify = popup_handle_map;
++	wl_signal_add(&wlr_popup->base->surface->events.map, &popup->map);
++
++	if (popup->tree) {
++		wl_list_insert(&toplevel->popups, &popup->link);
++
++		int lx, ly;
++		wlr_scene_node_coords(popup->desc.relative, &lx, &ly);
++		wlr_scene_node_set_position(&popup->tree->node, lx, ly);
++	}
+ 
+ 	return popup;
+ }
+@@ -404,7 +477,7 @@ static void handle_new_popup(struct wl_listener *listener, void *data) {
+ 	struct sway_layer_surface *sway_layer_surface =
+ 		wl_container_of(listener, sway_layer_surface, new_popup);
+ 	struct wlr_xdg_popup *wlr_popup = data;
+-	create_popup(wlr_popup, sway_layer_surface, sway_layer_surface->popups);
++	create_popup(wlr_popup, sway_layer_surface, NULL);
+ }
+ 
+ void handle_layer_shell_surface(struct wl_listener *listener, void *data) {
+@@ -475,6 +548,7 @@ void handle_layer_shell_surface(struct wl_listener *listener, void *data) {
+ 	}
+ 
+ 	surface->output = output;
++	surface->layer = layer_type;
+ 
+ 	// now that the surface's output is known, we can advertise its scale
+ 	wlr_fractional_scale_v1_notify_scale(surface->layer_surface->surface,
+--- a/sway/desktop/output.c
++++ b/sway/desktop/output.c
+@@ -280,6 +280,10 @@ static int output_repaint_timer_handler(void *data) {
+ 		return 0;
+ 	}
+ 
++	// popups may have been shown or hidden since the last frame, restack them
++	// with the overlay surfaces of each output
++	root_stack_popup_layer();
++
+ 	output_configure_scene(output, &root->root_scene->tree.node, 1.0f);
+ 
+ 	struct wlr_scene_output_state_options opts = {
+--- a/sway/desktop/transaction.c
++++ b/sway/desktop/transaction.c
+@@ -691,7 +691,7 @@ static void arrange_root(struct sway_root *root) {
+ 			wlr_scene_node_reparent(&output->layers.shell_bottom->node, root->layers.shell_bottom);
+ 			wlr_scene_node_reparent(&output->layers.tiling->node, root->layers.tiling);
+ 			wlr_scene_node_reparent(&output->layers.shell_top->node, root->layers.shell_top);
+-			wlr_scene_node_reparent(&output->layers.shell_overlay->node, root->layers.shell_overlay);
++			wlr_scene_node_reparent(&output->layers.shell_overlay->node, root->layers.popup);
+ 			wlr_scene_node_reparent(&output->layers.fullscreen->node, root->layers.fullscreen);
+ 			wlr_scene_node_reparent(&output->layers.session_lock->node, root->layers.session_lock);
+ 
+@@ -708,6 +708,8 @@ static void arrange_root(struct sway_root *root) {
+ 	}
+ 
+ 	arrange_popups(root->layers.popup);
++	arrange_popups(root->layers.overlay_popup);
++	root_stack_popup_layer();
+ }
+ 
+ /**
+--- a/sway/desktop/xdg_shell.c
++++ b/sway/desktop/xdg_shell.c
+@@ -35,6 +35,7 @@ static void popup_handle_destroy(struct wl_listener *listener, void *data) {
+ 	wl_list_remove(&popup->new_popup.link);
+ 	wl_list_remove(&popup->destroy.link);
+ 	wl_list_remove(&popup->surface_commit.link);
++	wl_list_remove(&popup->surface_map.link);
+ 	wl_list_remove(&popup->reposition.link);
+ 	wlr_scene_node_destroy(&popup->scene_tree->node);
+ 	free(popup);
+@@ -71,6 +72,15 @@ static void popup_handle_surface_commit(struct wl_listener *listener, void *data
+ 	}
+ }
+ 
++static void popup_handle_surface_map(struct wl_listener *listener, void *data) {
++	struct sway_xdg_popup *popup = wl_container_of(listener, popup, surface_map);
++	// a popup that maps covers the popups mapped before it, wherever they
++	// were created
++	popup->desc.map_serial = ++root->popup_map_serial;
++	wlr_scene_node_raise_to_top(&popup->scene_tree->node);
++	root_stack_popup_layer();
++}
++
+ static void popup_handle_reposition(struct wl_listener *listener, void *data) {
+ 	struct sway_xdg_popup *popup = wl_container_of(listener, popup, reposition);
+ 	popup_unconstrain(popup);
+@@ -120,6 +130,8 @@ static struct sway_xdg_popup *popup_create(struct wlr_xdg_popup *wlr_popup,
+ 
+ 	wl_signal_add(&xdg_surface->surface->events.commit, &popup->surface_commit);
+ 	popup->surface_commit.notify = popup_handle_surface_commit;
++	wl_signal_add(&xdg_surface->surface->events.map, &popup->surface_map);
++	popup->surface_map.notify = popup_handle_surface_map;
+ 	wl_signal_add(&xdg_surface->events.new_popup, &popup->new_popup);
+ 	popup->new_popup.notify = popup_handle_new_popup;
+ 	wl_signal_add(&wlr_popup->events.reposition, &popup->reposition);
+--- a/sway/input/text_input.c
++++ b/sway/input/text_input.c
+@@ -390,6 +390,8 @@ static void input_popup_set_focus(struct sway_input_popup *popup,
+ 		wlr_session_lock_surface_v1_try_from_wlr_surface(surface);
+ 
+ 	struct wlr_scene_tree *relative_parent;
++	// The popup stacks with the popups of the surface it is for
++	struct wlr_scene_tree *popup_layer = root->layers.popup;
+ 	if (layer_surface) {
+ 		wl_signal_add(&layer_surface->surface->events.unmap,
+ 			&popup->focused_surface_unmap);
+@@ -400,6 +402,7 @@ static void input_popup_set_focus(struct sway_input_popup *popup,
+ 		}
+ 
+ 		relative_parent = layer->scene->tree;
++		popup_layer = layer_get_popup_scene(layer->layer);
+ 		popup->desc.view = NULL;
+ 
+ 		// we don't need to add an event here to NULL out this field because
+@@ -446,6 +449,8 @@ static void input_popup_set_focus(struct sway_input_popup *popup,
+ 		return;
+ 	}
+ 
++	root_stack_popup(popup_layer, &popup->scene_tree->node,
++		popup->desc.map_serial);
+ 	constrain_popup(popup);
+ 	wlr_scene_node_set_enabled(&popup->scene_tree->node, true);
+ }
+@@ -467,12 +472,19 @@ static void handle_im_popup_destroy(struct wl_listener *listener, void *data) {
+ static void handle_im_popup_surface_map(struct wl_listener *listener, void *data) {
+ 	struct sway_input_popup *popup =
+ 		wl_container_of(listener, popup, popup_surface_map);
++	popup->desc.map_serial = ++root->popup_map_serial;
+ 	struct sway_text_input *text_input = relay_get_focused_text_input(popup->relay);
+ 	if (text_input != NULL) {
+ 		input_popup_set_focus(popup, text_input->input->focused_surface);
+ 	} else {
+ 		input_popup_set_focus(popup, NULL);
+ 	}
++
++	// a popup that maps covers the popups mapped before it
++	if (popup->scene_tree) {
++		wlr_scene_node_raise_to_top(&popup->scene_tree->node);
++	}
++	root_stack_popup_layer();
+ }
+ 
+ static void handle_im_popup_surface_unmap(struct wl_listener *listener, void *data) {
+@@ -652,6 +664,21 @@ void sway_input_method_relay_finish(struct sway_input_method_relay *relay) {
+ 	sway_input_method_relay_finish_input_method(relay);
+ }
+ 
++void sway_input_method_relay_restack_popups(struct sway_input_method_relay *relay,
++		struct wlr_surface *surface) {
++	struct sway_text_input *text_input = relay_get_focused_text_input(relay);
++	if (text_input == NULL || text_input->input->focused_surface != surface) {
++		return;
++	}
++
++	struct sway_input_popup *popup;
++	wl_list_for_each(popup, &relay->input_popups, link) {
++		if (popup->popup_surface->surface->mapped) {
++			input_popup_set_focus(popup, surface);
++		}
++	}
++}
++
+ void sway_input_method_relay_set_focus(struct sway_input_method_relay *relay,
+ 		struct wlr_surface *surface) {
+ 	struct sway_text_input *text_input;
+--- a/sway/tree/root.c
++++ b/sway/tree/root.c
+@@ -7,6 +7,7 @@
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/seat.h"
+ #include "sway/ipc-server.h"
++#include "sway/layers.h"
+ #include "sway/output.h"
+ #include "sway/scene_descriptor.h"
+ #include "sway/tree/arrange.h"
+@@ -50,8 +51,8 @@ struct sway_root *root_create(struct wl_display *wl_display) {
+ #if WLR_HAS_XWAYLAND
+ 	root->layers.unmanaged = alloc_scene_tree(root->layer_tree, &failed);
+ #endif
+-	root->layers.shell_overlay = alloc_scene_tree(root->layer_tree, &failed);
+ 	root->layers.popup = alloc_scene_tree(root->layer_tree, &failed);
++	root->layers.overlay_popup = alloc_scene_tree(root->layer_tree, &failed);
+ 	root->layers.seat = alloc_scene_tree(root->layer_tree, &failed);
+ 	root->layers.session_lock = alloc_scene_tree(root->layer_tree, &failed);
+ 
+@@ -86,6 +87,169 @@ void root_destroy(struct sway_root *root) {
+ 	free(root);
+ }
+ 
++void root_stack_popup(struct wlr_scene_tree *popup_layer,
++		struct wlr_scene_node *node, uint64_t map_serial) {
++	wlr_scene_node_reparent(node, popup_layer);
++
++	// Go right above the topmost popup that mapped before this one. Popups
++	// that never mapped aren't shown and don't count.
++	struct wlr_scene_node *sibling;
++	wl_list_for_each_reverse(sibling, &popup_layer->children, link) {
++		if (sibling == node) {
++			continue;
++		}
++		struct sway_popup_desc *desc =
++			scene_descriptor_try_get(sibling, SWAY_SCENE_DESC_POPUP);
++		if (desc && desc->map_serial && desc->map_serial <= map_serial) {
++			wlr_scene_node_place_above(node, sibling);
++			return;
++		}
++	}
++	wlr_scene_node_lower_to_bottom(node);
++}
++
++/**
++ * Returns the output a popup in the popup layer is shown on: the one of the
++ * view or layer surface it belongs to.
++ */
++static struct sway_output *popup_get_output(struct sway_popup_desc *desc) {
++	if (desc->view) {
++		struct sway_container *con = desc->view->container;
++		struct sway_workspace *ws = con ? con->current.workspace : NULL;
++		return ws ? ws->current.output : NULL;
++	}
++
++	// Popups of layer surfaces, and input method popups for them, are
++	// positioned relative to the layer surface's tree or a tree inside it
++	for (struct wlr_scene_node *node = desc->relative; node;
++			node = node->parent ? &node->parent->node : NULL) {
++		struct sway_layer_surface *layer =
++			scene_descriptor_try_get(node, SWAY_SCENE_DESC_LAYER_SHELL);
++		if (layer) {
++			return layer->output;
++		}
++	}
++	return NULL;
++}
++
++static void find_buffer_iterator(struct wlr_scene_buffer *buffer,
++		int sx, int sy, void *data) {
++	bool *found = data;
++	*found = true;
++}
++
++static bool node_is_shown(struct wlr_scene_node *node) {
++	bool shown = false;
++	wlr_scene_node_for_each_buffer(node, find_buffer_iterator, &shown);
++	return shown;
++}
++
++static bool node_is_above(struct wlr_scene_node *node,
++		struct wlr_scene_node *sibling) {
++	for (struct wl_list *link = sibling->link.next;
++			link != &sibling->parent->children; link = link->next) {
++		if (link == &node->link) {
++			return true;
++		}
++	}
++	return false;
++}
++
++struct popup_layer_entry {
++	struct wlr_scene_node *node;
++	int rank;
++	uint64_t order;
++};
++
++void root_stack_popup_layer(void) {
++	struct wlr_scene_tree *layer = root->layers.popup;
++	int n_outputs = root->outputs->length;
++	int n_children = wl_list_length(&layer->children);
++	if (n_children == 0) {
++		return;
++	}
++
++	struct popup_layer_entry *entries = calloc(n_children, sizeof(*entries));
++	bool *has_overlay = calloc(n_outputs + 1, sizeof(*has_overlay));
++	bool *has_popup = calloc(n_outputs + 1, sizeof(*has_popup));
++	if (!entries || !has_overlay || !has_popup) {
++		goto out;
++	}
++
++	for (int i = 0; i < n_outputs; i++) {
++		struct sway_output *output = root->outputs->items[i];
++		has_overlay[i] = output->layers.shell_overlay->node.parent == layer &&
++			node_is_shown(&output->layers.shell_overlay->node);
++	}
++
++	// Popups that never mapped aren't shown, where they are doesn't matter
++	int n_entries = 0;
++	struct wlr_scene_node *node;
++	wl_list_for_each(node, &layer->children, link) {
++		struct sway_popup_desc *desc =
++			scene_descriptor_try_get(node, SWAY_SCENE_DESC_POPUP);
++		if (!desc || !desc->map_serial) {
++			continue;
++		}
++		int i = list_find(root->outputs, popup_get_output(desc));
++		if (i >= 0 && node_is_shown(node)) {
++			has_popup[i] = true;
++		}
++
++		struct popup_layer_entry *entry = &entries[n_entries++];
++		entry->node = node;
++		entry->order = desc->map_serial;
++		if (i < 0) {
++			// not on any output: keep it out of the way, below everything
++			entry->rank = 0;
++		} else if (has_overlay[i]) {
++			// right below the output's overlay surfaces
++			entry->rank = 2 + i;
++		} else {
++			// nothing to go below, so above the overlay surfaces of others
++			entry->rank = 2 + n_outputs;
++		}
++	}
++
++	// An output's overlay tree goes right above the popups shown on it, or
++	// below the popups of all outputs if it has none
++	for (int i = 0; i < n_outputs; i++) {
++		if (!has_overlay[i]) {
++			continue;
++		}
++		struct sway_output *output = root->outputs->items[i];
++		struct popup_layer_entry *entry = &entries[n_entries++];
++		entry->node = &output->layers.shell_overlay->node;
++		entry->rank = has_popup[i] ? 2 + i : 1;
++		entry->order = has_popup[i] ? UINT64_MAX : (uint64_t)i;
++	}
++
++	// Sort by rank, then by the order popups mapped in. The lists are short
++	// and usually sorted already.
++	for (int i = 1; i < n_entries; i++) {
++		struct popup_layer_entry entry = entries[i];
++		int j = i;
++		for (; j > 0 && (entries[j - 1].rank > entry.rank ||
++				(entries[j - 1].rank == entry.rank &&
++				entries[j - 1].order > entry.order)); j--) {
++			entries[j] = entries[j - 1];
++		}
++		entries[j] = entry;
++	}
++
++	// Only move the nodes that are out of order, moves damage the outputs
++	for (int i = 1; i < n_entries; i++) {
++		if (!node_is_above(entries[i].node, entries[i - 1].node)) {
++			wlr_scene_node_place_above(entries[i].node, entries[i - 1].node);
++		}
++	}
++
++out:
++	free(entries);
++	free(has_overlay);
++	free(has_popup);
++}
++
+ static void set_container_transform(struct sway_workspace *ws,
+ 			struct sway_container *con) {
+ 	struct sway_output *output = ws->output;
