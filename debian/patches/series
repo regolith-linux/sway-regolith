@@ -21,6 +21,12 @@
 30-keyboard-lock-state.patch
 14-output-mirroring.patch
 24-output-mirroring-manager.patch
+23-swaynag-keyboard-control.patch
 27-swaybar-font-height-freeze.patch
 25-tiling-drag-i3-modes.patch
+33-swaybar-mouse-dispatch-i3bar-parity.patch
+45-click-assist.patch
+34-primary-output.patch
+40-floating-follow-output-resize.patch
+37-workspace-assignments-by-number.patch
 31-libinput-scroll-circular.patch
