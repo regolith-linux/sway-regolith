@@ -131,3 +131,7 @@ Restrictions: allow-stderr
 Tests: new-window-placement
 Depends: sway-regolith, dbus, foot, fonts-dejavu-core, xwayland, python3, python3-xlib
 Restrictions: allow-stderr
+
+Tests: popups-below-overlay
+Depends: sway-regolith, dbus, grim, python3
+Restrictions: allow-stderr
