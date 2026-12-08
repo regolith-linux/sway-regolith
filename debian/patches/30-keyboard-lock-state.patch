@@ -18,8 +18,8 @@ Description: Num Lock and Caps Lock as in i3 (bindings, IPC state, run time)
  .
  The three upstream commits, squashed. On top of 07-keyboard-accessibility,
  the lock fields follow its accessibility fields in get_inputs and the man
- page; mouse keys still take the keypad keys before bindings whatever the
- Num Lock state.
+ page. Mouse keys (a seat setting, 45-click-assist) take the keypad keys
+ before bindings only while Num Lock is off.
 Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
 Bug: https://github.com/swaywm/sway/issues/6530
 Forwarded: https://github.com/swaywm/sway/compare/master...cfsmp3:sway-regolith:keyboard-lock-state
@@ -614,9 +614,9 @@ Last-Update: 2026-11-27
  	sway_keyboard_disarm_key_repeat(keyboard);
 --- a/sway/ipc-json.c
 +++ b/sway/ipc-json.c
-@@ -1172,6 +1172,12 @@ json_object *ipc_json_describe_input(struct sway_input_device *device) {
- 		json_object_object_add(object, "mouse_keys_max_speed",
- 			json_object_new_int(a11y.mouse_keys_max_speed));
+@@ -1164,6 +1164,12 @@ json_object *ipc_json_describe_input(struct sway_input_device *device) {
+ 		json_object_object_add(object, "bounce_keys",
+ 			json_object_new_int(a11y.bounce_keys));
  
 +		uint32_t locks = sway_keyboard_get_locks(keyboard);
 +		json_object_object_add(object, "xkb_num_lock",
@@ -653,10 +653,10 @@ Last-Update: 2026-11-27
  
 --- a/sway/sway-ipc.7.scd
 +++ b/sway/sway-ipc.7.scd
-@@ -1179,6 +1179,14 @@ following properties:
- |- mouse_keys_max_speed
+@@ -1167,6 +1167,14 @@ following properties:
+ |- bounce_keys
  :  integer
- :  (Only keyboards) The mouse keys maximum speed in pixels per second
+ :  (Only keyboards) The bounce keys delay in milliseconds, 0 when disabled
 +|- xkb_num_lock
 +:  boolean
 +:  (Only keyboards) Whether Num Lock is on. For a keyboard in a keyboard
@@ -668,7 +668,7 @@ Last-Update: 2026-11-27
  |- scroll_factor
  :  floating
  :  (Only pointers) Multiplier applied on scroll event values.
-@@ -1896,6 +1904,9 @@ The following change types are currently available:
+@@ -1884,6 +1892,9 @@ The following change types are currently available:
  :  (Keyboards only) The keymap for the keyboard has changed
  |- xkb_layout
  :  (Keyboards only) The effective layout in the keymap has changed

@@ -47,8 +47,14 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/30-keyboard-lock-state.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/14-output-mirroring.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/24-output-mirroring-manager.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/23-swaynag-keyboard-control.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/27-swaybar-font-height-freeze.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/25-tiling-drag-i3-modes.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/33-swaybar-mouse-dispatch-i3bar-parity.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/45-click-assist.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/34-primary-output.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/40-floating-follow-output-resize.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/37-workspace-assignments-by-number.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/31-libinput-scroll-circular.patch
 	touch $@
 
@@ -63,6 +69,7 @@ check:
 	sh debian/tests/set-from-resource-fallback.sh $(BUILDDIR)/sway/sway
 	sh debian/tests/bind-none.sh $(BUILDDIR)/sway/sway
 	sh debian/tests/validate-includes.sh $(BUILDDIR)/sway/sway
+	sh debian/tests/click-assist-config.sh $(BUILDDIR)/sway/sway
 
 .PHONY: install-stage
 install-stage:
