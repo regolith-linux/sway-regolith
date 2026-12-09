@@ -1,4 +1,4 @@
-Description: Add keyboard accessibility options (sticky, slow, bounce and mouse keys)
+Description: Add keyboard accessibility options (sticky, slow and bounce keys)
  sway has no equivalent of the X server's AccessX features, so the
  desktop's Typing accessibility settings do nothing in the Wayland
  session while they work in the X11 session. This adds per-keyboard
@@ -9,29 +9,27 @@ Description: Add keyboard accessibility options (sticky, slow, bounce and mouse 
    sticky_keys_two_key_off enabled|disabled
    slow_keys <ms>                 (0 disables)
    bounce_keys <ms>               (0 disables)
-   mouse_keys enabled|disabled
-   mouse_keys_init_delay <ms>
-   mouse_keys_accel_time <ms>
-   mouse_keys_max_speed <px/s>
  .
  Sticky keys latch a tapped modifier for the next key and lock it when
  it is tapped twice; with sticky_keys_two_key_off, pressing two
  modifiers together releases them. Slow keys deliver a press only once
  the key has been held for the delay. Bounce keys drop a press of a key
- that comes within the delay after its previous accepted press. Mouse
- keys move the pointer with the keypad direction keys, accelerating
- linearly to the maximum speed (no button emulation yet).
+ that comes within the delay after its previous accepted press.
  .
  The state is kept per keyboard, so keyboards with any of these options
  on are not grouped. With none of the options set, key events take the
  same path as before. The options are reported by get_inputs and
  documented in sway-input(5) and sway-ipc(7).
+ .
+ This patch first also carried mouse keys as a keyboard option. Mouse
+ keys is now a seat setting (45-click-assist.patch), which keeps the
+ input mouse_keys options working as deprecated aliases.
 Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
 Forwarded: no
-Last-Update: 2026-10-27
+Last-Update: 2026-12-02
 ---
 diff --git a/include/sway/commands.h b/include/sway/commands.h
-index 30f051f..f909603 100644
+index 30f051f..f83e154 100644
 --- a/include/sway/commands.h
 +++ b/include/sway/commands.h
 @@ -251,6 +251,7 @@ sway_cmd bar_colors_cmd_urgent_workspace;
@@ -42,18 +40,7 @@ index 30f051f..f909603 100644
  sway_cmd input_cmd_calibration_matrix;
  sway_cmd input_cmd_click_method;
  sway_cmd input_cmd_clickfinger_button_map;
-@@ -264,6 +265,10 @@ sway_cmd input_cmd_map_from_region;
- sway_cmd input_cmd_map_to_output;
- sway_cmd input_cmd_map_to_region;
- sway_cmd input_cmd_middle_emulation;
-+sway_cmd input_cmd_mouse_keys;
-+sway_cmd input_cmd_mouse_keys_accel_time;
-+sway_cmd input_cmd_mouse_keys_init_delay;
-+sway_cmd input_cmd_mouse_keys_max_speed;
- sway_cmd input_cmd_natural_scroll;
- sway_cmd input_cmd_pointer_accel;
- sway_cmd input_cmd_rotation_angle;
-@@ -273,6 +278,9 @@ sway_cmd input_cmd_repeat_rate;
+@@ -273,6 +274,9 @@ sway_cmd input_cmd_repeat_rate;
  sway_cmd input_cmd_scroll_button;
  sway_cmd input_cmd_scroll_button_lock;
  sway_cmd input_cmd_scroll_method;
@@ -64,10 +51,10 @@ index 30f051f..f909603 100644
  sway_cmd input_cmd_tap_button_map;
  sway_cmd input_cmd_tool_mode;
 diff --git a/include/sway/config.h b/include/sway/config.h
-index bb770c6..3a4eee1 100644
+index bb770c6..06222cf 100644
 --- a/include/sway/config.h
 +++ b/include/sway/config.h
-@@ -181,6 +181,15 @@ struct input_config {
+@@ -181,6 +181,11 @@ struct input_config {
  	int xkb_numlock;
  	int xkb_capslock;
  
@@ -75,27 +62,15 @@ index bb770c6..3a4eee1 100644
 +	int sticky_keys_two_key_off;
 +	int slow_keys;
 +	int bounce_keys;
-+	int mouse_keys;
-+	int mouse_keys_init_delay;
-+	int mouse_keys_accel_time;
-+	int mouse_keys_max_speed;
 +
  	struct input_config_mapped_from_region *mapped_from_region;
  
  	enum input_config_mapped_to mapped_to;
 diff --git a/include/sway/input/keyboard.h b/include/sway/input/keyboard.h
-index 571d9e6..43986f6 100644
+index 571d9e6..2aad5c7 100644
 --- a/include/sway/input/keyboard.h
 +++ b/include/sway/input/keyboard.h
-@@ -1,6 +1,7 @@
- #ifndef _SWAY_INPUT_KEYBOARD_H
- #define _SWAY_INPUT_KEYBOARD_H
- 
-+#include <time.h>
- #include "sway/input/seat.h"
- 
- #define SWAY_KEYBOARD_PRESSED_KEYS_CAP 32
-@@ -48,6 +49,60 @@ struct sway_shortcut_state {
+@@ -48,6 +48,49 @@ struct sway_shortcut_state {
  	uint32_t current_key;
  };
  
@@ -107,10 +82,6 @@ index 571d9e6..43986f6 100644
 +	bool sticky_keys_two_key_off;
 +	int slow_keys; // ms, 0 disables
 +	int bounce_keys; // ms, 0 disables
-+	bool mouse_keys;
-+	int mouse_keys_init_delay; // ms
-+	int mouse_keys_accel_time; // ms
-+	int mouse_keys_max_speed; // pixels per second
 +};
 +
 +struct sway_key_set {
@@ -144,19 +115,12 @@ index 571d9e6..43986f6 100644
 +		uint32_t time_msec;
 +	} bounce_keys[SWAY_KEYBOARD_PRESSED_KEYS_CAP];
 +	size_t bounce_keys_len;
-+
-+	// Mouse keys
-+	struct wl_event_source *mouse_keys_timer;
-+	uint32_t mouse_keys_keycode; // direction key being held, or 0
-+	int mouse_keys_dx, mouse_keys_dy;
-+	struct timespec mouse_keys_start;
-+	double mouse_keys_distance;
 +};
 +
  struct sway_keyboard {
  	struct sway_seat_device *seat_device;
  	struct wlr_keyboard *wlr;
-@@ -58,6 +113,8 @@ struct sway_keyboard {
+@@ -58,6 +101,8 @@ struct sway_keyboard {
  	int32_t repeat_rate;
  	int32_t repeat_delay;
  
@@ -165,7 +129,7 @@ index 571d9e6..43986f6 100644
  	struct wl_listener keyboard_key;
  	struct wl_listener keyboard_modifiers;
  
-@@ -92,4 +149,29 @@ void sway_keyboard_configure(struct sway_keyboard *keyboard);
+@@ -92,4 +137,29 @@ void sway_keyboard_configure(struct sway_keyboard *keyboard);
  void sway_keyboard_destroy(struct sway_keyboard *keyboard);
  
  void sway_keyboard_disarm_key_repeat(struct sway_keyboard *keyboard);
@@ -196,7 +160,7 @@ index 571d9e6..43986f6 100644
 +		struct wlr_keyboard_key_event *event);
  #endif
 diff --git a/sway/commands/input.c b/sway/commands/input.c
-index 310375a..3228a59 100644
+index 310375a..c28b901 100644
 --- a/sway/commands/input.c
 +++ b/sway/commands/input.c
 @@ -9,6 +9,7 @@
@@ -207,18 +171,7 @@ index 310375a..3228a59 100644
  	{ "calibration_matrix", input_cmd_calibration_matrix },
  	{ "click_method", input_cmd_click_method },
  	{ "clickfinger_button_map", input_cmd_clickfinger_button_map },
-@@ -22,6 +23,10 @@ static const struct cmd_handler input_handlers[] = {
- 	{ "map_to_output", input_cmd_map_to_output },
- 	{ "map_to_region", input_cmd_map_to_region },
- 	{ "middle_emulation", input_cmd_middle_emulation },
-+	{ "mouse_keys", input_cmd_mouse_keys },
-+	{ "mouse_keys_accel_time", input_cmd_mouse_keys_accel_time },
-+	{ "mouse_keys_init_delay", input_cmd_mouse_keys_init_delay },
-+	{ "mouse_keys_max_speed", input_cmd_mouse_keys_max_speed },
- 	{ "natural_scroll", input_cmd_natural_scroll },
- 	{ "pointer_accel", input_cmd_pointer_accel },
- 	{ "repeat_delay", input_cmd_repeat_delay },
-@@ -31,6 +36,9 @@ static const struct cmd_handler input_handlers[] = {
+@@ -31,6 +32,9 @@ static const struct cmd_handler input_handlers[] = {
  	{ "scroll_button_lock", input_cmd_scroll_button_lock },
  	{ "scroll_factor", input_cmd_scroll_factor },
  	{ "scroll_method", input_cmd_scroll_method },
@@ -256,130 +209,6 @@ index 0000000..861a524
 +			"bounce_keys expects a non-negative number of milliseconds");
 +	}
 +	ic->bounce_keys = value;
-+
-+	return cmd_results_new(CMD_SUCCESS, NULL);
-+}
-diff --git a/sway/commands/input/mouse_keys.c b/sway/commands/input/mouse_keys.c
-new file mode 100644
-index 0000000..a09cd19
---- /dev/null
-+++ b/sway/commands/input/mouse_keys.c
-@@ -0,0 +1,25 @@
-+#include <strings.h>
-+#include "sway/config.h"
-+#include "sway/commands.h"
-+
-+struct cmd_results *input_cmd_mouse_keys(int argc, char **argv) {
-+	struct cmd_results *error = NULL;
-+	if ((error = checkarg(argc, "mouse_keys", EXPECTED_EQUAL_TO, 1))) {
-+		return error;
-+	}
-+	struct input_config *ic = config->handler_context.input_config;
-+	if (!ic) {
-+		return cmd_results_new(CMD_FAILURE, "No input device defined.");
-+	}
-+
-+	if (strcasecmp(argv[0], "enabled") == 0) {
-+		ic->mouse_keys = 1;
-+	} else if (strcasecmp(argv[0], "disabled") == 0) {
-+		ic->mouse_keys = 0;
-+	} else {
-+		return cmd_results_new(CMD_INVALID,
-+			"Expected 'mouse_keys enabled|disabled'");
-+	}
-+
-+	return cmd_results_new(CMD_SUCCESS, NULL);
-+}
-diff --git a/sway/commands/input/mouse_keys_accel_time.c b/sway/commands/input/mouse_keys_accel_time.c
-new file mode 100644
-index 0000000..f210923
---- /dev/null
-+++ b/sway/commands/input/mouse_keys_accel_time.c
-@@ -0,0 +1,25 @@
-+#include <limits.h>
-+#include <stdlib.h>
-+#include "sway/config.h"
-+#include "sway/commands.h"
-+
-+struct cmd_results *input_cmd_mouse_keys_accel_time(int argc, char **argv) {
-+	struct cmd_results *error = NULL;
-+	if ((error = checkarg(argc, "mouse_keys_accel_time", EXPECTED_EQUAL_TO, 1))) {
-+		return error;
-+	}
-+	struct input_config *ic = config->handler_context.input_config;
-+	if (!ic) {
-+		return cmd_results_new(CMD_FAILURE, "No input device defined.");
-+	}
-+
-+	char *end;
-+	long value = strtol(argv[0], &end, 10);
-+	if (end == argv[0] || *end || value < 0 || value > INT_MAX) {
-+		return cmd_results_new(CMD_INVALID,
-+			"mouse_keys_accel_time expects a non-negative number of milliseconds");
-+	}
-+	ic->mouse_keys_accel_time = value;
-+
-+	return cmd_results_new(CMD_SUCCESS, NULL);
-+}
-diff --git a/sway/commands/input/mouse_keys_init_delay.c b/sway/commands/input/mouse_keys_init_delay.c
-new file mode 100644
-index 0000000..f52f4d2
---- /dev/null
-+++ b/sway/commands/input/mouse_keys_init_delay.c
-@@ -0,0 +1,25 @@
-+#include <limits.h>
-+#include <stdlib.h>
-+#include "sway/config.h"
-+#include "sway/commands.h"
-+
-+struct cmd_results *input_cmd_mouse_keys_init_delay(int argc, char **argv) {
-+	struct cmd_results *error = NULL;
-+	if ((error = checkarg(argc, "mouse_keys_init_delay", EXPECTED_EQUAL_TO, 1))) {
-+		return error;
-+	}
-+	struct input_config *ic = config->handler_context.input_config;
-+	if (!ic) {
-+		return cmd_results_new(CMD_FAILURE, "No input device defined.");
-+	}
-+
-+	char *end;
-+	long value = strtol(argv[0], &end, 10);
-+	if (end == argv[0] || *end || value < 0 || value > INT_MAX) {
-+		return cmd_results_new(CMD_INVALID,
-+			"mouse_keys_init_delay expects a non-negative number of milliseconds");
-+	}
-+	ic->mouse_keys_init_delay = value;
-+
-+	return cmd_results_new(CMD_SUCCESS, NULL);
-+}
-diff --git a/sway/commands/input/mouse_keys_max_speed.c b/sway/commands/input/mouse_keys_max_speed.c
-new file mode 100644
-index 0000000..12d77ef
---- /dev/null
-+++ b/sway/commands/input/mouse_keys_max_speed.c
-@@ -0,0 +1,25 @@
-+#include <limits.h>
-+#include <stdlib.h>
-+#include "sway/config.h"
-+#include "sway/commands.h"
-+
-+struct cmd_results *input_cmd_mouse_keys_max_speed(int argc, char **argv) {
-+	struct cmd_results *error = NULL;
-+	if ((error = checkarg(argc, "mouse_keys_max_speed", EXPECTED_EQUAL_TO, 1))) {
-+		return error;
-+	}
-+	struct input_config *ic = config->handler_context.input_config;
-+	if (!ic) {
-+		return cmd_results_new(CMD_FAILURE, "No input device defined.");
-+	}
-+
-+	char *end;
-+	long value = strtol(argv[0], &end, 10);
-+	if (end == argv[0] || *end || value < 1 || value > INT_MAX) {
-+		return cmd_results_new(CMD_INVALID,
-+			"mouse_keys_max_speed expects at least 1 pixel per second");
-+	}
-+	ic->mouse_keys_max_speed = value;
 +
 +	return cmd_results_new(CMD_SUCCESS, NULL);
 +}
@@ -477,10 +306,10 @@ index 0000000..efa6705
 +	return cmd_results_new(CMD_SUCCESS, NULL);
 +}
 diff --git a/sway/config/input.c b/sway/config/input.c
-index 1fb737b..b15ebe4 100644
+index 1fb737b..64d777d 100644
 --- a/sway/config/input.c
 +++ b/sway/config/input.c
-@@ -43,6 +43,14 @@ struct input_config *new_input_config(const char* identifier) {
+@@ -43,6 +43,10 @@ struct input_config *new_input_config(const char* identifier) {
  	input->repeat_rate = INT_MIN;
  	input->xkb_numlock = INT_MIN;
  	input->xkb_capslock = INT_MIN;
@@ -488,14 +317,10 @@ index 1fb737b..b15ebe4 100644
 +	input->sticky_keys_two_key_off = INT_MIN;
 +	input->slow_keys = INT_MIN;
 +	input->bounce_keys = INT_MIN;
-+	input->mouse_keys = INT_MIN;
-+	input->mouse_keys_init_delay = INT_MIN;
-+	input->mouse_keys_accel_time = INT_MIN;
-+	input->mouse_keys_max_speed = INT_MIN;
  	input->xkb_file_is_set = false;
  	input->tools = create_list();
  
-@@ -144,6 +152,30 @@ void merge_input_config(struct input_config *dst, struct input_config *src) {
+@@ -144,6 +148,18 @@ void merge_input_config(struct input_config *dst, struct input_config *src) {
  	if (src->xkb_capslock != INT_MIN) {
  		dst->xkb_capslock = src->xkb_capslock;
  	}
@@ -510,18 +335,6 @@ index 1fb737b..b15ebe4 100644
 +	}
 +	if (src->bounce_keys != INT_MIN) {
 +		dst->bounce_keys = src->bounce_keys;
-+	}
-+	if (src->mouse_keys != INT_MIN) {
-+		dst->mouse_keys = src->mouse_keys;
-+	}
-+	if (src->mouse_keys_init_delay != INT_MIN) {
-+		dst->mouse_keys_init_delay = src->mouse_keys_init_delay;
-+	}
-+	if (src->mouse_keys_accel_time != INT_MIN) {
-+		dst->mouse_keys_accel_time = src->mouse_keys_accel_time;
-+	}
-+	if (src->mouse_keys_max_speed != INT_MIN) {
-+		dst->mouse_keys_max_speed = src->mouse_keys_max_speed;
 +	}
  	if (src->mapped_from_region) {
  		free(dst->mapped_from_region);
@@ -609,10 +422,10 @@ index 651c44c..6eae79d 100644
  }
 diff --git a/sway/input/keyboard_a11y.c b/sway/input/keyboard_a11y.c
 new file mode 100644
-index 0000000..4be3922
+index 0000000..7ebb573
 --- /dev/null
 +++ b/sway/input/keyboard_a11y.c
-@@ -0,0 +1,591 @@
+@@ -0,0 +1,450 @@
 +#include <limits.h>
 +#include <stdlib.h>
 +#include <time.h>
@@ -622,14 +435,10 @@ index 0000000..4be3922
 +#include <xkbcommon/xkbcommon.h>
 +#include <xkbcommon/xkbcommon-names.h>
 +#include "sway/config.h"
-+#include "sway/input/cursor.h"
 +#include "sway/input/keyboard.h"
 +#include "sway/input/seat.h"
 +#include "sway/server.h"
 +#include "log.h"
-+
-+// Interval between two pointer motions while a mouse key is held
-+#define MOUSE_KEYS_INTERVAL 10 // ms
 +
 +struct sway_slow_key {
 +	struct sway_keyboard *keyboard;
@@ -677,10 +486,6 @@ index 0000000..4be3922
 +		.sticky_keys_two_key_off = true,
 +		.slow_keys = 0,
 +		.bounce_keys = 0,
-+		.mouse_keys = false,
-+		.mouse_keys_init_delay = 300,
-+		.mouse_keys_accel_time = 300,
-+		.mouse_keys_max_speed = 1000,
 +	};
 +	if (!ic) {
 +		return;
@@ -697,24 +502,12 @@ index 0000000..4be3922
 +	if (ic->bounce_keys != INT_MIN) {
 +		config->bounce_keys = ic->bounce_keys;
 +	}
-+	if (ic->mouse_keys != INT_MIN) {
-+		config->mouse_keys = ic->mouse_keys;
-+	}
-+	if (ic->mouse_keys_init_delay != INT_MIN) {
-+		config->mouse_keys_init_delay = ic->mouse_keys_init_delay;
-+	}
-+	if (ic->mouse_keys_accel_time != INT_MIN) {
-+		config->mouse_keys_accel_time = ic->mouse_keys_accel_time;
-+	}
-+	if (ic->mouse_keys_max_speed != INT_MIN) {
-+		config->mouse_keys_max_speed = ic->mouse_keys_max_speed;
-+	}
 +}
 +
 +bool sway_keyboard_a11y_enabled(const struct sway_keyboard *keyboard) {
 +	const struct sway_keyboard_a11y_config *config = &keyboard->a11y.config;
 +	return config->sticky_keys || config->slow_keys > 0 ||
-+		config->bounce_keys > 0 || config->mouse_keys;
++		config->bounce_keys > 0;
 +}
 +
 +/**
@@ -861,121 +654,12 @@ index 0000000..4be3922
 +	}
 +}
 +
-+// Both keysyms of each keypad key, so that NumLock doesn't matter
-+static const struct {
-+	xkb_keysym_t keysyms[2];
-+	int dx, dy;
-+} mouse_keys_directions[] = {
-+	{ { XKB_KEY_KP_1, XKB_KEY_KP_End }, -1, 1 },
-+	{ { XKB_KEY_KP_2, XKB_KEY_KP_Down }, 0, 1 },
-+	{ { XKB_KEY_KP_3, XKB_KEY_KP_Page_Down }, 1, 1 },
-+	{ { XKB_KEY_KP_4, XKB_KEY_KP_Left }, -1, 0 },
-+	{ { XKB_KEY_KP_6, XKB_KEY_KP_Right }, 1, 0 },
-+	{ { XKB_KEY_KP_7, XKB_KEY_KP_Home }, -1, -1 },
-+	{ { XKB_KEY_KP_8, XKB_KEY_KP_Up }, 0, -1 },
-+	{ { XKB_KEY_KP_9, XKB_KEY_KP_Page_Up }, 1, -1 },
-+};
-+
-+static bool mouse_keys_get_direction(struct sway_keyboard *keyboard,
-+		uint32_t keycode, int *dx, int *dy) {
-+	if (!keyboard->wlr->xkb_state) {
-+		return false;
-+	}
-+	xkb_keysym_t keysym =
-+		xkb_state_key_get_one_sym(keyboard->wlr->xkb_state, keycode + 8);
-+	size_t len = sizeof(mouse_keys_directions) / sizeof(mouse_keys_directions[0]);
-+	for (size_t i = 0; i < len; ++i) {
-+		if (mouse_keys_directions[i].keysyms[0] == keysym ||
-+				mouse_keys_directions[i].keysyms[1] == keysym) {
-+			*dx = mouse_keys_directions[i].dx;
-+			*dy = mouse_keys_directions[i].dy;
-+			return true;
-+		}
-+	}
-+	return false;
-+}
-+
-+static void mouse_keys_stop(struct sway_keyboard_a11y *a11y) {
-+	a11y->mouse_keys_keycode = 0;
-+	wl_event_source_timer_update(a11y->mouse_keys_timer, 0);
-+}
-+
-+static int handle_mouse_keys_timer(void *data) {
-+	struct sway_keyboard *keyboard = data;
-+	struct sway_keyboard_a11y *a11y = &keyboard->a11y;
-+	const struct sway_keyboard_a11y_config *config = &a11y->config;
-+
-+	struct timespec now;
-+	clock_gettime(CLOCK_MONOTONIC, &now);
-+	double t = (now.tv_sec - a11y->mouse_keys_start.tv_sec) * 1000.0 +
-+		(now.tv_nsec - a11y->mouse_keys_start.tv_nsec) / 1000000.0 -
-+		config->mouse_keys_init_delay;
-+	if (t < 0) {
-+		wl_event_source_timer_update(a11y->mouse_keys_timer, (int)-t + 1);
-+		return 0;
-+	}
-+	wl_event_source_timer_update(a11y->mouse_keys_timer, MOUSE_KEYS_INTERVAL);
-+
-+	// The speed grows linearly to its maximum over the acceleration time
-+	double max_speed = config->mouse_keys_max_speed / 1000.0; // px/ms
-+	double accel_time = config->mouse_keys_accel_time;
-+	double distance;
-+	if (t < accel_time) {
-+		distance = max_speed * t * t / (2 * accel_time);
-+	} else {
-+		distance = max_speed * (t - accel_time / 2);
-+	}
-+	double step = distance - a11y->mouse_keys_distance;
-+	a11y->mouse_keys_distance = distance;
-+	if (step <= 0) {
-+		return 0;
-+	}
-+
-+	struct sway_cursor *cursor = keyboard->seat_device->sway_seat->cursor;
-+	double dx = a11y->mouse_keys_dx * step, dy = a11y->mouse_keys_dy * step;
-+	cursor_handle_activity_from_device(cursor, &keyboard->wlr->base);
-+	pointer_motion(cursor, get_current_time_msec(), &keyboard->wlr->base,
-+		dx, dy, dx, dy);
-+	wlr_seat_pointer_notify_frame(cursor->seat->wlr_seat);
-+	return 0;
-+}
-+
-+/**
-+ * Returns true if the key moves the pointer and must not be delivered.
-+ */
-+static bool mouse_keys_handle_press(struct sway_keyboard *keyboard,
-+		struct wlr_keyboard_key_event *event) {
-+	struct sway_keyboard_a11y *a11y = &keyboard->a11y;
-+	int dx, dy;
-+	if (!a11y->config.mouse_keys ||
-+			!mouse_keys_get_direction(keyboard, event->keycode, &dx, &dy)) {
-+		return false;
-+	}
-+
-+	a11y->mouse_keys_keycode = event->keycode;
-+	a11y->mouse_keys_dx = dx;
-+	a11y->mouse_keys_dy = dy;
-+	a11y->mouse_keys_distance = 0;
-+	clock_gettime(CLOCK_MONOTONIC, &a11y->mouse_keys_start);
-+	// A timeout of 0 would disarm the timer
-+	wl_event_source_timer_update(a11y->mouse_keys_timer,
-+		a11y->config.mouse_keys_init_delay > 0 ?
-+		a11y->config.mouse_keys_init_delay : 1);
-+	return true;
-+}
-+
 +/**
 + * Deliver a key event that went through bounce keys and slow keys.
 + */
 +static void deliver_key(struct sway_keyboard *keyboard,
 +		struct wlr_keyboard_key_event *event) {
 +	struct sway_keyboard_a11y *a11y = &keyboard->a11y;
-+	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED &&
-+			mouse_keys_handle_press(keyboard, event)) {
-+		key_set_add(&a11y->dropped, event->keycode);
-+		return;
-+	}
-+
 +	xkb_mod_mask_t held = 0;
 +	if (a11y->config.sticky_keys) {
 +		held = sticky_keys_get_held(keyboard);
@@ -1141,9 +825,6 @@ index 0000000..4be3922
 +
 +	if (key.state == WL_KEYBOARD_KEY_STATE_RELEASED &&
 +			key_set_remove(&a11y->dropped, key.keycode)) {
-+		if (key.keycode == a11y->mouse_keys_keycode) {
-+			mouse_keys_stop(a11y);
-+		}
 +		return true;
 +	}
 +
@@ -1155,8 +836,6 @@ index 0000000..4be3922
 +	struct sway_keyboard_a11y *a11y = &keyboard->a11y;
 +	sway_keyboard_a11y_get_config(NULL, &a11y->config);
 +	wl_list_init(&a11y->slow_keys);
-+	a11y->mouse_keys_timer = wl_event_loop_add_timer(server.wl_event_loop,
-+		handle_mouse_keys_timer, keyboard);
 +}
 +
 +void sway_keyboard_a11y_configure(struct sway_keyboard *keyboard,
@@ -1177,12 +856,6 @@ index 0000000..4be3922
 +	if (config->bounce_keys == 0) {
 +		a11y->bounce_keys_len = 0;
 +	}
-+	if (!config->mouse_keys ||
-+			config->mouse_keys_init_delay != old.mouse_keys_init_delay ||
-+			config->mouse_keys_accel_time != old.mouse_keys_accel_time ||
-+			config->mouse_keys_max_speed != old.mouse_keys_max_speed) {
-+		mouse_keys_stop(a11y);
-+	}
 +	if (!sway_keyboard_a11y_enabled(keyboard)) {
 +		// Key events bypass us from now on
 +		a11y->delivered.len = 0;
@@ -1202,10 +875,9 @@ index 0000000..4be3922
 +	wl_list_for_each_safe(slow_key, tmp, &a11y->slow_keys, link) {
 +		slow_key_destroy(slow_key);
 +	}
-+	wl_event_source_remove(a11y->mouse_keys_timer);
 +}
 diff --git a/sway/ipc-json.c b/sway/ipc-json.c
-index d3adedd..8c3a6dc 100644
+index d3adedd..7196db9 100644
 --- a/sway/ipc-json.c
 +++ b/sway/ipc-json.c
 @@ -19,6 +19,7 @@
@@ -1216,7 +888,7 @@ index d3adedd..8c3a6dc 100644
  #include "sway/input/seat.h"
  #include "wlr-layer-shell-unstable-v1-protocol.h"
  #include "sway/desktop/idle_inhibit_v1.h"
-@@ -1152,6 +1153,25 @@ json_object *ipc_json_describe_input(struct sway_input_device *device) {
+@@ -1152,6 +1153,17 @@ json_object *ipc_json_describe_input(struct sway_input_device *device) {
  		json_object_object_add(object, "repeat_rate",
  			json_object_new_int(keyboard->repeat_info.rate));
  
@@ -1230,20 +902,12 @@ index d3adedd..8c3a6dc 100644
 +			json_object_new_int(a11y.slow_keys));
 +		json_object_object_add(object, "bounce_keys",
 +			json_object_new_int(a11y.bounce_keys));
-+		json_object_object_add(object, "mouse_keys",
-+			json_object_new_boolean(a11y.mouse_keys));
-+		json_object_object_add(object, "mouse_keys_init_delay",
-+			json_object_new_int(a11y.mouse_keys_init_delay));
-+		json_object_object_add(object, "mouse_keys_accel_time",
-+			json_object_new_int(a11y.mouse_keys_accel_time));
-+		json_object_object_add(object, "mouse_keys_max_speed",
-+			json_object_new_int(a11y.mouse_keys_max_speed));
 +
  		json_object *layouts_arr = json_object_new_array();
  		json_object_object_add(object, "xkb_layout_names", layouts_arr);
  
 diff --git a/sway/meson.build b/sway/meson.build
-index cc48507..ef16983 100644
+index cc48507..a224aca 100644
 --- a/sway/meson.build
 +++ b/sway/meson.build
 @@ -36,6 +36,7 @@ sway_sources = files(
@@ -1262,18 +926,7 @@ index cc48507..ef16983 100644
  	'commands/input/calibration_matrix.c',
  	'commands/input/click_method.c',
  	'commands/input/clickfinger_button_map.c',
-@@ -168,6 +170,10 @@ sway_sources = files(
- 	'commands/input/map_to_output.c',
- 	'commands/input/map_to_region.c',
- 	'commands/input/middle_emulation.c',
-+	'commands/input/mouse_keys.c',
-+	'commands/input/mouse_keys_accel_time.c',
-+	'commands/input/mouse_keys_init_delay.c',
-+	'commands/input/mouse_keys_max_speed.c',
- 	'commands/input/natural_scroll.c',
- 	'commands/input/pointer_accel.c',
-         'commands/input/rotation_angle.c',
-@@ -177,6 +183,9 @@ sway_sources = files(
+@@ -177,6 +179,9 @@ sway_sources = files(
  	'commands/input/scroll_button_lock.c',
  	'commands/input/scroll_factor.c',
  	'commands/input/scroll_method.c',
@@ -1284,19 +937,20 @@ index cc48507..ef16983 100644
  	'commands/input/tap_button_map.c',
  	'commands/input/tool_mode.c',
 diff --git a/sway/sway-input.5.scd b/sway/sway-input.5.scd
-index 18744a2..c903297 100644
+index 18744a2..24dbb15 100644
 --- a/sway/sway-input.5.scd
 +++ b/sway/sway-input.5.scd
-@@ -94,6 +94,51 @@ The following commands may only be used in the configuration file.
+@@ -94,6 +94,35 @@ The following commands may only be used in the configuration file.
  *input* <identifier> xkb_numlock enabled|disabled
  	Initially enables or disables NumLock on startup, the default is disabled.
  
 +## KEYBOARD ACCESSIBILITY CONFIGURATION
 +
 +These options change how key presses are interpreted, for users who have
-+difficulty pressing several keys at once, holding keys briefly, or using a
-+pointing device. Each keyboard keeps its own state: keyboards with any of these
-+options enabled are never grouped (see *keyboard_grouping* below).
++difficulty pressing several keys at once or holding keys briefly. Each keyboard
++keeps its own state: keyboards with any of these options enabled are never
++grouped (see *keyboard_grouping* below). Mouse keys is configured per seat (see
++*seat* <name> mouse_keys below).
 +
 +*input* <identifier> sticky_keys enabled|disabled
 +	Enables or disables sticky keys, the default is disabled. Tapping Shift,
@@ -1319,31 +973,14 @@ index 18744a2..c903297 100644
 +	after the previous accepted press of the same key. The default is 0, which
 +	disables bounce keys.
 +
-+*input* <identifier> mouse_keys enabled|disabled
-+	Enables or disables mouse keys, the default is disabled. The keypad keys 1
-+	to 4 and 6 to 9 move the pointer in their direction instead of being sent to
-+	applications, whatever the state of NumLock.
-+
-+*input* <identifier> mouse_keys_init_delay <milliseconds>
-+	Sets the time between pressing a mouse key and the start of the pointer
-+	motion. The default is 300 milliseconds.
-+
-+*input* <identifier> mouse_keys_accel_time <milliseconds>
-+	Sets the time the pointer takes to reach its maximum speed once it starts
-+	moving. The default is 300 milliseconds.
-+
-+*input* <identifier> mouse_keys_max_speed <pixels per second>
-+	Sets the maximum speed of the pointer, in pixels per second. The default is
-+	1000.
-+
  ## TABLET CONFIGURATION
  
  *input* <identifier> tool_mode <tool> <absolute|relative>
 diff --git a/sway/sway-ipc.7.scd b/sway/sway-ipc.7.scd
-index 833db0e..ab59910 100644
+index 833db0e..d4a8ba4 100644
 --- a/sway/sway-ipc.7.scd
 +++ b/sway/sway-ipc.7.scd
-@@ -1154,6 +1154,31 @@ following properties:
+@@ -1154,6 +1154,19 @@ following properties:
  |- xkb_active_layout_index
  :  integer
  :  (Only keyboards) The index of the active keyboard layout in use
@@ -1360,18 +997,6 @@ index 833db0e..ab59910 100644
 +|- bounce_keys
 +:  integer
 +:  (Only keyboards) The bounce keys delay in milliseconds, 0 when disabled
-+|- mouse_keys
-+:  boolean
-+:  (Only keyboards) Whether mouse keys are enabled
-+|- mouse_keys_init_delay
-+:  integer
-+:  (Only keyboards) The mouse keys initial delay in milliseconds
-+|- mouse_keys_accel_time
-+:  integer
-+:  (Only keyboards) The mouse keys acceleration time in milliseconds
-+|- mouse_keys_max_speed
-+:  integer
-+:  (Only keyboards) The mouse keys maximum speed in pixels per second
  |- scroll_factor
  :  floating
  :  (Only pointers) Multiplier applied on scroll event values.

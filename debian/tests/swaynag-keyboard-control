@@ -1,0 +1,208 @@
+#!/bin/sh
+# 23-swaynag-keyboard-control: swaynag --keyboard-focus exclusive|on-demand
+# takes the keyboard when it appears and is operated with Tab, the arrow
+# keys, Return and Escape. With none (the default), keys keep going to the
+# focused window. exclusive keeps the keyboard when a window is focused;
+# on-demand takes it when the bar is clicked and gives it up again.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+
+export WLR_HEADLESS_OUTPUTS=1
+cat > "$WORK/config" <<EOF
+xwayland disable
+output HEADLESS-1 mode --custom 1280x800
+EOF
+start_sway "$WORK/config"
+for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+	case "$socket" in *.lock) continue ;; esac
+	export WAYLAND_DISPLAY="${socket##*/}"
+done
+
+# A window that writes what is typed into it to $WORK/typed
+foot --app-id typing sh -c "stty -echo; exec cat > '$WORK/typed'" > /dev/null 2>&1 &
+i=0
+until swaymsg -t get_tree -r | jq -e \
+		'.. | objects | select(.app_id? == "typing" and .focused)' > /dev/null; do
+	i=$((i + 1))
+	[ "$i" -le 50 ] || fail "the foot window did not appear"
+	sleep 0.2
+done
+
+# nag NAME ARGS...: show swaynag with the buttons Yes and No in the
+# background. Yes writes NAME-yes, No writes NAME-no.
+nag() {
+	name=$1
+	shift
+	swaynag -m "Log out?" \
+		-Z Yes "touch '$WORK/$name-yes'" -Z No "touch '$WORK/$name-no'" \
+		"$@" > /dev/null 2>&1 &
+	NAG_PID=$!
+	# sway's IPC does not list layer surfaces: give the bar time to map
+	sleep 2
+	kill -0 "$NAG_PID" 2>/dev/null || fail "$name: swaynag did not start"
+}
+
+# keys KEY...: press the keys, after a warm-up key (the first key of a new
+# virtual keyboard can be lost)
+keys() {
+	args="-k Shift_L -s 300"
+	for key in "$@"; do
+		args="$args -k $key -s 100"
+	done
+	# shellcheck disable=SC2086
+	wtype $args
+}
+
+# ended NAME STATUS: swaynag exited with STATUS within 5 seconds
+ended() {
+	i=0
+	while kill -0 "$NAG_PID" 2>/dev/null; do
+		i=$((i + 1))
+		[ "$i" -le 25 ] || fail "$1: swaynag is still shown"
+		sleep 0.2
+	done
+	status=0
+	wait "$NAG_PID" || status=$?
+	[ "$status" = "$2" ] || fail "$1: swaynag exited with $status, expected $2"
+}
+
+# made NAME FILE: swaynag runs actions in a double-forked child and does not
+# wait for it, so FILE may appear shortly after swaynag exited
+made() {
+	i=0
+	until [ -e "$WORK/$2" ]; do
+		i=$((i + 1))
+		[ "$i" -le 25 ] || fail "$1: $2 was not pressed"
+		sleep 0.2
+	done
+	# an action pressed by mistake would have run by now as well
+	sleep 0.5
+}
+
+# click_bar: click the bar's message, with the seat's own cursor
+click_bar() {
+	swaymsg -q seat seat0 cursor set 300 12
+	swaymsg -q seat seat0 cursor press button1
+	swaymsg -q seat seat0 cursor release button1
+	sleep 0.5
+}
+
+# reaches NAME: typing reaches the window while swaynag stays, and no
+# button was pressed; swaynag is then closed
+reaches() {
+	: > "$WORK/typed"
+	wtype -k Shift_L -s 300 "typed
+"
+	i=0
+	until grep -q typed "$WORK/typed" 2>/dev/null; do
+		i=$((i + 1))
+		[ "$i" -le 25 ] || fail "$1: typing did not reach the window"
+		sleep 0.2
+	done
+	sleep 1
+	kill -0 "$NAG_PID" 2>/dev/null || fail "$1: swaynag closed"
+	[ ! -e "$WORK/$1-yes" ] && [ ! -e "$WORK/$1-no" ] || fail "$1: a key pressed a button"
+	kill "$NAG_PID"
+	wait "$NAG_PID" 2>/dev/null || true
+}
+
+# Without the option, or with none, keys reach the window and swaynag stays.
+nag default
+reaches default
+echo "default: keys reach the window"
+nag none --keyboard-focus none
+reaches none
+echo "none: keys reach the window"
+
+# Return presses the first action button, and nothing reaches the window.
+: > "$WORK/typed"
+nag return -k exclusive
+wtype -k Shift_L -s 300 "x" -s 100 -k Return
+ended return 0
+made return return-yes
+[ ! -e "$WORK/return-no" ] || fail "return: No was pressed"
+[ ! -s "$WORK/typed" ] || fail "return: keys reached the window: $(cat "$WORK/typed")"
+echo "return: presses Yes, the window gets nothing"
+
+# Left moves to No (the buttons read No, Yes, X from left to right).
+nag left --keyboard-focus exclusive
+keys Left Return
+ended left 0
+made left left-no
+[ ! -e "$WORK/left-yes" ] || fail "left: Yes was pressed"
+echo "left: presses No"
+
+# Right moves to X, then wraps around to No.
+nag right --keyboard-focus=exclusive
+keys Right Right Return
+ended right 0
+made right right-no
+[ ! -e "$WORK/right-yes" ] || fail "right: Yes was pressed"
+echo "right: wraps around to No"
+
+# Tab moves to the dismiss button, which closes without running anything.
+nag tab --keyboard-focus exclusive
+keys Tab space
+ended tab 0
+sleep 1
+[ ! -e "$WORK/tab-yes" ] && [ ! -e "$WORK/tab-no" ] || fail "tab: an action ran"
+echo "tab: dismisses"
+
+# Escape dismisses with status 0.
+nag escape --keyboard-focus exclusive
+keys Escape
+ended escape 0
+sleep 1
+[ ! -e "$WORK/escape-yes" ] && [ ! -e "$WORK/escape-no" ] || fail "escape: an action ran"
+echo "escape: dismisses"
+
+# exclusive keeps the keyboard when the window is focused.
+: > "$WORK/typed"
+nag exclusive --keyboard-focus exclusive
+swaymsg '[app_id=typing] focus' > /dev/null
+sleep 0.5
+wtype -k Shift_L -s 300 "x" -s 100 -k Escape
+ended exclusive 0
+sleep 0.5
+[ ! -s "$WORK/typed" ] || fail "exclusive: keys reached the window: $(cat "$WORK/typed")"
+echo "exclusive: keeps the keyboard"
+
+# on-demand takes the keyboard when the bar is clicked (whether it takes it
+# when it appears is up to the compositor: sway 1.11 does not)...
+nag on-demand --keyboard-focus on-demand
+click_bar
+: > "$WORK/typed"
+keys Left Return
+ended on-demand 0
+made on-demand on-demand-no
+[ ! -e "$WORK/on-demand-yes" ] || fail "on-demand: Yes was pressed"
+[ ! -s "$WORK/typed" ] || fail "on-demand: keys reached the window: $(cat "$WORK/typed")"
+echo "on-demand: takes the keyboard when clicked"
+
+# ...and gives it up when the window is focused.
+nag on-demand-away --keyboard-focus on-demand
+click_bar
+swaymsg '[app_id=typing] focus' > /dev/null
+reaches on-demand-away
+echo "on-demand: focusing the window gives it the keyboard"
+
+# The setting can come from the configuration file, per type.
+printf '[warning]\nkeyboard-focus=exclusive\n' > "$WORK/nag-config"
+nag config -c "$WORK/nag-config" -t warning
+keys Escape
+ended config 0
+echo "config: keyboard-focus in a [type] section"
+
+# Only none, exclusive and on-demand are accepted.
+status=0
+swaynag -m "Log out?" --keyboard-focus yes > /dev/null 2>&1 || status=$?
+[ "$status" = 1 ] || fail "invalid value: exit status $status, expected 1"
+printf 'keyboard-focus=maybe\n' > "$WORK/bad-config"
+status=0
+swaynag -m "Log out?" -c "$WORK/bad-config" > /dev/null 2>&1 || status=$?
+[ "$status" = 1 ] || fail "invalid value in the file: exit status $status, expected 1"
+echo "invalid value: exit status 1"
+
+echo "PASS: swaynag-keyboard-control"
