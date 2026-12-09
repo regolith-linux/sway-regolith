@@ -7,12 +7,13 @@ in_dbus_session "$@"
 setup_runtime
 
 JQ_DEFS='
-def win($n): first(.. | objects | select(.app_id? == $n));
+def window_name: .app_id // .window_properties.instance;
+def win($n): first(.. | objects | select(window_name == $n));
 def where($n): first(.. | objects | select(.type? == "workspace")
-	| select(any(.. | objects; .app_id? == $n)) | .name)
+	| select(any(.. | objects; window_name == $n)) | .name)
 	| if . == "__i3_scratch" then "hidden" else . end;
 def focused_name: first(.. | objects | select(.focused? == true)
-	| if .app_id then .app_id else .type + " " + .name end);
+	| window_name // (.type + " " + .name));
 def size($n): win($n) | "\(.rect.width)x\(.rect.height)";
 '
 
@@ -90,6 +91,63 @@ open_unfocused() {
 	foot --app-id "$1" > /dev/null 2>&1 &
 }
 
+# Map an X11 window once sway's X11 window manager is ready.
+open_hinted_x11() {
+	cat > "$WORK/hinted.py" <<-'PY'
+	import sys
+	import time
+
+	from Xlib import X, Xutil, display
+
+	name, display_name = sys.argv[1:]
+	connection = display.Display(display_name)
+	screen = connection.screen()
+	wm_check = connection.intern_atom("_NET_SUPPORTING_WM_CHECK")
+	deadline = time.monotonic() + 10
+	while not screen.root.get_full_property(wm_check, X.AnyPropertyType):
+	    if time.monotonic() >= deadline:
+	        sys.exit("sway's X11 window manager did not start")
+	    time.sleep(0.05)
+
+	window = screen.root.create_window(
+	    0, 0, 300, 200, 0, screen.root_depth, X.InputOutput,
+	    X.CopyFromParent, background_pixel=screen.white_pixel,
+	    event_mask=X.StructureNotifyMask,
+	)
+	window.set_wm_name(name)
+	window.set_wm_class(name, name)
+	window.set_wm_normal_hints(
+	    flags=Xutil.PMinSize | Xutil.PBaseSize | Xutil.PResizeInc,
+	    min_width=100, min_height=80, base_width=10, base_height=10,
+	    width_inc=7, height_inc=13,
+	)
+	window.map()
+	connection.sync()
+	while True:
+	    connection.next_event()
+	PY
+	for _ in $(seq 50); do
+		[ -s "$XDG_RUNTIME_DIR/x11-display" ] && break
+		sleep 0.2
+	done
+	[ -s "$XDG_RUNTIME_DIR/x11-display" ] || fail "Xwayland did not report DISPLAY"
+	display=$(cat "$XDG_RUNTIME_DIR/x11-display")
+
+	# Xwayland's first surface commit can race with association. Retry the
+	# map if sway never manages the window, as in floating-x11-size-hints.
+	for _ in 1 2 3; do
+		python3 "$WORK/hinted.py" "$1" "$display" > "$WORK/hinted.log" 2>&1 &
+		X11_PID=$!
+		if message=$(wait_query focused_name "$1"); then
+			return
+		fi
+		kill "$X11_PID" 2>/dev/null || true
+		wait "$X11_PID" 2>/dev/null || true
+	done
+	cat "$WORK/hinted.log"
+	fail "$message"
+}
+
 # expect NAME GOT WANT
 expect() {
 	echo "$1: $2"
@@ -120,6 +178,51 @@ wait_fits() {
 		sleep 0.2
 	done
 	fits "$1" "$(query "size(\"$2\")")" "$3" "$4"
+}
+
+# A client can re-commit after sway has reported the requested size. Wait
+# for a full second of matching samples before comparing two dimensions.
+settled_size() {
+	previous=
+	same=0
+	for _ in $(seq 50); do
+		size=$(query "size(\"$1\")")
+		if [ -n "$size" ] && [ "$size" = "$previous" ]; then
+			same=$((same + 1))
+			if [ "$same" -eq 5 ]; then
+				echo "$size"
+				return
+			fi
+		else
+			previous=$size
+			same=0
+		fi
+		sleep 0.2
+	done
+	echo "FAIL: size of $1 did not settle (last size: $size)" >&2
+	return 1
+}
+
+show_after_stashing() {
+	cmd "move scratchpad"
+	wait_query "where(\"$1\")" hidden
+	settled_size "$1" > /dev/null
+	cmd "scratchpad show"
+	wait_query focused_name "$1"
+}
+
+check_reshown_size() {
+	cmd "scratchpad show"
+	wait_query "where(\"$2\")" hidden
+	cmd "scratchpad show"
+	wait_query focused_name "$2"
+	again=$(settled_size "$2")
+	if [ "$again" = "$3" ]; then
+		echo "PASS: $1: kept $3"
+	else
+		echo "FAIL: $1: resized to $3, shown again at $again"
+		resize_failed=1
+	fi
 }
 
 focus_workspace_itself() {
@@ -230,4 +333,30 @@ cmd '[app_id="^p"] focus'
 expect criteria-focus-one "p1:$(query 'where("p1")') p2:$(query 'where("p2")')" \
 	"p1:1 p2:hidden"
 
+# Resizing a window after its first show must stop automatic refitting.
+# Check both resize paths even if one loses the resized dimensions.
+resize_failed=0
+new_session 1 'xwayland force
+exec_always echo "$DISPLAY" > "$XDG_RUNTIME_DIR/x11-display.tmp" && mv "$XDG_RUNTIME_DIR/x11-display.tmp" "$XDG_RUNTIME_DIR/x11-display"'
+open_hinted_x11 hint-set
+show_after_stashing hint-set
+settled_size hint-set > /dev/null
+cmd "resize set 503 px 405 px"
+resized=$(settled_size hint-set)
+# Base 10x10 with 7x13 increments rounds the request down to 500x400.
+expect x11-hints-resize-set-size "$resized" 500x400
+check_reshown_size x11-hints-resize-set hint-set "$resized"
+kill "$X11_PID"
+wait "$X11_PID" 2>/dev/null || true
+
+new_session 1
+open plain-grow
+show_after_stashing plain-grow
+fitted=$(settled_size plain-grow)
+cmd "resize grow width 100 px"
+resized=$(settled_size plain-grow)
+fits wayland-resize-grow-size "$resized" "$((${fitted%x*} + 100))" "${fitted#*x}"
+check_reshown_size wayland-resize-grow plain-grow "$resized"
+
+[ "$resize_failed" -eq 0 ] || fail "scratchpad did not keep the user's size"
 echo "PASS: scratchpad-like-i3"
