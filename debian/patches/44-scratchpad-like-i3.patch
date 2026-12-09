@@ -400,7 +400,7 @@ Last-Update: 2026-12-09
  
 --- a/sway/commands/resize.c
 +++ b/sway/commands/resize.c
-@@ -256,6 +256,7 @@ static struct cmd_results *resize_adjust
+@@ -256,6 +256,7 @@ static struct cmd_results *resize_adjust_floating_hints(
  	con->pending.content_y += grow_y;
  	con->pending.content_width += grow_width;
  	con->pending.content_height += grow_height;
@@ -408,7 +408,23 @@ Last-Update: 2026-12-09
  
  	arrange_container(con);
  
-@@ -577,6 +578,7 @@ static struct cmd_results *resize_set_fl
+@@ -318,6 +319,7 @@ static struct cmd_results *resize_adjust_floating(uint32_t axis,
+ 	con->pending.content_y += grow_y;
+ 	con->pending.content_width += grow_width;
+ 	con->pending.content_height += grow_height;
++	con->scratchpad_fresh = false;
+ 
+ 	arrange_container(con);
+ 
+@@ -504,6 +506,7 @@ static struct cmd_results *resize_set_floating_hints(struct sway_container *con,
+ 	con->pending.content_y += grow_y;
+ 	con->pending.content_width += grow_width;
+ 	con->pending.content_height += grow_height;
++	con->scratchpad_fresh = false;
+ 
+ 	arrange_container(con);
+ 
+@@ -577,6 +580,7 @@ static struct cmd_results *resize_set_floating(struct sway_container *con,
  	con->pending.content_y -= grow_height / 2;
  	con->pending.content_width += grow_width;
  	con->pending.content_height += grow_height;
