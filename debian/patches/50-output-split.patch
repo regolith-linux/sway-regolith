@@ -1033,7 +1033,24 @@ Last-Update: 2026-12-05
  	}
  
  	// Outputs get their initial workspace once all of them are enabled and
-@@ -1274,6 +1526,13 @@ out:
+@@ -1258,6 +1510,16 @@ static bool apply_resolved_output_configs(struct matched_output_config *configs,
+ 		if (cfg->output->enabled) {
+ 			output_ensure_workspace(cfg->output);
+ 		}
++		// So do the parts of a split output, which are outputs of their own
++		if (output_is_split(cfg->output)) {
++			list_t *parts = cfg->output->split.parts;
++			for (int i = 0; i < parts->length; i++) {
++				struct sway_output *part = parts->items[i];
++				if (part->enabled) {
++					output_ensure_workspace(part);
++				}
++			}
++		}
+ 	}
+ 
+ 	arrange_root();
+@@ -1274,6 +1536,13 @@ out:
  			wlr_scene_output_destroy(output->scene_output);
  			output->scene_output = NULL;
  		}
@@ -1047,7 +1064,7 @@ Last-Update: 2026-12-05
  	}
  	wlr_output_swapchain_manager_finish(&swapchain_mgr);
  	for (size_t idx = 0; idx < configs_len; idx++) {
-@@ -1310,7 +1569,9 @@ bool apply_output_configs(struct output_config **ocs, size_t ocs_len,
+@@ -1310,7 +1579,9 @@ bool apply_output_configs(struct output_config **ocs, size_t ocs_len,
  	int config_idx = 0;
  	struct sway_output *sway_output;
  	wl_list_for_each(sway_output, &root->all_outputs, link) {
@@ -1058,7 +1075,7 @@ Last-Update: 2026-12-05
  			configs_len--;
  			continue;
  		}
-@@ -1355,6 +1616,7 @@ void free_output_config(struct output_config *oc) {
+@@ -1355,6 +1626,7 @@ void free_output_config(struct output_config *oc) {
  	free(oc->background_option);
  	free(oc->background_fallback);
  	free(oc->mirror);
