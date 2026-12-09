@@ -1,0 +1,552 @@
+Description: Apply workspace assignments written with a number to every workspace with that number
+ Regolith names its workspaces "<number>:<icon>", so `workspace 3 output
+ HDMI-A-1` only pins workspace 3:<icon> in i3, which reads a line whose
+ name consists of digits only as covering every workspace with that
+ number. Sway matched only the exact name: the workspace opened on the
+ focused output, didn't come back to its output after a hot-plug, and
+ `workspace 3 gaps inner 40` was ignored. Renaming a workspace kept the
+ output preferences of its old name, and an output's replacement
+ workspace could take a number that was already in use.
+ .
+ Lines naming only a number (`workspace 3` or `workspace 03`) now also
+ apply to the workspaces with that number (3:mail, but not 13 or web3),
+ after the line with the workspace's full name, when a workspace is
+ created, when outputs come and go, and when an output's first or
+ replacement workspace is named. As in i3, moving such a workspace to
+ another output by hand doesn't override that assignment: it goes back
+ once its output reappears. A workspace pinned by its full name only
+ keeps sway's rules. Gaps come from the full-name line if there is one,
+ otherwise from the first numbered line that sets gaps.
+ .
+ rename rebuilds the output preferences from the new name and, as in i3,
+ moves the workspace to the output the new name is assigned to. The
+ focus stays where it is, and a visible workspace moved this way is
+ shown on its new output (with the sticky windows there) unless the
+ focus is on that output.
+ .
+ An output's replacement workspace skips names whose number is in use,
+ config lines that set only gaps, bindings and numbers assigned to
+ another output.
+ .
+ sway(5) documents the numbered lines and the rename move.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-11-30
+---
+--- a/include/sway/tree/workspace.h
++++ b/include/sway/tree/workspace.h
+@@ -48,6 +48,9 @@
+ 	list_t *floating;           // struct sway_container
+ 	list_t *tiling;             // struct sway_container
+ 	list_t *output_priority;
++	// Number of leading output_priority entries that moving the workspace by
++	// hand can't outrank (its outputs assigned by number)
++	int output_priority_fixed;
+ 	bool urgent;
+ 
+ 	struct sway_workspace_state current;
+@@ -55,6 +58,14 @@
+ 
+ struct workspace_config *workspace_find_config(const char *ws_name);
+ 
++/**
++ * Returns the output a workspace with the given name is currently assigned
++ * to: the first enabled output named by its `workspace <name> output` config,
++ * then by those of the configs naming only its number (`workspace 3 output`
++ * applies to `3:mail`). Returns NULL if none of them is enabled.
++ */
++struct sway_output *workspace_get_assigned_output(const char *ws_name);
++
+ struct sway_output *workspace_get_initial_output(const char *name);
+ 
+ struct sway_workspace *workspace_create(struct sway_output *output,
+@@ -89,12 +100,25 @@
+ 
+ bool workspace_is_empty(struct sway_workspace *ws);
+ 
++/**
++ * Records that the workspace was moved by hand from old_output to new_output:
++ * new_output takes the priority of old_output, but never ranks above the
++ * outputs the workspace is assigned to by a config naming only its number.
++ */
+ void workspace_output_raise_priority(struct sway_workspace *workspace,
+ 		struct sway_output *old_output, struct sway_output *new_output);
+ 
+ void workspace_output_add_priority(struct sway_workspace *workspace,
+ 		struct sway_output *output);
+ 
++/**
++ * Rebuilds the output priorities of the workspace from its name, discarding
++ * any earlier ones (e.g. after a rename): the outputs assigned to the name,
++ * followed by the given output (by name).
++ */
++void workspace_output_reset_priority(struct sway_workspace *workspace,
++		struct sway_output *output);
++
+ struct sway_output *workspace_output_get_highest_available(
+ 		struct sway_workspace *ws);
+ 
+--- a/sway/commands/rename.c
++++ b/sway/commands/rename.c
+@@ -5,9 +5,11 @@
+ #include "stringop.h"
+ #include "sway/commands.h"
+ #include "sway/config.h"
++#include "sway/input/seat.h"
+ #include "sway/ipc-server.h"
+ #include "sway/output.h"
+ #include "sway/desktop/launcher.h"
++#include "sway/tree/arrange.h"
+ #include "sway/tree/container.h"
+ #include "sway/tree/workspace.h"
+ #include "sway/tree/root.h"
+@@ -16,6 +18,77 @@
+ 	"Expected 'rename workspace <old_name> to <new_name>' or "
+ 	"'rename workspace to <new_name>'";
+ 
++/**
++ * Moves a renamed workspace to the output its new name is assigned to. The
++ * focus stays where it is: a focused workspace is shown on the new output,
++ * a visible one is shown there unless the focus is on that output, and a
++ * hidden one stays hidden. The old output is left as after `move workspace to
++ * output`.
++ */
++static void workspace_move_to_assigned_output(struct sway_workspace *workspace,
++		struct sway_output *output) {
++	struct sway_seat *seat = config->handler_context.seat;
++	struct sway_output *old_output = workspace->output;
++	struct sway_workspace *focused_ws = seat_get_focused_workspace(seat);
++	struct sway_node *focus = seat_get_focus_inactive(seat, &root->node);
++	bool focused = focused_ws == workspace;
++	bool show = focused || (workspace_is_visible(workspace) &&
++			(!focused_ws || focused_ws->output != output));
++	struct sway_workspace *new_output_old_ws =
++		output_get_active_workspace(output);
++
++	workspace_detach(workspace);
++	output_add_workspace(output, workspace);
++
++	// If moving the last workspace from the old output, create a new workspace
++	// on the old output
++	if (old_output->workspaces->length == 0) {
++		char *ws_name = workspace_next_name(old_output->wlr_output->name);
++		struct sway_workspace *ws = workspace_create(old_output, ws_name);
++		free(ws_name);
++		seat_set_raw_focus(seat, &ws->node);
++	}
++
++	if (focused) {
++		if (new_output_old_ws) {
++			workspace_consider_destroy(new_output_old_ws);
++		}
++		seat_set_focus(seat, seat_get_focus_inactive(seat, &workspace->node));
++	} else {
++		// Raise the workspace that ends up visible on the new output, then
++		// give the top of the focus stack back to the focused node
++		if (show) {
++			seat_set_raw_focus(seat, &workspace->node);
++		} else if (new_output_old_ws) {
++			seat_set_raw_focus(seat, &new_output_old_ws->node);
++		}
++		if (focus) {
++			seat_set_raw_focus(seat, focus);
++		}
++		if (show && new_output_old_ws) {
++			// Keep sticky windows on screen, as a workspace switch does
++			for (int i = 0; i < new_output_old_ws->floating->length; ++i) {
++				struct sway_container *floater =
++					new_output_old_ws->floating->items[i];
++				if (container_is_sticky(floater)) {
++					container_detach(floater);
++					workspace_add_floating(workspace, floater);
++					--i;
++				}
++			}
++			workspace_consider_destroy(new_output_old_ws);
++		}
++	}
++
++	output_sort_workspaces(output);
++	arrange_output(old_output);
++	arrange_output(output);
++	ipc_event_workspace(NULL, workspace, "move");
++	if (focused) {
++		seat_consider_warp_to_focus(seat);
++	}
++}
++
+ struct cmd_results *cmd_rename(int argc, char **argv) {
+ 	struct cmd_results *error = NULL;
+ 	if ((error = checkarg(argc, "rename", EXPECTED_AT_LEAST, 3))) {
+@@ -98,5 +171,14 @@
+ 	output_sort_workspaces(workspace->output);
+ 	ipc_event_workspace(NULL, workspace, "rename");
+ 
++	// Follow the outputs assigned to the new name, as if the workspace had
++	// just been created with it on its current output
++	workspace_output_reset_priority(workspace, workspace->output);
++	struct sway_output *assigned =
++		workspace_get_assigned_output(workspace->name);
++	if (assigned && assigned != workspace->output) {
++		workspace_move_to_assigned_output(workspace, assigned);
++	}
++
+ 	return cmd_results_new(CMD_SUCCESS, NULL);
+ }
+--- a/sway/sway.5.scd
++++ b/sway/sway.5.scd
+@@ -316,7 +316,9 @@
+ 	otherwise according to the priority stated in *sway*(1).
+ 
+ *rename* workspace [<old_name>] to <new_name>
+-	Rename either <old_name> or the focused workspace to the <new_name>
++	Rename either <old_name> or the focused workspace to the <new_name>. If
++	<new_name> is assigned to an available output other than the current one
++	(see *workspace* <name> output), the workspace is moved there.
+ 
+ *resize* shrink|grow width|height [<amount> [px|ppt]]
+ 	Resizes the currently focused container by _amount_, specified in pixels or
+@@ -998,6 +1000,12 @@
+ 	Specifies that workspace _name_ should have the given gaps settings when it
+ 	is created.
+ 
++	If _name_ consists of digits only, the settings also apply to every
++	workspace whose name starts with the same number (e.g. _workspace 3_
++	applies to _3:mail_ and _03_, but not to _13_), unless the workspace has
++	settings for its full name. The first such numbered setting that sets any
++	gaps is used.
++
+ 	This command does not affect existing workspaces. To alter the gaps of an
+ 	existing workspace, use the _gaps_ command.
+ 
+@@ -1009,6 +1017,14 @@
+ 	higher priority output. _primary_ and _nonprimary_ can be listed as well
+ 	(see *primary* in *sway-output*(5)).
+ 
++	If _name_ consists of digits only, the outputs are also used for every
++	workspace whose name starts with the same number (e.g. _workspace 3_
++	applies to _3:mail_ and _03_, but not to _13_), after the outputs given for
++	the workspace's full name. Moving such a workspace to another output by
++	hand doesn't override them:
++	once the output it is assigned to becomes available again, the workspace
++	is moved back to it.
++
+ 	This command does not affect existing workspaces. To move an existing
+ 	workspace, use the _move_ command in combination with the _workspace_
+ 	criteria (non-empty workspaces only) or _workspace_ command (to switch
+--- a/sway/tree/workspace.c
++++ b/sway/tree/workspace.c
+@@ -30,17 +30,142 @@
+ 	return NULL;
+ }
+ 
++/**
++ * Returns the number a workspace name starts with: its leading ASCII digits
++ * read as a decimal value, or -1 if it doesn't start with a digit or the value
++ * doesn't fit in an int (the "num" reported over IPC). If end is not NULL, it
++ * is set to the first character after the digits.
++ */
++static int workspace_name_number(const char *name, const char **end) {
++	long long number = 0;
++	const char *p = name;
++	for (; *p >= '0' && *p <= '9'; ++p) {
++		if (number <= INT_MAX) {
++			number = number * 10 + (*p - '0');
++		}
++	}
++	if (end) {
++		*end = p;
++	}
++	return p == name || number > INT_MAX ? -1 : (int)number;
++}
++
++/**
++ * Returns whether a workspace config is a numbered one (its name consists of
++ * digits only, like `workspace 3 output HDMI-A-1`) that applies to the
++ * workspace with the given name and number, the way i3 matches workspace
++ * assignments: `workspace 3` applies to `3:mail`. A config spelling out the
++ * workspace's whole name is an exact one, not a numbered one.
++ */
++static bool workspace_config_matches_number(const struct workspace_config *wsc,
++		const char *ws_name, int number) {
++	const char *end;
++	return number >= 0 &&
++		workspace_name_number(wsc->workspace, &end) == number &&
++		*end == '\0' && strcmp(wsc->workspace, ws_name) != 0;
++}
++
++/**
++ * Returns the outputs assigned to a workspace name, in order of preference:
++ * those of the config with the exact name, then those of each numbered config
++ * that applies to it, in config order. The list borrows the names from the
++ * configs. If by_number is not NULL, it is set to whether a numbered config
++ * names an output other than "*".
++ */
++static list_t *workspace_assigned_outputs(const char *ws_name,
++		bool *by_number) {
++	list_t *outputs = create_list();
++	struct workspace_config *exact = workspace_find_config(ws_name);
++	if (exact) {
++		list_cat(outputs, exact->outputs);
++	}
++	bool numbered = false;
++	int number = workspace_name_number(ws_name, NULL);
++	for (int i = 0; i < config->workspace_configs->length; ++i) {
++		struct workspace_config *wsc = config->workspace_configs->items[i];
++		if (!workspace_config_matches_number(wsc, ws_name, number)) {
++			continue;
++		}
++		list_cat(outputs, wsc->outputs);
++		for (int j = 0; j < wsc->outputs->length && !numbered; ++j) {
++			numbered = strcmp(wsc->outputs->items[j], "*") != 0;
++		}
++	}
++	if (by_number) {
++		*by_number = numbered;
++	}
++	return outputs;
++}
++
++struct sway_output *workspace_get_assigned_output(const char *ws_name) {
++	list_t *outputs = workspace_assigned_outputs(ws_name, NULL);
++	struct sway_output *output = NULL;
++	for (int i = 0; i < outputs->length && !output; ++i) {
++		output = output_by_name_or_id(outputs->items[i]);
++	}
++	list_free(outputs);
++	return output;
++}
++
++static bool workspace_config_has_gaps(const struct workspace_config *wsc) {
++	return wsc->gaps_inner != INT_MIN ||
++		wsc->gaps_outer.top != INT_MIN ||
++		wsc->gaps_outer.right != INT_MIN ||
++		wsc->gaps_outer.bottom != INT_MIN ||
++		wsc->gaps_outer.left != INT_MIN;
++}
++
++/**
++ * Returns the config that provides the gaps of a new workspace: the config
++ * with the exact name if there is one, otherwise the first numbered config
++ * that applies to it and sets any gaps.
++ */
++static struct workspace_config *workspace_gaps_config(const char *ws_name) {
++	struct workspace_config *exact = workspace_find_config(ws_name);
++	if (exact) {
++		return exact;
++	}
++	int number = workspace_name_number(ws_name, NULL);
++	for (int i = 0; i < config->workspace_configs->length; ++i) {
++		struct workspace_config *wsc = config->workspace_configs->items[i];
++		if (workspace_config_matches_number(wsc, ws_name, number) &&
++				workspace_config_has_gaps(wsc)) {
++			return wsc;
++		}
++	}
++	return NULL;
++}
++
++static int find_output(const void *id1, const void *id2) {
++	return strcmp(id1, id2);
++}
++
++/**
++ * Appends the outputs assigned to the workspace's name to its output
++ * priorities, skipping wildcards and outputs already listed.
++ */
++static void workspace_output_add_assigned(struct sway_workspace *ws) {
++	bool by_number = false;
++	list_t *assigned = workspace_assigned_outputs(ws->name, &by_number);
++	for (int i = 0; i < assigned->length; ++i) {
++		char *name = assigned->items[i];
++		if (strcmp(name, "*") != 0 &&
++				list_seq_find(ws->output_priority, find_output, name) < 0) {
++			list_add(ws->output_priority, strdup(name));
++		}
++	}
++	list_free(assigned);
++
++	// Like in i3, moving the workspace by hand doesn't outrank the outputs it
++	// is assigned to by number
++	ws->output_priority_fixed = by_number ? ws->output_priority->length : 0;
++}
++
+ struct sway_output *workspace_get_initial_output(const char *name) {
+ 	// Check workspace configs for a workspace<->output pair
+-	struct workspace_config *wsc = workspace_find_config(name);
+-	if (wsc) {
+-		for (int i = 0; i < wsc->outputs->length; i++) {
+-			struct sway_output *output =
+-				output_by_name_or_id(wsc->outputs->items[i]);
+-			if (output) {
+-				return output;
+-			}
+-		}
++	struct sway_output *assigned = workspace_get_assigned_output(name);
++	if (assigned) {
++		return assigned;
+ 	}
+ 	// Otherwise try to put it on the focused output
+ 	struct sway_seat *seat = input_manager_current_seat();
+@@ -93,7 +218,7 @@
+ 	ws->gaps_outer = config->gaps_outer;
+ 	ws->gaps_inner = config->gaps_inner;
+ 	if (name) {
+-		struct workspace_config *wsc = workspace_find_config(name);
++		struct workspace_config *wsc = workspace_gaps_config(name);
+ 		if (wsc) {
+ 			if (wsc->gaps_outer.top != INT_MIN) {
+ 				ws->gaps_outer.top = wsc->gaps_outer.top;
+@@ -110,17 +235,11 @@
+ 			if (wsc->gaps_inner != INT_MIN) {
+ 				ws->gaps_inner = wsc->gaps_inner;
+ 			}
+-
+-			// Add output priorities
+-			for (int i = 0; i < wsc->outputs->length; ++i) {
+-				char *name = wsc->outputs->items[i];
+-				if (strcmp(name, "*") != 0) {
+-					list_add(ws->output_priority, strdup(name));
+-				}
+-			}
+ 		}
+ 	}
+ 
++	workspace_output_add_assigned(ws);
++
+ 	// If not already added, add the output to the lowest priority
+ 	workspace_output_add_priority(ws, output);
+ 
+@@ -192,22 +311,28 @@
+ 
+ static bool workspace_valid_on_output(const char *output_name,
+ 		const char *ws_name) {
+-	struct workspace_config *wsc = workspace_find_config(ws_name);
+ 	struct sway_output *output = output_by_name_or_id(output_name);
+ 	if (!output) {
+ 		return false;
+ 	}
+-	if (!wsc) {
+-		return true;
+-	}
++	struct sway_output *assigned = workspace_get_assigned_output(ws_name);
++	return !assigned || assigned == output;
++}
+ 
+-	for (int i = 0; i < wsc->outputs->length; i++) {
+-		if (output_match_name_or_id(output, wsc->outputs->items[i])) {
+-			return true;
+-		}
+-	}
++static bool _workspace_has_number(struct sway_workspace *ws, void *data) {
++	return workspace_name_number(ws->name, NULL) == *(int *)data;
++}
+ 
+-	return false;
++/**
++ * Returns whether a workspace name can't be used for a new workspace because
++ * a workspace with that name or, for numbered names, that number exists.
++ */
++static bool workspace_name_taken(const char *ws_name) {
++	if (workspace_by_name(ws_name)) {
++		return true;
++	}
++	int number = workspace_name_number(ws_name, NULL);
++	return number >= 0 && root_find_workspace(_workspace_has_number, &number);
+ }
+ 
+ static void workspace_name_from_binding(const struct sway_binding * binding,
+@@ -263,8 +388,8 @@
+ 			}
+ 		}
+ 
+-		// Make sure that the workspace doesn't already exist
+-		if (workspace_by_name(_target)) {
++		// Make sure that neither the workspace nor its number already exist
++		if (workspace_name_taken(_target)) {
+ 			free(_target);
+ 			free(dup);
+ 			return;
+@@ -315,31 +440,34 @@
+ 	for (int i = 0; i < config->workspace_configs->length; ++i) {
+ 		// Unlike with bindings, this does not guarantee order
+ 		const struct workspace_config *wsc = config->workspace_configs->items[i];
+-		if (workspace_by_name(wsc->workspace)) {
++		// Only offer a workspace whose config assigns outputs of its own (not
++		// one that only sets gaps), and only to the output it is assigned to
++		if (wsc->outputs->length == 0 ||
++				workspace_name_taken(wsc->workspace)) {
+ 			continue;
+ 		}
+-		bool found = false;
+-		for (int j = 0; j < wsc->outputs->length; ++j) {
+-			if (output_match_name_or_id(output, wsc->outputs->items[j])) {
+-				found = true;
+-				free(target);
+-				target = strdup(wsc->workspace);
+-				break;
+-			}
+-		}
+-		if (found) {
++		if (workspace_get_assigned_output(wsc->workspace) == output) {
++			free(target);
++			target = strdup(wsc->workspace);
+ 			break;
+ 		}
+ 	}
+ 	if (target != NULL) {
+ 		return target;
+ 	}
+-	// As a fall back, use the next available number
++	// As a fall back, use the next available number that isn't assigned to
++	// another output
+ 	char name[12] = "";
+-	unsigned int ws_num = 1;
+-	do {
+-		snprintf(name, sizeof(name), "%u", ws_num++);
+-	} while (workspace_by_number(name));
++	for (int ws_num = 1; ws_num < INT_MAX; ++ws_num) {
++		snprintf(name, sizeof(name), "%d", ws_num);
++		if (workspace_name_taken(name)) {
++			continue;
++		}
++		struct sway_output *assigned = workspace_get_assigned_output(name);
++		if (!assigned || assigned == output) {
++			break;
++		}
++	}
+ 	return strdup(name);
+ }
+ 
+@@ -634,6 +762,9 @@
+ 	if (old_index < 0) {
+ 		return;
+ 	}
++	if (old_index < ws->output_priority_fixed) {
++		old_index = ws->output_priority_fixed;
++	}
+ 
+ 	int new_index = workspace_output_get_priority(ws, output);
+ 	if (new_index < 0) {
+@@ -656,6 +787,21 @@
+ 	}
+ }
+ 
++void workspace_output_reset_priority(struct sway_workspace *ws,
++		struct sway_output *output) {
++	list_free_items_and_destroy(ws->output_priority);
++	ws->output_priority = create_list();
++	workspace_output_add_assigned(ws);
++
++	// Then the output the workspace is on. It is recorded by name, not by
++	// identifier: identifiers aren't unique (outputs without EDID data all
++	// read "Unknown Unknown Unknown"), and the workspace must come back to
++	// this very output.
++	if (workspace_output_get_priority(ws, output) < 0) {
++		list_add(ws->output_priority, strdup(output->wlr_output->name));
++	}
++}
++
+ struct sway_output *workspace_output_get_highest_available(
+ 		struct sway_workspace *ws) {
+ 	for (int i = 0; i < ws->output_priority->length; i++) {

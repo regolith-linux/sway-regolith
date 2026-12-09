@@ -1,0 +1,112 @@
+#!/bin/sh
+# 40-floating-follow-output-resize: a floating window stays on its output
+# when the output changes mode or scale without moving, and so still lands
+# on a visible output when that output is disabled later (lid close). As in
+# i3 4.25.1, the window keeps its relative position. Showing and hiding a
+# bar with gaps does not make it drift.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+
+# new_session [EXTRA]: restart headless sway with two 1280x800 outputs side
+# by side and EXTRA config lines.
+new_session() {
+	if [ -n "${SWAY_PID:-}" ]; then
+		kill "$SWAY_PID" 2>/dev/null || true
+		wait "$SWAY_PID" 2>/dev/null || true
+	fi
+	SESSION=$((${SESSION:-0} + 1))
+	export XDG_RUNTIME_DIR="$WORK/run-$SESSION"
+	mkdir -m 700 "$XDG_RUNTIME_DIR"
+	export WLR_HEADLESS_OUTPUTS=2
+	unset SWAYSOCK WAYLAND_DISPLAY
+	cat > "$WORK/config" <<-EOF
+	xwayland disable
+	default_border normal
+	focus_follows_mouse no
+	mouse_warping none
+	output HEADLESS-1 mode --custom 1280x800 position 0 0
+	output HEADLESS-2 mode --custom 1280x800 position 1280 0
+	workspace 1 output HEADLESS-1
+	workspace 2 output HEADLESS-2
+	${1:-}
+	EOF
+	start_sway "$WORK/config"
+	for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+		case "$socket" in *.lock) continue ;; esac
+		export WAYLAND_DISPLAY="${socket##*/}"
+	done
+	cmd "workspace 2"
+	foot --app-id f sleep infinity > /dev/null 2>&1 &
+	i=0
+	until swaymsg -t get_tree -r | jq -e \
+			'.. | objects | select(.app_id? == "f" and .focused)' > /dev/null; do
+		i=$((i + 1))
+		[ "$i" -le 50 ] || fail "window f did not appear"
+		sleep 0.2
+	done
+	cmd "floating enable"
+	cmd "resize set 300 200"
+	# right half of HEADLESS-2
+	cmd "move absolute position 2200 450"
+}
+
+cmd() {
+	swaymsg "$1" > /dev/null || fail "command failed: $1"
+	sleep 0.3
+}
+
+pos() {
+	swaymsg -t get_tree -r |
+		jq -r 'first(.. | objects | select(.app_id? == "f")) | "\(.rect.x) \(.rect.y)"'
+}
+
+# visible: names of the active outputs the window f overlaps
+visible() {
+	{ swaymsg -t get_tree -r; swaymsg -t get_outputs -r; } | jq -rs '
+		(first(.[0] | .. | objects | select(.app_id? == "f")) | .rect) as $w
+		| [.[1][] | select(.active) | .name as $n | .rect
+			| select($w.x < .x + .width and $w.x + $w.width > .x
+				and $w.y < .y + .height and $w.y + $w.height > .y) | $n]
+		| join(",")'
+}
+
+# expect_on WHAT OUTPUT: the window f overlaps OUTPUT
+expect_on() {
+	got=$(visible)
+	echo "$1: window at $(pos), on '$got'"
+	[ "$got" = "$2" ] || fail "$1: expected the window on $2"
+}
+
+new_session
+expect_on "start" HEADLESS-2
+cmd "output HEADLESS-2 mode --custom 640x400"
+expect_on "output shrunk to 640x400" HEADLESS-2
+
+new_session
+cmd "output HEADLESS-2 scale 2"
+expect_on "output at scale 2" HEADLESS-2
+cmd "output HEADLESS-2 disable"
+expect_on "output at scale 2 then disabled" HEADLESS-1
+
+# A top bar with gaps: the window must come back to where it was each time
+# the bar is hidden.
+new_session "gaps inner 10
+bar {
+	position top
+	mode invisible
+	status_command while :; do echo x; sleep 60; done
+}"
+start=$(pos)
+for i in 1 2 3; do
+	cmd "bar mode dock"
+	sleep 0.5
+	cmd "bar mode invisible"
+	sleep 0.5
+	got=$(pos)
+	echo "bar shown and hidden $i time(s): window at $got"
+	[ "$got" = "$start" ] || fail "window drifted from $start to $got"
+done
+
+echo "PASS: floating-output-resize"

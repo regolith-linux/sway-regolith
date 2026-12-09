@@ -76,10 +76,30 @@ Tests: output-mirroring-manager
 Depends: sway-regolith, dbus, jq, wlr-randr
 Restrictions: allow-stderr
 
+Tests: swaynag-keyboard-control
+Depends: sway-regolith, dbus, foot, jq, wtype, fonts-dejavu-core
+Restrictions: allow-stderr
+
 Tests: swaybar-font-height
 Depends: sway-regolith, dbus, grim, python3, fonts-dejavu-core
 Restrictions: allow-stderr
 
 Tests: floating-x11-size-hints
 Depends: sway-regolith, xwayland, python3, python3-xlib, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: workspace-assignments-by-number
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: click-assist
+Depends: sway-regolith, dbus, python3, wev
+Restrictions: allow-stderr
+
+Tests: primary-output
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: floating-output-resize
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
 Restrictions: allow-stderr
