@@ -24,9 +24,11 @@
 23-swaynag-keyboard-control.patch
 27-swaybar-font-height-freeze.patch
 25-tiling-drag-i3-modes.patch
+48-floating-x11-size-hints.patch
 33-swaybar-mouse-dispatch-i3bar-parity.patch
 45-click-assist.patch
 34-primary-output.patch
 40-floating-follow-output-resize.patch
 37-workspace-assignments-by-number.patch
 38-resize-share-like-i3.patch
+42-command-failures-like-i3.patch

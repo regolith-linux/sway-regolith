@@ -84,6 +84,10 @@ Tests: swaybar-font-height
 Depends: sway-regolith, dbus, grim, python3, fonts-dejavu-core
 Restrictions: allow-stderr
 
+Tests: floating-x11-size-hints
+Depends: sway-regolith, xwayland, python3, python3-xlib, fonts-dejavu-core
+Restrictions: allow-stderr
+
 Tests: workspace-assignments-by-number
 Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
 Restrictions: allow-stderr
@@ -101,5 +105,9 @@ Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
 Restrictions: allow-stderr
 
 Tests: resize-share-like-i3
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: command-failures
 Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
 Restrictions: allow-stderr
