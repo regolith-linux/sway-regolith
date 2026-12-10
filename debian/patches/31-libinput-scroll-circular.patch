@@ -1,0 +1,72 @@
+Description: Handle libinput's circular scroll method
+ libinput 1.32 adds LIBINPUT_CONFIG_SCROLL_CIRCULAR to enum
+ libinput_config_scroll_method. The switch over the scroll method in
+ describe_libinput_device has no case for it, so sway fails to build
+ against libinput 1.32 headers with -Werror=switch (werror is on by
+ default, and debian/rules only relaxes deprecated-declarations).
+ With the upstream commit the input command accepts scroll_method
+ circular and get_inputs reports it, when sway is built against a
+ libinput that has it. Against an older libinput nothing changes.
+ .
+ Backported from upstream (not in any release yet; sway 1.12 lacks it).
+ The code hunks are the upstream ones; the meson.build context is
+ refreshed for 13-a11y-keyboard-monitor.patch, which adds the HAVE_A11Y
+ line above the libinput symbol list.
+Author: Ferdinand Bachmann <ferdinand.bachmann@yrlf.at>
+Origin: upstream, https://github.com/swaywm/sway/commit/1652c54b73f67df17b7b4ab0b0f7048204aa8104
+Forwarded: not-needed
+Applied-Upstream: 1652c54b73f67df17b7b4ab0b0f7048204aa8104
+---
+diff --git a/meson.build b/meson.build
+index a8138c15..73dcbd03 100644
+--- a/meson.build
++++ b/meson.build
+@@ -121,7 +121,7 @@ conf_data.set10('HAVE_LIBELOGIND', sdbus.found() and sdbus.name() == 'libelogind
+ conf_data.set10('HAVE_BASU', sdbus.found() and sdbus.name() == 'basu')
+ conf_data.set10('HAVE_TRAY', have_tray)
+ conf_data.set10('HAVE_A11Y', have_a11y)
+-foreach sym : ['LIBINPUT_CONFIG_ACCEL_PROFILE_CUSTOM', 'LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_STICKY', 'LIBINPUT_SWITCH_KEYPAD_SLIDE']
++foreach sym : ['LIBINPUT_CONFIG_ACCEL_PROFILE_CUSTOM', 'LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_STICKY', 'LIBINPUT_SWITCH_KEYPAD_SLIDE', 'LIBINPUT_CONFIG_SCROLL_CIRCULAR']
+ 	conf_data.set10('HAVE_' + sym, cc.has_header_symbol('libinput.h', sym, dependencies: libinput))
+ endforeach
+ 
+diff --git a/sway/commands/input/scroll_method.c b/sway/commands/input/scroll_method.c
+index cd8b5f7a..9320182b 100644
+--- a/sway/commands/input/scroll_method.c
++++ b/sway/commands/input/scroll_method.c
+@@ -22,9 +22,19 @@ struct cmd_results *input_cmd_scroll_method(int argc, char **argv) {
+ 		ic->scroll_method = LIBINPUT_CONFIG_SCROLL_EDGE;
+ 	} else if (strcasecmp(argv[0], "on_button_down") == 0) {
+ 		ic->scroll_method = LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN;
++#if HAVE_LIBINPUT_CONFIG_SCROLL_CIRCULAR
++	} else if (strcasecmp(argv[0], "circular") == 0) {
++		ic->scroll_method = LIBINPUT_CONFIG_SCROLL_CIRCULAR;
++#endif
+ 	} else {
++#if HAVE_LIBINPUT_CONFIG_SCROLL_CIRCULAR
++		return cmd_results_new(CMD_INVALID,
++			"Expected 'scroll_method "
++			"<none|two_finger|edge|on_button_down|circular>'");
++#else
+ 		return cmd_results_new(CMD_INVALID,
+ 			"Expected 'scroll_method <none|two_finger|edge|on_button_down>'");
++#endif
+ 	}
+ 
+ 	return cmd_results_new(CMD_SUCCESS, NULL);
+diff --git a/sway/ipc-json.c b/sway/ipc-json.c
+index fec701b3..4c1c6d40 100644
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -1074,6 +1074,11 @@ static json_object *describe_libinput_device(struct libinput_device *device) {
+ 		case LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN:
+ 			scroll_method = "on_button_down";
+ 			break;
++#if HAVE_LIBINPUT_CONFIG_SCROLL_CIRCULAR
++		case LIBINPUT_CONFIG_SCROLL_CIRCULAR:
++			scroll_method = "circular";
++			break;
++#endif
+ 		}
+ 		json_object_object_add(object, "scroll_method",
+ 				json_object_new_string(scroll_method));
