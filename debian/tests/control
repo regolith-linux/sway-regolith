@@ -59,3 +59,23 @@ Restrictions: allow-stderr
 Tests: move-direction-ppt
 Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
 Restrictions: allow-stderr
+
+Tests: keyboard-lock-state
+Depends: sway-regolith, xvfb, python3, python3-xlib, wev
+Restrictions: allow-stderr
+
+Tests: swaybar-font-height
+Depends: sway-regolith, dbus, grim, python3, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: tiling-drag-i3-modes
+Depends: sway-regolith, dbus, foot, python3, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: output-mirroring
+Depends: sway-regolith, dbus, jq, grim, python3, wayland-utils
+Restrictions: allow-stderr
+
+Tests: output-mirroring-manager
+Depends: sway-regolith, dbus, jq, wlr-randr
+Restrictions: allow-stderr
