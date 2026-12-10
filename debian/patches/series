@@ -17,3 +17,9 @@
 17-sticky-keeps-focus-on-workspace-switch.patch
 18-move-direction-ppt.patch
 23-swaynag-keyboard-control.patch
+30-keyboard-lock-state.patch
+27-swaybar-font-height-freeze.patch
+25-tiling-drag-i3-modes.patch
+14-output-mirroring.patch
+24-output-mirroring-manager.patch
+31-libinput-scroll-circular.patch
