@@ -9,9 +9,6 @@ Description: Place and focus new windows like i3
     assignment first and then moves the window to the output.
   - assign ... output left|right|up|down|current didn't work: the names
     were only looked up as output names.
-  - assign ... next (or prev, current, back_and_forth, ...) went to the
-    workspace that name designates in the workspace command. i3 takes the
-    name literally.
   - A window opened on a workspace without focus was put next to the
     split that last had the focus there, not inside it.
   - no_focus caught the first window of an empty workspace when the
@@ -22,9 +19,12 @@ Description: Place and focus new windows like i3
  .
  With this patch, assignments are applied before a fullscreen request
  on a given output (which is used only when no assignment matches). The
- first matching workspace assignment is applied, taking the name
- literally (assign ... number N keeps its meaning), and the window is
- marked urgent if no output shows that workspace. Then the first
+ first matching workspace assignment is applied, and the window is
+ marked urgent if no output shows that workspace. Special workspace
+ names (next, prev, next_on_output, prev_on_output, current,
+ back_and_forth) keep the meaning they have in the workspace command, as
+ sway always did, for compatibility with existing configs; i3 takes them
+ literally. Then the first
  matching output assignment moves it to the workspace the output shows,
  and the assigned workspace is closed if that left it empty and hidden.
  Directions are resolved as in i3's get_output_next_wrap(): the nearest
@@ -38,28 +38,13 @@ Description: Place and focus new windows like i3
  window that would be the only one of the focused workspace is focused
  whatever no_focus says. X11 windows with _NET_WM_USER_TIME 0 aren't
  focused unless they are opened fullscreen, as in i3. sway(5) is
- updated, including the new meaning of back_and_forth in assign.
+ updated.
 Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
 Bug: https://github.com/swaywm/sway/issues/9384
 Forwarded: no
 Applied-Upstream: no
-Last-Update: 2026-11-30
+Last-Update: 2026-12-10
 ---
---- a/include/sway/tree/workspace.h
-+++ b/include/sway/tree/workspace.h
-@@ -88,6 +88,12 @@ struct sway_workspace *workspace_by_number(const char* name);
- 
- struct sway_workspace *workspace_by_name(const char*);
- 
-+/**
-+ * Find a workspace by its name, without interpreting special names such as
-+ * "next" or "back_and_forth".
-+ */
-+struct sway_workspace *workspace_by_literal_name(const char *name);
-+
- struct sway_workspace *workspace_output_next(struct sway_workspace *current);
- 
- struct sway_workspace *workspace_next(struct sway_workspace *current);
 --- a/include/sway/xwayland.h
 +++ b/include/sway/xwayland.h
 @@ -16,6 +16,7 @@ enum atom_name {
@@ -118,7 +103,7 @@ Last-Update: 2026-11-30
 +}
 --- a/sway/sway.5.scd
 +++ b/sway/sway.5.scd
-@@ -450,17 +450,28 @@ runtime.
+@@ -450,17 +450,29 @@ runtime.
  
  *assign* <criteria> [→] [workspace] [number] <workspace>
  	Assigns windows matching _criteria_ (see *CRITERIA* for details) to
@@ -129,8 +114,9 @@ Last-Update: 2026-11-30
 -
 -*assign* <criteria> [→] output left|right|up|down|<name>
 +	_workspace_ when they are opened. The → (U+2192) is optional and cosmetic.
-+	The workspace name is taken literally: special names such as _next_,
-+	_prev_, _current_ or _back_and_forth_ name a workspace called that. With
++	As in the *workspace* command, _next_, _prev_, _next_on_output_,
++	_prev_on_output_, _current_ and _back_and_forth_ refer to those workspaces
++	rather than to workspaces with those names (i3 takes them literally). With
 +	_number_, an existing workspace with that number is used, otherwise a
 +	workspace with the given name is created. A window assigned to a workspace
 +	that isn't shown on any output is marked urgent.
@@ -157,7 +143,7 @@ Last-Update: 2026-11-30
  
  *bindsym* [--whole-window] [--border] [--exclude-titlebar] [--release] [--locked] \
  [--to-code] [--input-device=<device>] [--no-warn] [--no-repeat] [--inhibited] \
-@@ -935,7 +946,9 @@ The default colors are:
+@@ -935,7 +947,9 @@ The default colors are:
  
  *no_focus* <criteria>
  	Prevents windows matching <criteria> from being focused automatically when
@@ -170,7 +156,7 @@ Last-Update: 2026-11-30
  	For details on output subcommands, see *sway-output*(5).
 --- a/sway/tree/view.c
 +++ b/sway/tree/view.c
-@@ -564,47 +564,175 @@ void view_assign_ctx(struct sway_view *view, struct launcher_ctx *ctx) {
+@@ -564,47 +564,181 @@ void view_assign_ctx(struct sway_view *view, struct launcher_ctx *ctx) {
  	view->ctx = ctx;
  }
  
@@ -304,8 +290,8 @@ Last-Update: 2026-11-30
 +
 +	struct sway_workspace *ws = NULL;
 +	if (ws_criteria) {
-+		// The workspace is taken literally: an assignment to "next" goes to a
-+		// workspace called "next"
++		// Special names such as "next" or "back_and_forth" keep the meaning
++		// they have in the workspace command, as sway always did
 +		if (ws_criteria->type == CT_ASSIGN_WORKSPACE_NUMBER) {
 +			ws = workspace_by_number(ws_criteria->target);
  		} else {
@@ -321,15 +307,22 @@ Last-Update: 2026-11-30
 -					}
 -				} else {
 -					ws = workspace_create(NULL, criteria->target);
--				}
-+			ws = workspace_by_literal_name(ws_criteria->target);
++			ws = workspace_by_name(ws_criteria->target);
 +		}
 +		if (!ws) {
-+			ws = workspace_create(NULL, ws_criteria->target);
-+		}
++			if (strcasecmp(ws_criteria->target, "back_and_forth") == 0) {
++				if (seat->prev_workspace_name) {
++					ws = workspace_create(NULL, seat->prev_workspace_name);
+ 				}
++			} else {
++				ws = workspace_create(NULL, ws_criteria->target);
+ 			}
+-			break;
+ 		}
 +		// A view assigned to a workspace that no output shows is urgent
 +		*urgent = ws && !workspace_is_visible(ws);
-+	}
+ 	}
+-	list_free(criterias);
 +
 +	if (output_criteria) {
 +		struct sway_output *reference = NULL;
@@ -346,12 +339,10 @@ Last-Update: 2026-11-30
 +		if (output_ws) {
 +			if (ws && ws != output_ws) {
 +				workspace_consider_destroy(ws);
- 			}
--			break;
++			}
 +			ws = output_ws;
- 		}
- 	}
--	list_free(criterias);
++		}
++	}
 +
  	if (ws) {
  		view_assign_ctx(view, NULL);
@@ -370,7 +361,7 @@ Last-Update: 2026-11-30
  	if (ws) {
  		view_assign_ctx(view, NULL);
  		return ws;
-@@ -632,9 +760,12 @@ static void update_ext_foreign_toplevel(struct sway_view *view) {
+@@ -632,9 +766,12 @@ static void update_ext_foreign_toplevel(struct sway_view *view) {
  	wlr_ext_foreign_toplevel_handle_v1_update_state(view->ext_foreign_toplevel, &toplevel_state);
  }
  
@@ -384,7 +375,7 @@ Last-Update: 2026-11-30
  	struct sway_workspace *prev_ws = seat_get_focused_workspace(seat);
  	struct sway_workspace *map_ws = view->container->pending.workspace;
  
-@@ -654,12 +785,8 @@ static bool should_focus(struct sway_view *view) {
+@@ -654,12 +791,8 @@ static bool should_focus(struct sway_view *view) {
  
  	// If the view is the only one in the focused workspace, it'll get focus
  	// regardless of any no_focus criteria.
@@ -399,7 +390,7 @@ Last-Update: 2026-11-30
  	}
  
  	// Check no_focus criteria
-@@ -764,11 +891,12 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+@@ -764,11 +897,12 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
  		}
  	}
  
@@ -417,7 +408,7 @@ Last-Update: 2026-11-30
  		struct sway_output *output = fullscreen_output->data;
  		ws = output_get_active_workspace(output);
  	}
-@@ -806,6 +934,18 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+@@ -806,6 +940,18 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
  			}
  		} else {
  			target_sibling = node->sway_container;
@@ -436,7 +427,7 @@ Last-Update: 2026-11-30
  		}
  	}
  
-@@ -877,6 +1017,10 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+@@ -877,6 +1023,10 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
  		}
  	}
  
@@ -447,7 +438,7 @@ Last-Update: 2026-11-30
  	view_execute_criteria(view);
  
  	bool set_focus = should_focus(view);
-@@ -886,6 +1030,10 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+@@ -886,6 +1036,10 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
  	if ((xsurface = wlr_xwayland_surface_try_from_wlr_surface(wlr_surface))) {
  		set_focus &= wlr_xwayland_surface_icccm_input_model(xsurface) !=
  				WLR_ICCCM_INPUT_MODEL_NONE;
@@ -458,21 +449,3 @@ Last-Update: 2026-11-30
  	}
  #endif
  
---- a/sway/tree/workspace.c
-+++ b/sway/tree/workspace.c
-@@ -512,10 +512,14 @@ struct sway_workspace *workspace_by_name(const char *name) {
- 		return root_find_workspace(_workspace_by_name,
- 				(void*)seat->prev_workspace_name);
- 	} else {
--		return root_find_workspace(_workspace_by_name, (void*)name);
-+		return workspace_by_literal_name(name);
- 	}
- }
- 
-+struct sway_workspace *workspace_by_literal_name(const char *name) {
-+	return root_find_workspace(_workspace_by_name, (void *)name);
-+}
-+
- static int workspace_get_number(struct sway_workspace *workspace) {
- 	char *endptr = NULL;
- 	errno = 0;

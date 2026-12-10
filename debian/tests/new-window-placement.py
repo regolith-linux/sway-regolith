@@ -2,8 +2,9 @@
 """41-new-window-placement-like-i3: where a new window opens and whether it
 takes the focus, as in i3 4.25: urgency for windows assigned to a hidden
 workspace, workspace before output assignments, directional and current
-output assignments, literal workspace names, placement inside the last
-focused split of a background workspace, no_focus versus the only window of
+output assignments, special workspace names in assign (which keep their
+sway meaning), placement inside the last focused split of a background
+workspace, no_focus versus the only window of
 a workspace, and X11 windows mapped with _NET_WM_USER_TIME 0.
 
 Every case runs in a fresh headless sway with two 1280x800 outputs side by
@@ -295,16 +296,25 @@ def case_output_names():
         s.close()
 
 
-def case_literal_name():
-    print("# assign ... next names a workspace called next")
-    s = Session('assign [class="^T$"] next\n')
+def case_special_names():
+    print("# assign ... next|back_and_forth keep their meaning from the workspace command")
+    s = Session('assign [class="^T$"] next\n'
+                'assign [class="^B$"] back_and_forth\n')
     try:
         s.cmd("workspace 3")
         s.open_x11("W3")
         s.cmd("workspace 1")
         s.open_x11("W1")
         s.open_x11("T")
-        expect("T workspace", workspace_of(s.tree(), "T"), "next")
+        expect("next: the workspace after 1", workspace_of(s.tree(), "T"), "3")
+        expect("no workspace called next", "next" in s.workspaces(), False)
+        s.cmd("workspace 5")
+        s.cmd("workspace 1")
+        s.open_x11("B")
+        expect("back_and_forth: the previous workspace, created again",
+               workspace_of(s.tree(), "B"), "5")
+        expect("no workspace called back_and_forth",
+               "back_and_forth" in s.workspaces(), False)
     finally:
         s.close()
 
@@ -380,7 +390,7 @@ def main():
     case_workspace_then_output("workspace")
     case_workspace_then_output("output")
     case_output_names()
-    case_literal_name()
+    case_special_names()
     case_background_split()
     for ws_layout in ("default", "tabbed", "stacking"):
         case_no_focus(ws_layout)
