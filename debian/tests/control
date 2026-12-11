@@ -107,3 +107,7 @@ Restrictions: allow-stderr
 Tests: command-failures
 Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
 Restrictions: allow-stderr
+
+Tests: xwayland-keyboard-grab
+Depends: sway-regolith, xvfb, xwayland, python3, python3-xlib, wev, wayland-utils
+Restrictions: allow-stderr
