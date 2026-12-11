@@ -42,7 +42,7 @@ Bug: https://github.com/swaywm/sway/issues/6045
 Bug: https://github.com/swaywm/sway/issues/6561
 Forwarded: no
 Applied-Upstream: no
-Last-Update: 2026-12-09
+Last-Update: 2026-12-10
 --- a/include/sway/config.h
 +++ b/include/sway/config.h
 @@ -644,6 +644,7 @@ struct sway_config {
@@ -149,7 +149,7 @@ Last-Update: 2026-12-09
  #include "sway/output.h"
  #include "sway/tree/arrange.h"
  #include "sway/tree/root.h"
-@@ -412,6 +413,12 @@ struct cmd_results *cmd_focus(int argc,
+@@ -433,6 +434,12 @@ struct cmd_results *cmd_focus(int argc,
  
  		if (container_is_scratchpad_hidden_or_child(container)) {
  			root_scratchpad_show(container);
@@ -164,7 +164,7 @@ Last-Update: 2026-12-09
  		// need to exit fullscreen so that the newly focused container becomes visible
 --- a/sway/commands/move.c
 +++ b/sway/commands/move.c
-@@ -558,24 +558,36 @@ static struct cmd_results *cmd_move_cont
+@@ -572,24 +572,36 @@ static struct cmd_results *cmd_move_cont
  	struct sway_node *node = config->handler_context.node;
  	struct sway_workspace *workspace = config->handler_context.workspace;
  	struct sway_container *container = config->handler_context.container;
@@ -206,7 +206,7 @@ Last-Update: 2026-12-09
  
  	// determine destination
  	if (strcasecmp(argv[0], "workspace") == 0) {
-@@ -630,7 +642,7 @@ static struct cmd_results *cmd_move_cont
+@@ -637,7 +649,7 @@ static struct cmd_results *cmd_move_cont
  			// We have to create the workspace, but if the container is
  			// sticky and the workspace is going to be created on the same
  			// output, we'll bail out first.
@@ -215,7 +215,7 @@ Last-Update: 2026-12-09
  				struct sway_output *new_output =
  					workspace_get_initial_output(ws_name);
  				if (old_output == new_output) {
-@@ -644,14 +656,18 @@ static struct cmd_results *cmd_move_cont
+@@ -651,14 +663,18 @@ static struct cmd_results *cmd_move_cont
  			arrange_workspace(ws);
  		}
  		free(ws_name);
@@ -235,7 +235,7 @@ Last-Update: 2026-12-09
  		destination = seat_get_focus_inactive(seat, &new_output->node);
  	} else if (strcasecmp(argv[0], "mark") == 0) {
  		struct sway_container *dest_con = container_find_mark(argv[1]);
-@@ -669,7 +685,7 @@ static struct cmd_results *cmd_move_cont
+@@ -676,7 +692,7 @@ static struct cmd_results *cmd_move_cont
  		return cmd_move_to_scratchpad();
  	}
  
@@ -244,7 +244,7 @@ Last-Update: 2026-12-09
  			node_has_ancestor(destination, &old_output->node)) {
  		return cmd_results_new(CMD_FAILURE, "Can't move sticky "
  				"container to another workspace on the same output");
-@@ -684,12 +700,40 @@ static struct cmd_results *cmd_move_cont
+@@ -691,12 +707,40 @@ static struct cmd_results *cmd_move_cont
  	// save focus, in case it needs to be restored
  	struct sway_node *focus = seat_get_focus(seat);
  
@@ -287,7 +287,7 @@ Last-Update: 2026-12-09
  	case N_WORKSPACE:
  		container_move_to_workspace(container, destination->sway_workspace);
  		break;
-@@ -726,7 +770,7 @@ static struct cmd_results *cmd_move_cont
+@@ -733,7 +777,7 @@ static struct cmd_results *cmd_move_cont
  	}
  
  	// restore focus
@@ -296,7 +296,7 @@ Last-Update: 2026-12-09
  		focus = NULL;
  		if (old_parent) {
  			focus = seat_get_focus_inactive(seat, &old_parent->node);
-@@ -752,6 +796,9 @@ static struct cmd_results *cmd_move_cont
+@@ -759,6 +803,9 @@ static struct cmd_results *cmd_move_cont
  			arrange_workspace(old_ws);
  		}
  		arrange_node(node_get_parent(destination));
@@ -306,7 +306,7 @@ Last-Update: 2026-12-09
  	}
  
  	return cmd_results_new(CMD_SUCCESS, NULL);
-@@ -876,6 +923,7 @@ static struct cmd_results *cmd_move_in_d
+@@ -891,6 +938,7 @@ static struct cmd_results *cmd_move_in_d
  			break;
  		}
  		container_floating_move_to(container, lx, ly);
@@ -314,7 +314,7 @@ Last-Update: 2026-12-09
  		return cmd_results_new(CMD_SUCCESS, NULL);
  	}
  	struct sway_workspace *old_ws = container->pending.workspace;
-@@ -951,6 +999,7 @@ static struct cmd_results *cmd_move_to_p
+@@ -966,6 +1014,7 @@ static struct cmd_results *cmd_move_to_p
  
  	/* Actually move the container. */
  	container_floating_move_to(container, lx, ly);
@@ -322,7 +322,7 @@ Last-Update: 2026-12-09
  	return cmd_results_new(CMD_SUCCESS, NULL);
  }
  
-@@ -1093,23 +1142,11 @@ static struct cmd_results *cmd_move_to_p
+@@ -1092,27 +1141,11 @@ static struct cmd_results *cmd_move_to_p
  		ly.amount += ws->y;
  	}
  	container_floating_move_to(container, lx.amount, ly.amount);
@@ -331,11 +331,15 @@ Last-Update: 2026-12-09
  }
  
 -static struct cmd_results *cmd_move_to_scratchpad(void) {
+-	if (!root->outputs->length) {
+-		return cmd_results_new(CMD_FAILURE,
+-				"Can't run this command while there's no outputs connected.");
+-	}
 -	struct sway_node *node = config->handler_context.node;
 -	struct sway_container *con = config->handler_context.container;
 -	struct sway_workspace *ws = config->handler_context.workspace;
 -	if (node->type == N_WORKSPACE && ws->tiling->length == 0) {
--		return cmd_results_new(CMD_INVALID,
+-		return cmd_results_new(CMD_FAILURE,
 -				"Can't move an empty workspace to the scratchpad");
 -	}
 -	if (node->type == N_WORKSPACE) {
@@ -348,19 +352,23 @@ Last-Update: 2026-12-09
  	// If the container is in a floating split container,
  	// operate on the split container instead of the child.
  	if (container_is_floating_or_child(con)) {
-@@ -1123,6 +1160,49 @@ static struct cmd_results *cmd_move_to_s
+@@ -1126,6 +1159,53 @@ static struct cmd_results *cmd_move_to_s
  	} else if (con->pending.workspace) {
  		root_scratchpad_hide(con);
  	}
 +}
 +
 +static struct cmd_results *cmd_move_to_scratchpad(void) {
++	if (!root->outputs->length) {
++		return cmd_results_new(CMD_FAILURE,
++				"Can't run this command while there's no outputs connected.");
++	}
 +	struct sway_node *node = config->handler_context.node;
 +	struct sway_container *con = config->handler_context.container;
 +	struct sway_workspace *ws = config->handler_context.workspace;
 +	if (node->type == N_WORKSPACE) {
 +		if (ws->tiling->length == 0 && ws->floating->length == 0) {
-+			return cmd_results_new(CMD_INVALID,
++			return cmd_results_new(CMD_FAILURE,
 +					"Can't move an empty workspace to the scratchpad");
 +		}
 +		// Send each tiling and floating child of the workspace to the
@@ -400,7 +408,7 @@ Last-Update: 2026-12-09
  
 --- a/sway/commands/resize.c
 +++ b/sway/commands/resize.c
-@@ -256,6 +256,7 @@ static struct cmd_results *resize_adjust_floating_hints(
+@@ -256,6 +256,7 @@ static struct cmd_results *resize_adjust
  	con->pending.content_y += grow_y;
  	con->pending.content_width += grow_width;
  	con->pending.content_height += grow_height;
@@ -408,7 +416,7 @@ Last-Update: 2026-12-09
  
  	arrange_container(con);
  
-@@ -318,6 +319,7 @@ static struct cmd_results *resize_adjust_floating(uint32_t axis,
+@@ -318,6 +319,7 @@ static struct cmd_results *resize_adjust
  	con->pending.content_y += grow_y;
  	con->pending.content_width += grow_width;
  	con->pending.content_height += grow_height;
@@ -416,7 +424,7 @@ Last-Update: 2026-12-09
  
  	arrange_container(con);
  
-@@ -504,6 +506,7 @@ static struct cmd_results *resize_set_floating_hints(struct sway_container *con,
+@@ -504,6 +506,7 @@ static struct cmd_results *resize_set_fl
  	con->pending.content_y += grow_y;
  	con->pending.content_width += grow_width;
  	con->pending.content_height += grow_height;
@@ -424,7 +432,7 @@ Last-Update: 2026-12-09
  
  	arrange_container(con);
  
-@@ -577,6 +580,7 @@ static struct cmd_results *resize_set_floating(struct sway_container *con,
+@@ -577,6 +580,7 @@ static struct cmd_results *resize_set_fl
  	con->pending.content_y -= grow_height / 2;
  	con->pending.content_width += grow_width;
  	con->pending.content_height += grow_height;
