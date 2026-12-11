@@ -107,3 +107,7 @@ Restrictions: allow-stderr
 Tests: swaybar-tray-menu-keyboard
 Depends: sway-regolith, dbus, python3, python3-gi, gir1.2-glib-2.0, wev, grim, gcc, libc6-dev, pkgconf, libwayland-dev, libwayland-bin, libxkbcommon-dev, xkb-data, fonts-dejavu-core
 Restrictions: allow-stderr
+
+Tests: command-failures
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
