@@ -31,3 +31,4 @@
 40-floating-follow-output-resize.patch
 37-workspace-assignments-by-number.patch
 42-command-failures-like-i3.patch
+52-seat-lock-unmanaged-keyboard.patch
