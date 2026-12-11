@@ -50,11 +50,13 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/23-swaynag-keyboard-control.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/27-swaybar-font-height-freeze.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/25-tiling-drag-i3-modes.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/48-floating-x11-size-hints.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/33-swaybar-mouse-dispatch-i3bar-parity.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/45-click-assist.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/34-primary-output.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/40-floating-follow-output-resize.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/37-workspace-assignments-by-number.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/42-command-failures-like-i3.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/31-libinput-scroll-circular.patch
 	touch $@
 
