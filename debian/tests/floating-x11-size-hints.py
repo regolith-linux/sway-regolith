@@ -434,6 +434,15 @@ def main():
         node, err = s.cmd(w, "resize shrink width 1 px")
         check(wsize(node) == "914x514" and err == ["Cannot resize any further"],
               "a step the ratio rounds back is refused", f"{wsize(node)} {err}")
+        # The refusal is a failure, not a parse error, so the rest of the
+        # command list still runs (42-command-failures-like-i3)
+        res = s.ipc.call(RUN_COMMAND, '[class="^S2$"] resize shrink width 1 px, mark S2')
+        node = s.settle(w)
+        got = [(r.get("success"), r.get("parse_error", False), r.get("error")) for r in res]
+        check(got == [(False, False, "Cannot resize any further"), (True, False, None)] and
+              node["marks"] == ["S2"],
+              "the refused step fails without a parse error and the list goes on",
+              json.dumps(res))
         node, _ = s.cmd(w, "fullscreen enable")
         check(wsize(node) == "1280x800", "fullscreen ignores the ratio", wsize(node))
         node, _ = s.cmd(w, "fullscreen disable")
