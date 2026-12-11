@@ -1,0 +1,362 @@
+#!/bin/sh
+# 44-scratchpad-like-i3: scratchpad show, move and refit behave as in
+# i3 4.25.1 (swaywm/sway#9368, #9374, #9376, #6045, #6561).
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+
+JQ_DEFS='
+def window_name: .app_id // .window_properties.instance;
+def win($n): first(.. | objects | select(window_name == $n));
+def where($n): first(.. | objects | select(.type? == "workspace")
+	| select(any(.. | objects; window_name == $n)) | .name)
+	| if . == "__i3_scratch" then "hidden" else . end;
+def focused_name: first(.. | objects | select(.focused? == true)
+	| window_name // (.type + " " + .name));
+def size($n): win($n) | "\(.rect.width)x\(.rect.height)";
+'
+
+# new_session OUTPUTS [EXTRA-CONFIG]: restart headless sway with fresh state.
+# One output is 1280x800; two outputs are 800x600 and 1200x900 side by side.
+new_session() {
+	if [ -n "${EVENTS_PID:-}" ]; then
+		kill "$EVENTS_PID" 2>/dev/null || true
+		wait "$EVENTS_PID" 2>/dev/null || true
+		EVENTS_PID=
+	fi
+	if [ -n "${SWAY_PID:-}" ]; then
+		kill "$SWAY_PID" 2>/dev/null || true
+		wait "$SWAY_PID" 2>/dev/null || true
+	fi
+	SESSION=$((${SESSION:-0} + 1))
+	export XDG_RUNTIME_DIR="$WORK/run-$SESSION"
+	mkdir -m 700 "$XDG_RUNTIME_DIR"
+	export WLR_HEADLESS_OUTPUTS="$1"
+	unset SWAYSOCK WAYLAND_DISPLAY
+	if [ "$1" = 1 ]; then
+		outputs='output HEADLESS-1 mode --custom 1280x800 position 0 0'
+	else
+		outputs='output HEADLESS-1 mode --custom 800x600 position 0 0
+output HEADLESS-2 mode --custom 1200x900 position 800 0
+workspace 2 output HEADLESS-2'
+	fi
+	cat > "$WORK/config" <<-EOF
+	xwayland disable
+	default_border none
+	default_floating_border none
+	focus_follows_mouse no
+	mouse_warping none
+	workspace 1 output HEADLESS-1
+	$outputs
+	${2:-}
+	EOF
+	start_sway "$WORK/config"
+	for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+		case "$socket" in *.lock) continue ;; esac
+		export WAYLAND_DISPLAY="${socket##*/}"
+	done
+	cmd "workspace 1"
+}
+
+cmd() {
+	swaymsg "$1" > /dev/null || fail "command failed: $1"
+}
+
+# query JQ: run a jq filter (with JQ_DEFS) on the current tree
+query() {
+	swaymsg -t get_tree -r | jq -r "$JQ_DEFS $1"
+}
+
+# wait_query JQ WANT: wait until the filter prints WANT
+wait_query() {
+	i=0
+	until [ "$(query "$1")" = "$2" ]; do
+		i=$((i + 1))
+		[ "$i" -le 50 ] || fail "timed out waiting for $1 = $2 (got $(query "$1"))"
+		sleep 0.2
+	done
+}
+
+# open NAME...: open foot windows whose app_id is NAME and wait for focus
+open() {
+	for name in "$@"; do
+		foot --app-id "$name" > /dev/null 2>&1 &
+		wait_query focused_name "$name"
+	done
+}
+
+# open_unfocused NAME: open a foot window without waiting for focus
+open_unfocused() {
+	foot --app-id "$1" > /dev/null 2>&1 &
+}
+
+# Map an X11 window once sway's X11 window manager is ready.
+open_hinted_x11() {
+	cat > "$WORK/hinted.py" <<-'PY'
+	import sys
+	import time
+
+	from Xlib import X, Xutil, display
+
+	name, display_name = sys.argv[1:]
+	connection = display.Display(display_name)
+	screen = connection.screen()
+	wm_check = connection.intern_atom("_NET_SUPPORTING_WM_CHECK")
+	deadline = time.monotonic() + 10
+	while not screen.root.get_full_property(wm_check, X.AnyPropertyType):
+	    if time.monotonic() >= deadline:
+	        sys.exit("sway's X11 window manager did not start")
+	    time.sleep(0.05)
+
+	window = screen.root.create_window(
+	    0, 0, 300, 200, 0, screen.root_depth, X.InputOutput,
+	    X.CopyFromParent, background_pixel=screen.white_pixel,
+	    event_mask=X.StructureNotifyMask,
+	)
+	window.set_wm_name(name)
+	window.set_wm_class(name, name)
+	window.set_wm_normal_hints(
+	    flags=Xutil.PMinSize | Xutil.PBaseSize | Xutil.PResizeInc,
+	    min_width=100, min_height=80, base_width=10, base_height=10,
+	    width_inc=7, height_inc=13,
+	)
+	window.map()
+	connection.sync()
+	while True:
+	    connection.next_event()
+	PY
+	for _ in $(seq 50); do
+		[ -s "$XDG_RUNTIME_DIR/x11-display" ] && break
+		sleep 0.2
+	done
+	[ -s "$XDG_RUNTIME_DIR/x11-display" ] || fail "Xwayland did not report DISPLAY"
+	display=$(cat "$XDG_RUNTIME_DIR/x11-display")
+
+	# Xwayland's first surface commit can race with association. Retry the
+	# map if sway never manages the window, as in floating-x11-size-hints.
+	for _ in 1 2 3; do
+		python3 "$WORK/hinted.py" "$1" "$display" > "$WORK/hinted.log" 2>&1 &
+		X11_PID=$!
+		if message=$(wait_query focused_name "$1"); then
+			return
+		fi
+		kill "$X11_PID" 2>/dev/null || true
+		wait "$X11_PID" 2>/dev/null || true
+	done
+	cat "$WORK/hinted.log"
+	fail "$message"
+}
+
+# expect NAME GOT WANT
+expect() {
+	echo "$1: $2"
+	[ "$2" = "$3" ] || fail "$1: expected $3"
+}
+
+# fits NAME SIZE W H: SIZE (WxH) is within W x H and less than 40 px smaller
+# in each dimension (foot rounds its size down to whole character cells).
+fits() {
+	echo "$1: $2 (box ${3}x$4)"
+	w=${2%x*} h=${2#*x}
+	[ "$w" -le "$3" ] && [ "$w" -gt $(($3 - 40)) ] &&
+		[ "$h" -le "$4" ] && [ "$h" -gt $(($4 - 40)) ] ||
+		fail "$1: expected about ${3}x$4"
+}
+
+# wait_fits LABEL NAME W H: wait up to 5 s for window NAME to fit W x H
+wait_fits() {
+	i=0
+	while [ "$i" -lt 25 ]; do
+		size=$(query "size(\"$2\")")
+		w=${size%x*} h=${size#*x}
+		if [ "$w" -le "$3" ] && [ "$w" -gt $(($3 - 40)) ] &&
+				[ "$h" -le "$4" ] && [ "$h" -gt $(($4 - 40)) ]; then
+			break
+		fi
+		i=$((i + 1))
+		sleep 0.2
+	done
+	fits "$1" "$(query "size(\"$2\")")" "$3" "$4"
+}
+
+# A client can re-commit after sway has reported the requested size. Wait
+# for a full second of matching samples before comparing two dimensions.
+settled_size() {
+	previous=
+	same=0
+	for _ in $(seq 50); do
+		size=$(query "size(\"$1\")")
+		if [ -n "$size" ] && [ "$size" = "$previous" ]; then
+			same=$((same + 1))
+			if [ "$same" -eq 5 ]; then
+				echo "$size"
+				return
+			fi
+		else
+			previous=$size
+			same=0
+		fi
+		sleep 0.2
+	done
+	echo "FAIL: size of $1 did not settle (last size: $size)" >&2
+	return 1
+}
+
+show_after_stashing() {
+	cmd "move scratchpad"
+	wait_query "where(\"$1\")" hidden
+	settled_size "$1" > /dev/null
+	cmd "scratchpad show"
+	wait_query focused_name "$1"
+}
+
+check_reshown_size() {
+	cmd "scratchpad show"
+	wait_query "where(\"$2\")" hidden
+	cmd "scratchpad show"
+	wait_query focused_name "$2"
+	again=$(settled_size "$2")
+	if [ "$again" = "$3" ]; then
+		echo "PASS: $1: kept $3"
+	else
+		echo "FAIL: $1: resized to $3, shown again at $again"
+		resize_failed=1
+	fi
+}
+
+focus_workspace_itself() {
+	for _ in 1 2 3 4; do
+		case "$(query focused_name)" in workspace*) return ;; esac
+		swaymsg "focus parent" > /dev/null || true
+	done
+	fail "could not focus the workspace"
+}
+
+# A scratchpad window shown on a workspace that is no longer visible is
+# fetched by a bare "scratchpad show" before a hidden one is shown (#9368).
+new_session 1
+open a; cmd "move scratchpad"
+open b; cmd "move scratchpad"
+cmd '[app_id="^b$"] scratchpad show'
+cmd "workspace 2"
+cmd "scratchpad show"
+expect visible-elsewhere "$(query focused_name) b:$(query 'where("b")') a:$(query 'where("a")')" \
+	"b b:2 a:hidden"
+
+# Sending a window on another workspace to the scratchpad by criteria leaves
+# the focus where it is (#9374).
+new_session 1
+open a
+cmd "workspace 2"; open b
+cmd '[app_id="^a$"] move scratchpad'
+expect criteria-move "$(query focused_name) a:$(query 'where("a")')" "b a:hidden"
+
+# Closing a hidden scratchpad window reports close, never move (#9376).
+new_session 1
+open a; cmd "move scratchpad"
+open b
+swaymsg -t subscribe -m '["window"]' > "$WORK/events" &
+EVENTS_PID=$!
+sleep 0.5
+cmd '[app_id="^a$"] kill'
+wait_query 'win("a") | .app_id' ""
+sleep 0.5
+expect close-hidden-events "$(jq -r 'select(.container.app_id == "a") | .change' "$WORK/events" | tr '\n' ' ')" \
+	"close "
+
+# A window that a for_window rule sends to the scratchpad as it opens on an
+# assigned workspace leaves the user where they are (#6045).
+new_session 1 'assign [app_id="^asg$"] workspace 3
+for_window [app_id="^asg$"] move scratchpad'
+open t
+open_unfocused asg
+wait_query 'where("asg")' hidden
+sleep 0.3
+expect for-window-assign "$(query focused_name) $(swaymsg -t get_workspaces -r | jq -r '[.[].name] | join(",")')" \
+	"t 1"
+
+# A window stashed while tiled is fitted to the output it is shown on each
+# time, until it is moved; then it keeps its size (#6561).
+# Each step waits for foot to answer the previous configure first: a commit
+# that answers an older configure still overrides the size of a floating
+# window (swaywm/sway#9215).
+new_session 2
+open a; cmd "move scratchpad"
+sleep 1
+cmd "workspace 2"; cmd "scratchpad show"
+wait_fits refit-large a 600 675
+cmd "scratchpad show"
+sleep 1
+cmd "workspace 1"; cmd "scratchpad show"
+wait_fits refit-small a 400 450
+small=$(query 'size("a")')
+cmd "move position 10 10"
+cmd "scratchpad show"
+sleep 1
+cmd "workspace 2"; cmd "scratchpad show"
+sleep 0.5
+expect moved-keeps-size "$(query 'size("a")')" "$small"
+
+# A focused workspace sent to the scratchpad stashes each child separately,
+# most recently focused first.
+new_session 1
+open a b
+open c; cmd "floating enable"
+cmd '[app_id="^a$"] focus'
+focus_workspace_itself
+cmd "move scratchpad"
+order=
+for _ in 1 2 3; do
+	cmd "scratchpad show"
+	order="$order$(query focused_name)"
+	cmd "scratchpad show" # hide it again, to the back of the queue
+done
+expect workspace-stash-order "$order" "acb"
+
+# A focused workspace moved to another workspace takes its floating windows
+# along, and the focus stays on the emptied workspace.
+new_session 1
+open a
+open c; cmd "floating enable"; cmd "move position 100 100"
+cmd '[app_id="^a$"] focus'
+focus_workspace_itself
+cmd "move container to workspace 3"
+expect workspace-carry "a:$(query 'where("a")') c:$(query 'where("c")') $(query focused_name)" \
+	"a:3 c:3 workspace 1"
+
+# Focusing several hidden scratchpad windows by criteria shows one of them.
+new_session 1
+open p1; cmd "move scratchpad"
+open p2; cmd "move scratchpad"
+cmd '[app_id="^p"] focus'
+expect criteria-focus-one "p1:$(query 'where("p1")') p2:$(query 'where("p2")')" \
+	"p1:1 p2:hidden"
+
+# Resizing a window after its first show must stop automatic refitting.
+# Check both resize paths even if one loses the resized dimensions.
+resize_failed=0
+new_session 1 'xwayland force
+exec_always echo "$DISPLAY" > "$XDG_RUNTIME_DIR/x11-display.tmp" && mv "$XDG_RUNTIME_DIR/x11-display.tmp" "$XDG_RUNTIME_DIR/x11-display"'
+open_hinted_x11 hint-set
+show_after_stashing hint-set
+settled_size hint-set > /dev/null
+cmd "resize set 503 px 405 px"
+resized=$(settled_size hint-set)
+# Base 10x10 with 7x13 increments rounds the request down to 500x400.
+expect x11-hints-resize-set-size "$resized" 500x400
+check_reshown_size x11-hints-resize-set hint-set "$resized"
+kill "$X11_PID"
+wait "$X11_PID" 2>/dev/null || true
+
+new_session 1
+open plain-grow
+show_after_stashing plain-grow
+fitted=$(settled_size plain-grow)
+cmd "resize grow width 100 px"
+resized=$(settled_size plain-grow)
+fits wayland-resize-grow-size "$resized" "$((${fitted%x*} + 100))" "${fitted#*x}"
+check_reshown_size wayland-resize-grow plain-grow "$resized"
+
+[ "$resize_failed" -eq 0 ] || fail "scratchpad did not keep the user's size"
+echo "PASS: scratchpad-like-i3"
