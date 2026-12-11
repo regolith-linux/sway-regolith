@@ -29,6 +29,7 @@ override_dh_missing:
 # 11-validate-included-configs: sway -C fails on errors in included files.
 # 45-click-assist: sway -C accepts the click assist and mouse keys settings
 # and refuses malformed values.
+# 19-compositing-effects: sway -C checks the dimming and shadow settings.
 .PHONY: override_dh_auto_test
 override_dh_auto_test:
 	dh_auto_test
@@ -38,6 +39,7 @@ ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
 	sh debian/tests/bind-none.sh obj-$(DEB_HOST_GNU_TYPE)/sway/sway
 	sh debian/tests/validate-includes.sh obj-$(DEB_HOST_GNU_TYPE)/sway/sway
 	sh debian/tests/click-assist-config.sh obj-$(DEB_HOST_GNU_TYPE)/sway/sway
+	sh debian/tests/effects-config.sh obj-$(DEB_HOST_GNU_TYPE)/sway/sway
 endif
 
 .PHONY: override_dh_install
