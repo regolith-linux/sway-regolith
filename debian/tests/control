@@ -107,3 +107,7 @@ Restrictions: allow-stderr
 Tests: command-failures
 Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
 Restrictions: allow-stderr
+
+Tests: exec-quoting
+Depends: sway-regolith, dbus, jq, wtype
+Restrictions: allow-stderr
