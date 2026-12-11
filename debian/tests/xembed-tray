@@ -1,0 +1,15 @@
+#!/bin/sh
+# 51-xembed-tray: sway starts sway-xembed-tray with Xwayland when a bar shows
+# a tray; X11 programs' XEmbed tray icons dock and appear in the bar's tray
+# as StatusNotifierItems with their pixels, mapped flag and clicks, and the
+# bar's watcher drops an item only when its own bus name goes away.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+echo "sway under test: $(dpkg-query -W -f '${Package} ${Version}' sway-regolith)"
+if ! python3 debian/tests/xembed-tray.py "$WORK"; then
+	echo "FAIL: xembed-tray"
+	exit 1
+fi
+echo "PASS: xembed-tray"

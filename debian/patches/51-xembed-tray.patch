@@ -1,0 +1,2366 @@
+Description: Show XEmbed tray icons of X11 programs in swaybar
+ X11 programs that dock their tray icons through the XEmbed system tray
+ protocol (Wine and Proton programs, Java, Tk and GTK status icons) show them
+ in i3bar, but in the sway session nothing owned the tray selection, so the
+ icons stayed unmapped and a program minimised to the tray could not be
+ reached.
+ .
+ sway-xembed-tray is the tray manager for the Xwayland display. It owns
+ _NET_SYSTEM_TRAY_S0 with a depth-32 visual, embeds docked icons at 22x22
+ (refusing resizes, as i3bar does) in transparent windows outside the screen
+ that never take the keyboard focus, follows the XEMBED_MAPPED flag, and
+ publishes every shown icon as a StatusNotifierItem under its own bus name,
+ registered with the KDE watcher (again whenever a watcher appears). The
+ item's IconPixmap is the icon's contents as non-premultiplied ARGB32, with
+ NewIcon and NewTitle updates. Activate, SecondaryActivate, ContextMenu and
+ Scroll click the icon: as real input when the pointer reaches it within a
+ second, as it does after a click in the bar, or else as synthetic events.
+ When another program takes the selection, on termination, or when the
+ session bus goes away, the icons go back to the root window unmapped; the
+ selection is claimed again once it has no owner. A manager that already owns
+ the selection is never displaced. Docked icons are in the helper's save-set
+ (XFixes, root target, unmapped), so a helper that is killed or crashes
+ leaves them on the root window, unmapped, instead of destroying them.
+ .
+ sway starts the helper when Xwayland is ready and a bar shows a tray, stops
+ it on exit and when a reload leaves no tray, and replaces it whenever
+ Xwayland starts again. With Xwayland disabled it never runs. In on-demand
+ mode its connection keeps Xwayland running once started. With -Dtray=enabled
+ the helper's xcb extensions are required; with -Dtray=auto it is built when
+ they are found.
+ .
+ Three fixes in swaybar's tray go with it. A click bound to ContextMenu on an
+ item that exports no menu did nothing, because the dbusmenu support only
+ opened menus; the item's ContextMenu(x, y) is now called, as the
+ StatusNotifierItem specification expects, and items with a menu keep showing
+ it. On a bar at the bottom of its output, the position passed to Activate,
+ SecondaryActivate and ContextMenu was mirrored about the bar's middle; it is
+ now the pointer's position in layout coordinates, for top and bottom bars
+ alike. The watcher dropped every item whose id merely started with a bus
+ name that left the bus, so one program quitting could remove another
+ program's item (org.example.Item-1 took org.example.Item-10 with it); an
+ item is now dropped only when its own bus name goes away.
+ .
+ Xwayland 24.1 built with libei drops the first XTEST event when it falls
+ back from EI to plain XTEST; the helper spends that on a null motion.
+ wlroots 0.19 never maps an Xwayland surface whose first buffer was committed
+ before the window was associated with it; the helper checks that each
+ container shows up in _NET_CLIENT_LIST and maps it again if it doesn't.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-05
+---
+--- /dev/null
++++ b/include/sway-xembed-tray/tray.h
+@@ -0,0 +1,111 @@
++#ifndef _SWAY_XEMBED_TRAY_TRAY_H
++#define _SWAY_XEMBED_TRAY_TRAY_H
++
++#include "config.h"
++#if HAVE_LIBSYSTEMD
++#include <systemd/sd-bus.h>
++#elif HAVE_LIBELOGIND
++#include <elogind/sd-bus.h>
++#elif HAVE_BASU
++#include <basu/sd-bus.h>
++#endif
++#include <stdbool.h>
++#include <stdint.h>
++#include <xcb/xcb.h>
++#include <xcb/damage.h>
++#include "list.h"
++
++#define TRAY_ICON_SIZE 22
++
++enum tray_atom {
++	ATOM_SELECTION, // _NET_SYSTEM_TRAY_S<screen>
++	ATOM_OPCODE,
++	ATOM_ORIENTATION,
++	ATOM_VISUAL,
++	ATOM_MANAGER,
++	ATOM_XEMBED,
++	ATOM_XEMBED_INFO,
++	ATOM_NET_WM_NAME,
++	ATOM_UTF8_STRING,
++	ATOM_NET_WM_WINDOW_TYPE,
++	ATOM_NET_WM_WINDOW_TYPE_DND,
++	ATOM_TIMESTAMP,
++	ATOM_NET_CLIENT_LIST,
++	ATOM_COUNT,
++};
++
++struct tray_icon;
++
++struct tray_click {
++	struct tray_icon *icon;
++	uint8_t button;
++	int16_t root_x, root_y;
++	int64_t deadline; // monotonic ms
++};
++
++struct tray {
++	bool running;
++	int exit_code;
++
++	xcb_connection_t *conn;
++	xcb_screen_t *screen;
++	xcb_atom_t atoms[ATOM_COUNT];
++	const xcb_query_extension_reply_t *damage_ext, *xfixes_ext;
++	xcb_visualid_t visual; // depth-32 TrueColor, or the root visual
++	uint8_t depth;
++	xcb_colormap_t colormap;
++	xcb_window_t owner; // selection owner window
++	bool owns_selection;
++	bool claim_pending;
++	xcb_timestamp_t time; // latest server time seen
++
++	sd_bus *bus; // watcher tracking and item registration
++	int item_serial;
++
++	list_t *icons; // struct tray_icon, embedded icons
++	list_t *items; // struct tray_icon with an item, in publication order
++	struct tray_click *click;
++};
++
++struct tray_icon {
++	struct tray *tray;
++	xcb_window_t window; // the client's icon window
++	xcb_window_t container; // our window the icon is embedded in
++	xcb_damage_damage_t damage;
++	uint8_t depth;
++	uint32_t red_mask, green_mask, blue_mask;
++
++	bool shown;
++	bool dirty;
++	int64_t map_check; // monotonic ms; 0 once the compositor mapped it
++	int map_tries;
++	bool map_poked;
++	int64_t next_capture; // monotonic ms
++	uint8_t pixels[TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4]; // ARGB32, big-endian
++
++	// published item, while shown
++	sd_bus *bus;
++	sd_bus_slot *slot;
++	char *name;
++	char *id;
++	char *title;
++};
++
++int64_t tray_now_ms(void);
++
++bool tray_init_x11(struct tray *tray);
++void tray_finish_x11(struct tray *tray, bool orderly);
++bool tray_dispatch_x11(struct tray *tray);
++void tray_run_timers(struct tray *tray);
++int tray_next_timeout(struct tray *tray, int timeout);
++void tray_icon_click(struct tray_icon *icon, uint8_t button, int x, int y,
++		bool use_pointer);
++
++bool tray_init_dbus(struct tray *tray);
++void tray_finish_dbus(struct tray *tray);
++bool tray_item_publish(struct tray_icon *icon);
++void tray_item_withdraw(struct tray_icon *icon);
++void tray_item_new_icon(struct tray_icon *icon);
++void tray_item_new_title(struct tray_icon *icon);
++
++#endif
+--- /dev/null
++++ b/include/sway/xembed_tray.h
+@@ -0,0 +1,37 @@
++#ifndef _SWAY_XEMBED_TRAY_H
++#define _SWAY_XEMBED_TRAY_H
++
++#include "config.h"
++
++#if HAVE_XEMBED_TRAY
++
++/**
++ * Starts or stops sway-xembed-tray: it runs while Xwayland is ready and at
++ * least one bar shows a tray.
++ */
++void xembed_tray_update(void);
++
++/**
++ * Xwayland (re)started: replace any helper left from a previous server.
++ */
++void xembed_tray_handle_xwayland_ready(void);
++
++/**
++ * Stops the helper, if it runs.
++ */
++void xembed_tray_stop(void);
++
++#else
++
++static inline void xembed_tray_update(void) {
++}
++
++static inline void xembed_tray_handle_xwayland_ready(void) {
++}
++
++static inline void xembed_tray_stop(void) {
++}
++
++#endif
++
++#endif
+--- a/meson.build
++++ b/meson.build
+@@ -112,6 +112,18 @@ if get_option('a11y').enabled() and not sdbus.found()
+ endif
+ have_a11y = (not get_option('a11y').disabled()) and sdbus.found()
+ 
++# The XEmbed tray helper bridges X11 tray icons to the bar's tray. With
++# -Dtray=enabled its xcb extensions are required too.
++have_xembed_tray = false
++if have_tray and wlroots_features['xwayland']
++	xcb_composite = dependency('xcb-composite', required: get_option('tray'))
++	xcb_damage = dependency('xcb-damage', required: get_option('tray'))
++	xcb_xfixes = dependency('xcb-xfixes', required: get_option('tray'))
++	xcb_xtest = dependency('xcb-xtest', required: get_option('tray'))
++	have_xembed_tray = (xcb_composite.found() and xcb_damage.found() and
++		xcb_xfixes.found() and xcb_xtest.found())
++endif
++
+ conf_data = configuration_data()
+ 
+ conf_data.set10('HAVE_GDK_PIXBUF', gdk_pixbuf.found())
+@@ -120,6 +132,7 @@ conf_data.set10('HAVE_LIBELOGIND', sdbus.found() and sdbus.name() == 'libelogind
+ conf_data.set10('HAVE_BASU', sdbus.found() and sdbus.name() == 'basu')
+ conf_data.set10('HAVE_TRAY', have_tray)
+ conf_data.set10('HAVE_A11Y', have_a11y)
++conf_data.set10('HAVE_XEMBED_TRAY', have_xembed_tray)
+ foreach sym : ['LIBINPUT_CONFIG_ACCEL_PROFILE_CUSTOM', 'LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_STICKY']
+ 	conf_data.set10('HAVE_' + sym, cc.has_header_symbol('libinput.h', sym, dependencies: libinput))
+ endforeach
+@@ -146,6 +159,12 @@ if scdoc.found()
+ 		]
+ 	endif
+ 
++	if have_xembed_tray
++		man_files += [
++			'sway-xembed-tray/sway-xembed-tray.1.scd',
++		]
++	endif
++
+ 	foreach filename : man_files
+ 		topic = filename.split('.')[-3].split('/')[-1]
+ 		section = filename.split('.')[-2]
+@@ -215,6 +234,9 @@ endif
+ if get_option('swaynag')
+ 	subdir('swaynag')
+ endif
++if have_xembed_tray
++	subdir('sway-xembed-tray')
++endif
+ 
+ if get_option('default-wallpaper')
+ 	wallpaper_files = files(
+@@ -238,5 +260,6 @@ summary({
+ 	'gdk-pixbuf': gdk_pixbuf.found(),
+ 	'tray': have_tray,
+ 	'a11y': have_a11y,
++	'xembed-tray': have_xembed_tray,
+ 	'man-pages': scdoc.found(),
+ }, bool_yn: true)
+--- /dev/null
++++ b/sway-xembed-tray/item.c
+@@ -0,0 +1,295 @@
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++#include <unistd.h>
++#include "sway-xembed-tray/tray.h"
++#include "list.h"
++#include "log.h"
++#include "stringop.h"
++
++static const char *item_path = "/StatusNotifierItem";
++static const char *item_interface = "org.kde.StatusNotifierItem";
++static const char *watcher_name = "org.kde.StatusNotifierWatcher";
++static const char *watcher_path = "/StatusNotifierWatcher";
++
++static int get_category(sd_bus *bus, const char *path, const char *interface,
++		const char *property, sd_bus_message *reply, void *data,
++		sd_bus_error *error) {
++	return sd_bus_message_append(reply, "s", "ApplicationStatus");
++}
++
++static int get_id(sd_bus *bus, const char *path, const char *interface,
++		const char *property, sd_bus_message *reply, void *data,
++		sd_bus_error *error) {
++	struct tray_icon *icon = data;
++	return sd_bus_message_append(reply, "s", icon->id);
++}
++
++static int get_title(sd_bus *bus, const char *path, const char *interface,
++		const char *property, sd_bus_message *reply, void *data,
++		sd_bus_error *error) {
++	struct tray_icon *icon = data;
++	return sd_bus_message_append(reply, "s", icon->title);
++}
++
++static int get_status(sd_bus *bus, const char *path, const char *interface,
++		const char *property, sd_bus_message *reply, void *data,
++		sd_bus_error *error) {
++	return sd_bus_message_append(reply, "s", "Active");
++}
++
++static int get_window_id(sd_bus *bus, const char *path, const char *interface,
++		const char *property, sd_bus_message *reply, void *data,
++		sd_bus_error *error) {
++	struct tray_icon *icon = data;
++	return sd_bus_message_append(reply, "i", (int32_t)icon->window);
++}
++
++static int get_icon_name(sd_bus *bus, const char *path, const char *interface,
++		const char *property, sd_bus_message *reply, void *data,
++		sd_bus_error *error) {
++	return sd_bus_message_append(reply, "s", "");
++}
++
++static int get_icon_pixmap(sd_bus *bus, const char *path,
++		const char *interface, const char *property, sd_bus_message *reply,
++		void *data, sd_bus_error *error) {
++	struct tray_icon *icon = data;
++	int ret = sd_bus_message_open_container(reply, 'a', "(iiay)");
++	if (ret < 0) {
++		return ret;
++	}
++	ret = sd_bus_message_open_container(reply, 'r', "iiay");
++	if (ret < 0) {
++		return ret;
++	}
++	ret = sd_bus_message_append(reply, "ii", TRAY_ICON_SIZE, TRAY_ICON_SIZE);
++	if (ret < 0) {
++		return ret;
++	}
++	ret = sd_bus_message_append_array(reply, 'y', icon->pixels,
++		sizeof(icon->pixels));
++	if (ret < 0) {
++		return ret;
++	}
++	ret = sd_bus_message_close_container(reply);
++	if (ret < 0) {
++		return ret;
++	}
++	return sd_bus_message_close_container(reply);
++}
++
++static int get_item_is_menu(sd_bus *bus, const char *path,
++		const char *interface, const char *property, sd_bus_message *reply,
++		void *data, sd_bus_error *error) {
++	int is_menu = 0; // dbus expects int rather than bool
++	return sd_bus_message_append(reply, "b", is_menu);
++}
++
++static int handle_click(sd_bus_message *msg, struct tray_icon *icon,
++		uint8_t button) {
++	int x, y;
++	int ret = sd_bus_message_read(msg, "ii", &x, &y);
++	if (ret < 0) {
++		return ret;
++	}
++	tray_icon_click(icon, button, x, y, false);
++	return sd_bus_reply_method_return(msg, "");
++}
++
++static int handle_activate(sd_bus_message *msg, void *data,
++		sd_bus_error *error) {
++	return handle_click(msg, data, 1);
++}
++
++static int handle_secondary_activate(sd_bus_message *msg, void *data,
++		sd_bus_error *error) {
++	return handle_click(msg, data, 2);
++}
++
++static int handle_context_menu(sd_bus_message *msg, void *data,
++		sd_bus_error *error) {
++	return handle_click(msg, data, 3);
++}
++
++static int handle_scroll(sd_bus_message *msg, void *data,
++		sd_bus_error *error) {
++	int delta;
++	const char *orientation;
++	int ret = sd_bus_message_read(msg, "is", &delta, &orientation);
++	if (ret < 0) {
++		return ret;
++	}
++	uint8_t button = 0;
++	if (delta != 0 && strcasecmp(orientation, "vertical") == 0) {
++		button = delta < 0 ? 4 : 5;
++	} else if (delta != 0 && strcasecmp(orientation, "horizontal") == 0) {
++		button = delta < 0 ? 6 : 7;
++	}
++	if (button) {
++		// Scroll carries no position: use the pointer's
++		tray_icon_click(data, button, 0, 0, true);
++	}
++	return sd_bus_reply_method_return(msg, "");
++}
++
++static const sd_bus_vtable item_vtable[] = {
++	SD_BUS_VTABLE_START(0),
++	SD_BUS_PROPERTY("Category", "s", get_category, 0,
++			SD_BUS_VTABLE_PROPERTY_CONST),
++	SD_BUS_PROPERTY("Id", "s", get_id, 0, SD_BUS_VTABLE_PROPERTY_CONST),
++	SD_BUS_PROPERTY("Title", "s", get_title, 0, 0),
++	SD_BUS_PROPERTY("Status", "s", get_status, 0,
++			SD_BUS_VTABLE_PROPERTY_CONST),
++	SD_BUS_PROPERTY("WindowId", "i", get_window_id, 0,
++			SD_BUS_VTABLE_PROPERTY_CONST),
++	SD_BUS_PROPERTY("IconName", "s", get_icon_name, 0,
++			SD_BUS_VTABLE_PROPERTY_CONST),
++	SD_BUS_PROPERTY("IconPixmap", "a(iiay)", get_icon_pixmap, 0, 0),
++	SD_BUS_PROPERTY("ItemIsMenu", "b", get_item_is_menu, 0,
++			SD_BUS_VTABLE_PROPERTY_CONST),
++	SD_BUS_METHOD("Activate", "ii", "", handle_activate,
++			SD_BUS_VTABLE_UNPRIVILEGED),
++	SD_BUS_METHOD("SecondaryActivate", "ii", "", handle_secondary_activate,
++			SD_BUS_VTABLE_UNPRIVILEGED),
++	SD_BUS_METHOD("ContextMenu", "ii", "", handle_context_menu,
++			SD_BUS_VTABLE_UNPRIVILEGED),
++	SD_BUS_METHOD("Scroll", "is", "", handle_scroll,
++			SD_BUS_VTABLE_UNPRIVILEGED),
++	SD_BUS_SIGNAL("NewIcon", NULL, 0),
++	SD_BUS_SIGNAL("NewTitle", NULL, 0),
++	SD_BUS_VTABLE_END
++};
++
++static int handle_register_reply(sd_bus_message *msg, void *data,
++		sd_bus_error *error) {
++	if (sd_bus_message_is_method_error(msg, NULL)) {
++		const sd_bus_error *err = sd_bus_message_get_error(msg);
++		sway_log(SWAY_DEBUG, "Item not registered: %s", err->message);
++	}
++	return 0;
++}
++
++// Registrations all go through one connection, so the watcher gets them in
++// order. With no watcher on the bus the call fails, and the item is
++// registered when a watcher appears.
++static void register_item(struct tray *tray, struct tray_icon *icon) {
++	sd_bus_message *msg = NULL;
++	int ret = sd_bus_message_new_method_call(tray->bus, &msg, watcher_name,
++		watcher_path, watcher_name, "RegisterStatusNotifierItem");
++	if (ret >= 0) {
++		ret = sd_bus_message_set_auto_start(msg, 0);
++	}
++	if (ret >= 0) {
++		ret = sd_bus_message_append(msg, "s", icon->name);
++	}
++	if (ret >= 0) {
++		ret = sd_bus_call_async(tray->bus, NULL, msg, handle_register_reply,
++			NULL, 0);
++	}
++	if (ret < 0) {
++		sway_log(SWAY_ERROR, "Failed to register item %s: %s", icon->name,
++			strerror(-ret));
++	}
++	sd_bus_message_unref(msg);
++}
++
++static int handle_watcher_owner(sd_bus_message *msg, void *data,
++		sd_bus_error *error) {
++	const char *name, *old_owner, *new_owner;
++	int ret = sd_bus_message_read(msg, "sss", &name, &old_owner, &new_owner);
++	if (ret < 0) {
++		return ret;
++	}
++	struct tray *tray = data;
++	if (strcmp(name, watcher_name) == 0 && *new_owner) {
++		sway_log(SWAY_DEBUG, "Watcher appeared, registering %d items",
++			tray->items->length);
++		for (int i = 0; i < tray->items->length; ++i) {
++			register_item(tray, tray->items->items[i]);
++		}
++	}
++	return 0;
++}
++
++bool tray_item_publish(struct tray_icon *icon) {
++	struct tray *tray = icon->tray;
++	int ret = sd_bus_open_user(&icon->bus);
++	if (ret < 0) {
++		sway_log(SWAY_ERROR, "Failed to connect to the session bus: %s",
++			strerror(-ret));
++		icon->bus = NULL;
++		return false;
++	}
++	icon->name = format_str("org.kde.StatusNotifierItem-%d-%d", getpid(),
++		++tray->item_serial);
++	ret = sd_bus_add_object_vtable(icon->bus, &icon->slot, item_path,
++		item_interface, item_vtable, icon);
++	if (ret >= 0) {
++		ret = sd_bus_request_name(icon->bus, icon->name, 0);
++	}
++	if (ret < 0) {
++		sway_log(SWAY_ERROR, "Failed to publish item %s: %s", icon->name,
++			strerror(-ret));
++		tray_item_withdraw(icon);
++		return false;
++	}
++	sway_log(SWAY_DEBUG, "Published %s for icon 0x%x", icon->name,
++		icon->window);
++	register_item(tray, icon);
++	return true;
++}
++
++void tray_item_withdraw(struct tray_icon *icon) {
++	sd_bus_slot_unref(icon->slot);
++	icon->slot = NULL;
++	if (icon->bus) {
++		// closing the connection releases the item's name
++		sd_bus_flush_close_unref(icon->bus);
++		icon->bus = NULL;
++	}
++	free(icon->name);
++	icon->name = NULL;
++}
++
++void tray_item_new_icon(struct tray_icon *icon) {
++	if (icon->bus) {
++		sd_bus_emit_signal(icon->bus, item_path, item_interface, "NewIcon",
++			NULL);
++	}
++}
++
++void tray_item_new_title(struct tray_icon *icon) {
++	if (icon->bus) {
++		sd_bus_emit_signal(icon->bus, item_path, item_interface, "NewTitle",
++			NULL);
++	}
++}
++
++bool tray_init_dbus(struct tray *tray) {
++	int ret = sd_bus_open_user(&tray->bus);
++	if (ret < 0) {
++		sway_log(SWAY_ERROR, "Failed to connect to the session bus: %s",
++			strerror(-ret));
++		tray->bus = NULL;
++		return false;
++	}
++	char *rule = format_str("type='signal',sender='org.freedesktop.DBus',"
++		"path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',"
++		"member='NameOwnerChanged',arg0='%s'", watcher_name);
++	ret = sd_bus_add_match(tray->bus, NULL, rule, handle_watcher_owner, tray);
++	free(rule);
++	if (ret < 0) {
++		sway_log(SWAY_ERROR, "Failed to watch for the watcher: %s",
++			strerror(-ret));
++		return false;
++	}
++	return true;
++}
++
++void tray_finish_dbus(struct tray *tray) {
++	if (tray->bus) {
++		sd_bus_flush_close_unref(tray->bus);
++		tray->bus = NULL;
++	}
++}
+--- /dev/null
++++ b/sway-xembed-tray/main.c
+@@ -0,0 +1,180 @@
++#include <errno.h>
++#include <getopt.h>
++#include <poll.h>
++#include <signal.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/signalfd.h>
++#include <time.h>
++#include <unistd.h>
++#include "sway-xembed-tray/tray.h"
++#include "list.h"
++#include "log.h"
++
++static struct tray tray;
++
++static bool dispatch_bus(sd_bus *bus) {
++	bool dispatched = false;
++	int ret;
++	while ((ret = sd_bus_process(bus, NULL)) > 0) {
++		dispatched = true;
++	}
++	if (ret < 0) {
++		sway_log(SWAY_ERROR, "Lost the connection to the session bus: %s",
++			strerror(-ret));
++		tray.running = false;
++		tray.exit_code = EXIT_FAILURE;
++	}
++	return dispatched;
++}
++
++static void add_bus_fd(struct pollfd *pfd, sd_bus *bus, int *timeout) {
++	pfd->fd = sd_bus_get_fd(bus);
++	pfd->events = sd_bus_get_events(bus);
++	uint64_t usec;
++	if (sd_bus_get_timeout(bus, &usec) >= 0 && usec != UINT64_MAX) {
++		struct timespec ts;
++		clock_gettime(CLOCK_MONOTONIC, &ts);
++		uint64_t now = (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
++		int ms = usec <= now ? 0 : (int)((usec - now + 999) / 1000);
++		if (*timeout < 0 || ms < *timeout) {
++			*timeout = ms;
++		}
++	}
++}
++
++static void run(int signal_fd) {
++	while (tray.running) {
++		bool dispatched;
++		do {
++			dispatched = tray_dispatch_x11(&tray);
++			dispatched |= dispatch_bus(tray.bus);
++			for (int i = 0; i < tray.items->length && tray.running; ++i) {
++				struct tray_icon *icon = tray.items->items[i];
++				dispatched |= dispatch_bus(icon->bus);
++			}
++			tray_run_timers(&tray);
++		} while (dispatched && tray.running);
++		if (!tray.running) {
++			break;
++		}
++		xcb_flush(tray.conn);
++
++		int nfds = 3 + tray.items->length;
++		struct pollfd *fds = calloc(nfds, sizeof(*fds));
++		if (!fds) {
++			tray.running = false;
++			tray.exit_code = EXIT_FAILURE;
++			break;
++		}
++		int timeout = tray_next_timeout(&tray, -1);
++		fds[0].fd = signal_fd;
++		fds[0].events = POLLIN;
++		fds[1].fd = xcb_get_file_descriptor(tray.conn);
++		fds[1].events = POLLIN;
++		add_bus_fd(&fds[2], tray.bus, &timeout);
++		for (int i = 0; i < tray.items->length; ++i) {
++			struct tray_icon *icon = tray.items->items[i];
++			add_bus_fd(&fds[3 + i], icon->bus, &timeout);
++		}
++		if (poll(fds, nfds, timeout) < 0 && errno != EINTR) {
++			sway_log_errno(SWAY_ERROR, "poll failed");
++			tray.running = false;
++			tray.exit_code = EXIT_FAILURE;
++		}
++		if (fds[0].revents & POLLIN) {
++			struct signalfd_siginfo info;
++			if (read(signal_fd, &info, sizeof(info)) == sizeof(info)) {
++				sway_log(SWAY_DEBUG, "Received signal %u, stopping",
++					info.ssi_signo);
++			}
++			tray.running = false;
++		}
++		free(fds);
++	}
++}
++
++int main(int argc, char **argv) {
++	bool debug = false;
++
++	static const struct option long_options[] = {
++		{"help", no_argument, NULL, 'h'},
++		{"version", no_argument, NULL, 'v'},
++		{"debug", no_argument, NULL, 'd'},
++		{0, 0, 0, 0}
++	};
++
++	const char *usage =
++		"Usage: sway-xembed-tray [options...]\n"
++		"\n"
++		"  -h, --help             Show help message and quit.\n"
++		"  -v, --version          Show the version number and quit.\n"
++		"  -d, --debug            Enable debugging.\n"
++		"\n"
++		" sway starts sway-xembed-tray together with Xwayland when a bar\n"
++		" shows a tray. You should never need to start it manually.\n";
++
++	int c;
++	while ((c = getopt_long(argc, argv, "hvd", long_options, NULL)) != -1) {
++		switch (c) {
++		case 'v':
++			printf("sway-xembed-tray version " SWAY_VERSION "\n");
++			exit(EXIT_SUCCESS);
++			break;
++		case 'd':
++			debug = true;
++			break;
++		case 'h':
++			printf("%s", usage);
++			exit(EXIT_SUCCESS);
++			break;
++		default:
++			fprintf(stderr, "%s", usage);
++			exit(EXIT_FAILURE);
++		}
++	}
++
++	sway_log_init(debug ? SWAY_DEBUG : SWAY_INFO, NULL);
++
++	sigset_t mask;
++	sigemptyset(&mask);
++	sigaddset(&mask, SIGTERM);
++	sigaddset(&mask, SIGINT);
++	sigprocmask(SIG_BLOCK, &mask, NULL);
++	int signal_fd = signalfd(-1, &mask, SFD_CLOEXEC);
++	if (signal_fd < 0) {
++		sway_log_errno(SWAY_ERROR, "signalfd failed");
++		return EXIT_FAILURE;
++	}
++	struct sigaction sa_ign = { .sa_handler = SIG_IGN };
++	sigaction(SIGPIPE, &sa_ign, NULL);
++
++	tray.icons = create_list();
++	tray.items = create_list();
++	tray.running = true;
++	tray.exit_code = EXIT_SUCCESS;
++
++	if (!tray_init_x11(&tray)) {
++		tray_finish_x11(&tray, false);
++		return EXIT_FAILURE;
++	}
++	if (!tray_init_dbus(&tray)) {
++		tray_finish_x11(&tray, true);
++		tray_finish_dbus(&tray);
++		return EXIT_FAILURE;
++	}
++
++	run(signal_fd);
++
++	// Return the icons and release the selection, also when the session bus
++	// went away: the X display is still there to hand them back on.
++	tray_finish_x11(&tray, true);
++	tray_finish_dbus(&tray);
++	list_free(tray.icons);
++	list_free(tray.items);
++	close(signal_fd);
++	return tray.exit_code;
++}
+--- /dev/null
++++ b/sway-xembed-tray/manager.c
+@@ -0,0 +1,1253 @@
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <xcb/composite.h>
++#include <xcb/damage.h>
++#include <xcb/xcb.h>
++#include <xcb/xfixes.h>
++#include <xcb/xtest.h>
++#include "sway-xembed-tray/tray.h"
++#include "list.h"
++#include "log.h"
++#include "stringop.h"
++
++// System Tray Protocol 0.3 opcodes
++#define SYSTEM_TRAY_REQUEST_DOCK 0
++
++// XEmbed 0.5
++#define XEMBED_EMBEDDED_NOTIFY 0
++#define XEMBED_MAPPED (1 << 0)
++
++// Where embedded icons live: entirely left of and above the X screen, whose
++// origin is always (0, 0).
++#define OFFSCREEN_POS -1000
++
++// How long a click waits for the pointer to reach the icon before it is
++// delivered as a synthetic event.
++#define CLICK_POINTER_WAIT_MS 1000
++
++// The minimum interval between two captures of the same icon.
++#define CAPTURE_INTERVAL_MS 50
++
++// After mapping a container: when the window manager is made to flush its
++// requests, how long after that the container must be in _NET_CLIENT_LIST,
++// and how many times it is mapped again if it isn't.
++#define CONTAINER_MAP_POKE_MS 100
++#define CONTAINER_MAP_CHECK_MS 100
++#define CONTAINER_MAP_TRIES 5
++
++static const char *atom_names[ATOM_COUNT] = {
++	[ATOM_SELECTION] = NULL, // depends on the screen number
++	[ATOM_OPCODE] = "_NET_SYSTEM_TRAY_OPCODE",
++	[ATOM_ORIENTATION] = "_NET_SYSTEM_TRAY_ORIENTATION",
++	[ATOM_VISUAL] = "_NET_SYSTEM_TRAY_VISUAL",
++	[ATOM_MANAGER] = "MANAGER",
++	[ATOM_XEMBED] = "_XEMBED",
++	[ATOM_XEMBED_INFO] = "_XEMBED_INFO",
++	[ATOM_NET_WM_NAME] = "_NET_WM_NAME",
++	[ATOM_UTF8_STRING] = "UTF8_STRING",
++	[ATOM_NET_WM_WINDOW_TYPE] = "_NET_WM_WINDOW_TYPE",
++	[ATOM_NET_WM_WINDOW_TYPE_DND] = "_NET_WM_WINDOW_TYPE_DND",
++	[ATOM_TIMESTAMP] = "_SWAY_XEMBED_TRAY_TIMESTAMP",
++	[ATOM_NET_CLIENT_LIST] = "_NET_CLIENT_LIST",
++};
++
++// xcb_send_event() always sends 32 bytes
++union x11_event {
++	xcb_client_message_event_t client_message;
++	xcb_configure_notify_event_t configure_notify;
++	xcb_button_press_event_t button;
++	char bytes[32];
++};
++
++int64_t tray_now_ms(void) {
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++static struct tray_icon *find_icon(struct tray *tray, xcb_window_t window) {
++	for (int i = 0; i < tray->icons->length; ++i) {
++		struct tray_icon *icon = tray->icons->items[i];
++		if (icon->window == window) {
++			return icon;
++		}
++	}
++	return NULL;
++}
++
++static struct tray_icon *find_icon_by_container(struct tray *tray,
++		xcb_window_t container) {
++	for (int i = 0; i < tray->icons->length; ++i) {
++		struct tray_icon *icon = tray->icons->items[i];
++		if (icon->container == container) {
++			return icon;
++		}
++	}
++	return NULL;
++}
++
++static struct tray_icon *find_icon_by_damage(struct tray *tray,
++		xcb_damage_damage_t damage) {
++	for (int i = 0; i < tray->icons->length; ++i) {
++		struct tray_icon *icon = tray->icons->items[i];
++		if (icon->damage == damage) {
++			return icon;
++		}
++	}
++	return NULL;
++}
++
++static xcb_visualtype_t *find_visual(xcb_screen_t *screen,
++		xcb_visualid_t id) {
++	xcb_depth_iterator_t depth = xcb_screen_allowed_depths_iterator(screen);
++	for (; depth.rem; xcb_depth_next(&depth)) {
++		xcb_visualtype_iterator_t visual =
++			xcb_depth_visuals_iterator(depth.data);
++		for (; visual.rem; xcb_visualtype_next(&visual)) {
++			if (visual.data->visual_id == id) {
++				return visual.data;
++			}
++		}
++	}
++	return NULL;
++}
++
++static xcb_visualid_t find_argb_visual(xcb_screen_t *screen) {
++	xcb_depth_iterator_t depth = xcb_screen_allowed_depths_iterator(screen);
++	for (; depth.rem; xcb_depth_next(&depth)) {
++		if (depth.data->depth != 32) {
++			continue;
++		}
++		xcb_visualtype_iterator_t visual =
++			xcb_depth_visuals_iterator(depth.data);
++		for (; visual.rem; xcb_visualtype_next(&visual)) {
++			if (visual.data->_class == XCB_VISUAL_CLASS_TRUE_COLOR) {
++				return visual.data->visual_id;
++			}
++		}
++	}
++	return XCB_NONE;
++}
++
++static void sync_x11(struct tray *tray) {
++	free(xcb_get_input_focus_reply(tray->conn,
++		xcb_get_input_focus(tray->conn), NULL));
++}
++
++static void *get_property(struct tray *tray, xcb_window_t window,
++		xcb_atom_t property, xcb_atom_t *type, uint8_t *format, int *length) {
++	xcb_get_property_reply_t *reply = xcb_get_property_reply(tray->conn,
++		xcb_get_property(tray->conn, 0, window, property,
++			XCB_GET_PROPERTY_TYPE_ANY, 0, 4096), NULL);
++	if (!reply || reply->type == XCB_NONE) {
++		free(reply);
++		return NULL;
++	}
++	*length = xcb_get_property_value_length(reply);
++	if (type) {
++		*type = reply->type;
++	}
++	if (format) {
++		*format = reply->format;
++	}
++	void *value = malloc(*length + 1);
++	if (value) {
++		memcpy(value, xcb_get_property_value(reply), *length);
++		((char *)value)[*length] = '\0';
++	}
++	free(reply);
++	return value;
++}
++
++static bool is_utf8(const unsigned char *s, size_t len) {
++	size_t i = 0;
++	while (i < len) {
++		unsigned char c = s[i];
++		size_t n;
++		uint32_t cp;
++		if (c < 0x80) {
++			i++;
++			continue;
++		} else if ((c & 0xe0) == 0xc0) {
++			n = 1;
++			cp = c & 0x1f;
++		} else if ((c & 0xf0) == 0xe0) {
++			n = 2;
++			cp = c & 0x0f;
++		} else if ((c & 0xf8) == 0xf0) {
++			n = 3;
++			cp = c & 0x07;
++		} else {
++			return false;
++		}
++		for (size_t j = 1; j <= n; j++) {
++			if (i + j >= len || (s[i + j] & 0xc0) != 0x80) {
++				return false;
++			}
++			cp = (cp << 6) | (s[i + j] & 0x3f);
++		}
++		if ((n == 1 && cp < 0x80) || (n == 2 && cp < 0x800) ||
++				(n == 3 && cp < 0x10000) || cp > 0x10ffff ||
++				(cp >= 0xd800 && cp <= 0xdfff)) {
++			return false;
++		}
++		i += n + 1;
++	}
++	return true;
++}
++
++// Text properties up to the first NUL, as UTF-8: kept as they are when they
++// are valid UTF-8, read as Latin-1 otherwise.
++static char *text_to_utf8(const char *text, size_t len) {
++	size_t n = strnlen(text, len);
++	if (is_utf8((const unsigned char *)text, n)) {
++		return strndup(text, n);
++	}
++	char *out = malloc(n * 2 + 1);
++	if (!out) {
++		return NULL;
++	}
++	char *p = out;
++	for (size_t i = 0; i < n; i++) {
++		unsigned char c = text[i];
++		if (c < 0x80) {
++			*p++ = c;
++		} else {
++			*p++ = 0xc0 | (c >> 6);
++			*p++ = 0x80 | (c & 0x3f);
++		}
++	}
++	*p = '\0';
++	return out;
++}
++
++static char *read_text_property(struct tray *tray, xcb_window_t window,
++		xcb_atom_t property) {
++	int length = 0;
++	char *value = get_property(tray, window, property, NULL, NULL, &length);
++	if (!value) {
++		return NULL;
++	}
++	char *text = NULL;
++	if (strnlen(value, length) > 0) {
++		text = text_to_utf8(value, length);
++	}
++	free(value);
++	return text;
++}
++
++static char *read_id(struct tray_icon *icon) {
++	struct tray *tray = icon->tray;
++	int length = 0;
++	char *value = get_property(tray, icon->window, XCB_ATOM_WM_CLASS,
++		NULL, NULL, &length);
++	char *id = NULL;
++	if (value) {
++		// WM_CLASS is "instance\0class\0"
++		size_t instance_len = strnlen(value, length);
++		if ((int)instance_len + 1 < length) {
++			const char *class = value + instance_len + 1;
++			size_t class_len = length - instance_len - 1;
++			if (strnlen(class, class_len) > 0) {
++				id = text_to_utf8(class, class_len);
++			}
++		}
++		free(value);
++	}
++	if (!id) {
++		id = format_str("xembed-%u", icon->window);
++	}
++	return id;
++}
++
++static char *read_title(struct tray_icon *icon) {
++	struct tray *tray = icon->tray;
++	char *title = read_text_property(tray, icon->window,
++		tray->atoms[ATOM_NET_WM_NAME]);
++	if (!title) {
++		title = read_text_property(tray, icon->window, XCB_ATOM_WM_NAME);
++	}
++	if (!title) {
++		title = strdup(icon->id ? icon->id : "");
++	}
++	return title;
++}
++
++// An icon is shown while its XEMBED_MAPPED flag is set, or while it has no
++// _XEMBED_INFO at all.
++static bool wants_mapped(struct tray_icon *icon) {
++	int length = 0;
++	uint8_t format = 0;
++	uint32_t *info = get_property(icon->tray, icon->window,
++		icon->tray->atoms[ATOM_XEMBED_INFO], NULL, &format, &length);
++	bool mapped = true;
++	if (info && format == 32 && length >= 8) {
++		mapped = info[1] & XEMBED_MAPPED;
++	}
++	free(info);
++	return mapped;
++}
++
++static uint8_t channel(uint32_t pixel, uint32_t mask) {
++	if (!mask) {
++		return 0;
++	}
++	int shift = 0;
++	while (!(mask & (1u << shift))) {
++		shift++;
++	}
++	uint32_t max = mask >> shift;
++	uint32_t value = (pixel & mask) >> shift;
++	return max == 0xff ? value : value * 0xff / max;
++}
++
++// Reads the icon's current contents into its ARGB32 (big-endian,
++// non-premultiplied) pixels. Returns true if they changed.
++static bool capture_icon(struct tray_icon *icon) {
++	struct tray *tray = icon->tray;
++	xcb_connection_t *conn = tray->conn;
++
++	xcb_pixmap_t pixmap = xcb_generate_id(conn);
++	xcb_generic_error_t *error = xcb_request_check(conn,
++		xcb_composite_name_window_pixmap_checked(conn, icon->window, pixmap));
++	if (error) {
++		sway_log(SWAY_DEBUG, "Cannot capture icon 0x%x (X11 error %d)",
++			icon->window, error->error_code);
++		free(error);
++		return false;
++	}
++	xcb_get_image_reply_t *image = xcb_get_image_reply(conn,
++		xcb_get_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, pixmap, 0, 0,
++			TRAY_ICON_SIZE, TRAY_ICON_SIZE, UINT32_MAX), &error);
++	xcb_free_pixmap(conn, pixmap);
++	if (!image) {
++		sway_log(SWAY_DEBUG, "Cannot read icon 0x%x (X11 error %d)",
++			icon->window, error ? error->error_code : 0);
++		free(error);
++		return false;
++	}
++
++	const int count = TRAY_ICON_SIZE * TRAY_ICON_SIZE;
++	if (xcb_get_image_data_length(image) < count * 4) {
++		sway_log(SWAY_DEBUG, "Unexpected image format for icon 0x%x",
++			icon->window);
++		free(image);
++		return false;
++	}
++	const uint8_t *data = xcb_get_image_data(image);
++	bool lsb_first = xcb_get_setup(conn)->image_byte_order ==
++		XCB_IMAGE_ORDER_LSB_FIRST;
++	uint32_t alpha_mask = ~(icon->red_mask | icon->green_mask |
++		icon->blue_mask);
++
++	uint8_t pixels[sizeof(icon->pixels)];
++	for (int i = 0; i < count; i++) {
++		const uint8_t *d = data + i * 4;
++		uint32_t pixel = lsb_first ?
++			(uint32_t)d[0] | d[1] << 8 | d[2] << 16 | (uint32_t)d[3] << 24 :
++			(uint32_t)d[3] | d[2] << 8 | d[1] << 16 | (uint32_t)d[0] << 24;
++		uint8_t r = channel(pixel, icon->red_mask);
++		uint8_t g = channel(pixel, icon->green_mask);
++		uint8_t b = channel(pixel, icon->blue_mask);
++		uint8_t a = 0xff;
++		if (icon->depth == 32) {
++			// premultiplied: recover the colour with rounding
++			a = channel(pixel, alpha_mask);
++			if (a == 0) {
++				r = g = b = 0;
++			} else {
++				uint32_t c[3] = { r, g, b };
++				for (int j = 0; j < 3; j++) {
++					c[j] = (c[j] * 255 + a / 2) / a;
++					if (c[j] > 255) {
++						c[j] = 255;
++					}
++				}
++				r = c[0];
++				g = c[1];
++				b = c[2];
++			}
++		}
++		pixels[i * 4] = a;
++		pixels[i * 4 + 1] = r;
++		pixels[i * 4 + 2] = g;
++		pixels[i * 4 + 3] = b;
++	}
++	free(image);
++
++	if (memcmp(pixels, icon->pixels, sizeof(pixels)) == 0) {
++		return false;
++	}
++	memcpy(icon->pixels, pixels, sizeof(pixels));
++	return true;
++}
++
++static void move_container(struct tray_icon *icon, int16_t x, int16_t y) {
++	const uint32_t values[] = { (uint32_t)x, (uint32_t)y,
++		XCB_STACK_MODE_ABOVE };
++	xcb_configure_window(icon->tray->conn, icon->container,
++		XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
++		XCB_CONFIG_WINDOW_STACK_MODE, values);
++}
++
++static void end_click(struct tray *tray) {
++	struct tray_click *click = tray->click;
++	tray->click = NULL;
++	move_container(click->icon, OFFSCREEN_POS, OFFSCREEN_POS);
++	free(click);
++}
++
++static void click_synthetic(struct tray *tray) {
++	struct tray_click *click = tray->click;
++	struct tray_icon *icon = click->icon;
++	sway_log(SWAY_DEBUG, "Sending button %d to icon 0x%x at (%d, %d)",
++		click->button, icon->window, click->root_x, click->root_y);
++
++	union x11_event ev = {0};
++	ev.button.detail = click->button;
++	ev.button.time = tray->time;
++	ev.button.root = tray->screen->root;
++	ev.button.event = icon->window;
++	ev.button.child = XCB_NONE;
++	ev.button.root_x = click->root_x;
++	ev.button.root_y = click->root_y;
++	ev.button.event_x = TRAY_ICON_SIZE / 2;
++	ev.button.event_y = TRAY_ICON_SIZE / 2;
++	ev.button.same_screen = 1;
++
++	ev.button.response_type = XCB_BUTTON_PRESS;
++	ev.button.state = 0;
++	xcb_send_event(tray->conn, 0, icon->window,
++		XCB_EVENT_MASK_BUTTON_PRESS, ev.bytes);
++
++	ev.button.response_type = XCB_BUTTON_RELEASE;
++	ev.button.state = click->button <= 5 ?
++		XCB_BUTTON_MASK_1 << (click->button - 1) : 0;
++	xcb_send_event(tray->conn, 0, icon->window,
++		XCB_EVENT_MASK_BUTTON_RELEASE, ev.bytes);
++
++	end_click(tray);
++}
++
++// The pointer has entered the icon's container: the seat pointer is over an
++// X11 surface, so input injected now reaches the window under it.
++static void click_real(struct tray *tray) {
++	struct tray_click *click = tray->click;
++	xcb_connection_t *conn = tray->conn;
++	sway_log(SWAY_DEBUG, "Clicking button %d on icon 0x%x at (%d, %d)",
++		click->button, click->icon->window, click->root_x, click->root_y);
++
++	// Move the injected pointer first, even onto the spot it is on: the
++	// server then picks the window under it again. Without the motion a
++	// button can go wherever the injected pointer was before the seat
++	// pointer left the X11 surfaces and came back.
++	xcb_test_fake_input(conn, XCB_MOTION_NOTIFY, 0, XCB_CURRENT_TIME,
++		tray->screen->root, click->root_x, click->root_y, 0);
++	xcb_test_fake_input(conn, XCB_BUTTON_PRESS, click->button,
++		XCB_CURRENT_TIME, XCB_NONE, 0, 0, 0);
++	xcb_test_fake_input(conn, XCB_BUTTON_RELEASE, click->button,
++		XCB_CURRENT_TIME, XCB_NONE, 0, 0, 0);
++	// let the server deliver the click before the container moves away
++	sync_x11(tray);
++
++	end_click(tray);
++}
++
++void tray_icon_click(struct tray_icon *icon, uint8_t button, int x, int y,
++		bool use_pointer) {
++	struct tray *tray = icon->tray;
++	xcb_connection_t *conn = tray->conn;
++	if (!icon->shown) {
++		return;
++	}
++	if (tray->click) {
++		click_synthetic(tray);
++	}
++
++	if (use_pointer) {
++		xcb_query_pointer_reply_t *pointer = xcb_query_pointer_reply(conn,
++			xcb_query_pointer(conn, tray->screen->root), NULL);
++		if (pointer) {
++			x = pointer->root_x;
++			y = pointer->root_y;
++			free(pointer);
++		}
++	}
++
++	int width = tray->screen->width_in_pixels;
++	int height = tray->screen->height_in_pixels;
++	xcb_get_geometry_reply_t *root = xcb_get_geometry_reply(conn,
++		xcb_get_geometry(conn, tray->screen->root), NULL);
++	if (root) {
++		width = root->width;
++		height = root->height;
++		free(root);
++	}
++	x = x < 0 ? 0 : (x >= width ? width - 1 : x);
++	y = y < 0 ? 0 : (y >= height ? height - 1 : y);
++
++	struct tray_click *click = calloc(1, sizeof(*click));
++	if (!click) {
++		return;
++	}
++	click->icon = icon;
++	click->button = button;
++	click->root_x = x;
++	click->root_y = y;
++	click->deadline = tray_now_ms() + CLICK_POINTER_WAIT_MS;
++	tray->click = click;
++
++	// Put the icon's middle pixel under the requested position and wait for
++	// the pointer to get there.
++	move_container(icon, x - TRAY_ICON_SIZE / 2, y - TRAY_ICON_SIZE / 2);
++}
++
++static void handle_enter(struct tray *tray, xcb_enter_notify_event_t *ev) {
++	tray->time = ev->time;
++	struct tray_click *click = tray->click;
++	if (!click || click->icon->container != ev->event) {
++		return;
++	}
++	xcb_query_pointer_reply_t *pointer = xcb_query_pointer_reply(tray->conn,
++		xcb_query_pointer(tray->conn, tray->screen->root), NULL);
++	sway_log(SWAY_DEBUG, "Enter on 0x%x (detail %d, mode %d): pointer at "
++		"(%d, %d) over 0x%x", ev->event, ev->detail, ev->mode,
++		pointer ? pointer->root_x : -1, pointer ? pointer->root_y : -1,
++		pointer ? pointer->child : 0);
++	if (pointer && pointer->child == click->icon->container) {
++		click_real(tray);
++	}
++	free(pointer);
++}
++
++// Whether the compositor lists the window among the X11 windows it has
++// mapped (wlroots lists every mapped Xwayland surface, override-redirect
++// ones included).
++static bool compositor_mapped(struct tray *tray, xcb_window_t window) {
++	int length = 0;
++	uint8_t format = 0;
++	xcb_window_t *list = get_property(tray, tray->screen->root,
++		tray->atoms[ATOM_NET_CLIENT_LIST], NULL, &format, &length);
++	bool found = false;
++	for (int i = 0; list && format == 32 && i < length / 4; i++) {
++		if (list[i] == window) {
++			found = true;
++			break;
++		}
++	}
++	free(list);
++	return found;
++}
++
++// Xwayland can commit a new window's first buffer before the compositor
++// has associated the window with its surface; wlroots then never maps the
++// surface, so the pointer can never enter the container and every click
++// would end up synthetic. Mapping the window again gives it a new surface.
++//
++// wlroots updates _NET_CLIENT_LIST when it maps a surface but sends the
++// request only once it next reads an X event, so first a property change on
++// the root window (which the window manager watches) makes it flush.
++static void check_container_mapped(struct tray_icon *icon, int64_t now) {
++	struct tray *tray = icon->tray;
++	if (tray->click && tray->click->icon == icon) {
++		// never pull the window away while a click waits for the pointer
++		icon->map_poked = false;
++		icon->map_check = now + CONTAINER_MAP_POKE_MS;
++		return;
++	}
++	if (!icon->map_poked) {
++		xcb_change_property(tray->conn, XCB_PROP_MODE_APPEND,
++			tray->screen->root, tray->atoms[ATOM_TIMESTAMP],
++			XCB_ATOM_INTEGER, 32, 0, NULL);
++		xcb_delete_property(tray->conn, tray->screen->root,
++			tray->atoms[ATOM_TIMESTAMP]);
++		icon->map_poked = true;
++		icon->map_check = now + CONTAINER_MAP_CHECK_MS;
++		return;
++	}
++	if (compositor_mapped(tray, icon->container) ||
++			icon->map_tries >= CONTAINER_MAP_TRIES) {
++		icon->map_check = 0;
++		return;
++	}
++	icon->map_tries++;
++	sway_log(SWAY_DEBUG, "Mapping the container of icon 0x%x again (%d)",
++		icon->window, icon->map_tries);
++	xcb_unmap_window(tray->conn, icon->container);
++	xcb_map_window(tray->conn, icon->container);
++	icon->map_poked = false;
++	icon->map_check = now + CONTAINER_MAP_POKE_MS;
++}
++
++static void show_icon(struct tray_icon *icon) {
++	struct tray *tray = icon->tray;
++	xcb_map_window(tray->conn, icon->window);
++	xcb_map_window(tray->conn, icon->container);
++	icon->shown = true;
++	icon->map_tries = 0;
++	icon->map_poked = false;
++	icon->map_check = tray_now_ms() + CONTAINER_MAP_POKE_MS;
++
++	xcb_damage_subtract(tray->conn, icon->damage, XCB_NONE, XCB_NONE);
++	memset(icon->pixels, 0, sizeof(icon->pixels));
++	capture_icon(icon);
++	icon->dirty = false;
++	icon->next_capture = tray_now_ms() + CAPTURE_INTERVAL_MS;
++
++	icon->id = read_id(icon);
++	icon->title = read_title(icon);
++	if (tray_item_publish(icon)) {
++		list_add(tray->items, icon);
++	}
++}
++
++static void hide_icon(struct tray_icon *icon, bool unmap) {
++	struct tray *tray = icon->tray;
++	if (tray->click && tray->click->icon == icon) {
++		free(tray->click);
++		tray->click = NULL;
++	}
++	if (unmap) {
++		xcb_unmap_window(tray->conn, icon->window);
++		xcb_unmap_window(tray->conn, icon->container);
++		move_container(icon, OFFSCREEN_POS, OFFSCREEN_POS);
++	}
++	icon->shown = false;
++	int idx = list_find(tray->items, icon);
++	if (idx != -1) {
++		list_del(tray->items, idx);
++	}
++	tray_item_withdraw(icon);
++	free(icon->id);
++	icon->id = NULL;
++	free(icon->title);
++	icon->title = NULL;
++}
++
++static void update_mapped(struct tray_icon *icon) {
++	bool mapped = wants_mapped(icon);
++	if (mapped && !icon->shown) {
++		show_icon(icon);
++	} else if (!mapped && icon->shown) {
++		hide_icon(icon, true);
++	}
++}
++
++// Undoes what embedding did to a window that still exists.
++static void release_window(struct tray_icon *icon) {
++	xcb_connection_t *conn = icon->tray->conn;
++	xcb_damage_destroy(conn, icon->damage);
++	xcb_composite_unredirect_window(conn, icon->window,
++		XCB_COMPOSITE_REDIRECT_MANUAL);
++	xcb_xfixes_change_save_set(conn, XCB_XFIXES_SAVE_SET_MODE_DELETE,
++		XCB_XFIXES_SAVE_SET_TARGET_ROOT, XCB_XFIXES_SAVE_SET_MAPPING_UNMAP,
++		icon->window);
++	const uint32_t no_events = XCB_EVENT_MASK_NO_EVENT;
++	xcb_change_window_attributes(conn, icon->window, XCB_CW_EVENT_MASK,
++		&no_events);
++}
++
++// Stops managing an icon. With handback set, the icon window still exists and
++// goes back to the root window, unmapped.
++static void forget_icon(struct tray_icon *icon, bool handback) {
++	struct tray *tray = icon->tray;
++	xcb_connection_t *conn = tray->conn;
++	if (icon->shown) {
++		hide_icon(icon, false);
++	}
++	if (handback) {
++		release_window(icon);
++		xcb_unmap_window(conn, icon->window);
++		xcb_reparent_window(conn, icon->window, tray->screen->root, 0, 0);
++	}
++	xcb_destroy_window(conn, icon->container);
++	int idx = list_find(tray->icons, icon);
++	if (idx != -1) {
++		list_del(tray->icons, idx);
++	}
++	free(icon);
++}
++
++static void forget_all_icons(struct tray *tray, bool handback) {
++	while (tray->icons->length) {
++		forget_icon(tray->icons->items[0], handback);
++	}
++}
++
++static void send_embedded_notify(struct tray_icon *icon) {
++	struct tray *tray = icon->tray;
++	union x11_event ev = {0};
++	ev.client_message.response_type = XCB_CLIENT_MESSAGE;
++	ev.client_message.format = 32;
++	ev.client_message.window = icon->window;
++	ev.client_message.type = tray->atoms[ATOM_XEMBED];
++	ev.client_message.data.data32[0] = tray->time;
++	ev.client_message.data.data32[1] = XEMBED_EMBEDDED_NOTIFY;
++	ev.client_message.data.data32[2] = 0;
++	ev.client_message.data.data32[3] = icon->container;
++	ev.client_message.data.data32[4] = 0; // protocol version
++	xcb_send_event(tray->conn, 0, icon->window, XCB_EVENT_MASK_NO_EVENT,
++		ev.bytes);
++}
++
++static void dock(struct tray *tray, xcb_window_t window) {
++	xcb_connection_t *conn = tray->conn;
++	if (window == XCB_NONE || window == tray->owner ||
++			window == tray->screen->root || find_icon(tray, window) ||
++			find_icon_by_container(tray, window)) {
++		sway_log(SWAY_DEBUG, "Ignoring dock request for 0x%x", window);
++		return;
++	}
++
++	xcb_get_window_attributes_cookie_t attr_cookie =
++		xcb_get_window_attributes(conn, window);
++	xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(conn, window);
++	xcb_get_window_attributes_reply_t *attr =
++		xcb_get_window_attributes_reply(conn, attr_cookie, NULL);
++	xcb_get_geometry_reply_t *geom =
++		xcb_get_geometry_reply(conn, geom_cookie, NULL);
++	if (!attr || !geom || attr->_class != XCB_WINDOW_CLASS_INPUT_OUTPUT) {
++		sway_log(SWAY_DEBUG, "Ignoring dock request for unusable window 0x%x",
++			window);
++		free(attr);
++		free(geom);
++		return;
++	}
++
++	struct tray_icon *icon = calloc(1, sizeof(*icon));
++	if (!icon) {
++		free(attr);
++		free(geom);
++		return;
++	}
++	icon->tray = tray;
++	icon->window = window;
++	icon->depth = geom->depth;
++	icon->red_mask = 0xff0000;
++	icon->green_mask = 0x00ff00;
++	icon->blue_mask = 0x0000ff;
++	xcb_visualtype_t *visual = find_visual(tray->screen, attr->visual);
++	if (visual) {
++		icon->red_mask = visual->red_mask;
++		icon->green_mask = visual->green_mask;
++		icon->blue_mask = visual->blue_mask;
++	}
++	free(attr);
++	free(geom);
++
++	// The container is never drawn: it is transparent, and the icon inside
++	// it is redirected without being composited into it. Its window type
++	// keeps the compositor from giving it the keyboard focus.
++	icon->container = xcb_generate_id(conn);
++	const uint32_t values[] = {
++		0, // background pixel
++		0, // border pixel
++		1, // override redirect
++		XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT |
++			XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY |
++			XCB_EVENT_MASK_ENTER_WINDOW,
++		tray->colormap,
++	};
++	xcb_create_window(conn, tray->depth, icon->container, tray->screen->root,
++		OFFSCREEN_POS, OFFSCREEN_POS, TRAY_ICON_SIZE, TRAY_ICON_SIZE, 0,
++		XCB_WINDOW_CLASS_INPUT_OUTPUT, tray->visual,
++		XCB_CW_BACK_PIXEL | XCB_CW_BORDER_PIXEL | XCB_CW_OVERRIDE_REDIRECT |
++		XCB_CW_EVENT_MASK | XCB_CW_COLORMAP, values);
++	xcb_change_property(conn, XCB_PROP_MODE_REPLACE, icon->container,
++		tray->atoms[ATOM_NET_WM_WINDOW_TYPE], XCB_ATOM_ATOM, 32, 1,
++		&tray->atoms[ATOM_NET_WM_WINDOW_TYPE_DND]);
++
++	const uint32_t icon_events = XCB_EVENT_MASK_PROPERTY_CHANGE;
++	xcb_change_window_attributes(conn, window, XCB_CW_EVENT_MASK, &icon_events);
++	xcb_generic_error_t *error = xcb_request_check(conn,
++		xcb_reparent_window_checked(conn, window, icon->container, 0, 0));
++	if (error && error->error_code == XCB_MATCH &&
++			icon->depth != tray->depth) {
++		// A parent-relative background needs a parent of the same depth
++		free(error);
++		const uint32_t no_background = XCB_BACK_PIXMAP_NONE;
++		xcb_change_window_attributes(conn, window, XCB_CW_BACK_PIXMAP,
++			&no_background);
++		error = xcb_request_check(conn,
++			xcb_reparent_window_checked(conn, window, icon->container, 0, 0));
++	}
++	if (error) {
++		sway_log(SWAY_DEBUG, "Cannot embed window 0x%x (X11 error %d)",
++			window, error->error_code);
++		free(error);
++		const uint32_t no_events = XCB_EVENT_MASK_NO_EVENT;
++		xcb_change_window_attributes(conn, window, XCB_CW_EVENT_MASK,
++			&no_events);
++		xcb_destroy_window(conn, icon->container);
++		free(icon);
++		return;
++	}
++	sway_log(SWAY_DEBUG, "Docked icon 0x%x", window);
++
++	// If this connection goes away without handing the icon back (a crash,
++	// SIGKILL), the server reparents it to the root window, unmapped, instead
++	// of destroying it with its container.
++	xcb_xfixes_change_save_set(conn, XCB_XFIXES_SAVE_SET_MODE_INSERT,
++		XCB_XFIXES_SAVE_SET_TARGET_ROOT, XCB_XFIXES_SAVE_SET_MAPPING_UNMAP,
++		window);
++
++	const uint32_t geometry[] = { 0, 0, TRAY_ICON_SIZE, TRAY_ICON_SIZE, 0 };
++	xcb_configure_window(conn, window, XCB_CONFIG_WINDOW_X |
++		XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH |
++		XCB_CONFIG_WINDOW_HEIGHT | XCB_CONFIG_WINDOW_BORDER_WIDTH, geometry);
++	xcb_composite_redirect_window(conn, window, XCB_COMPOSITE_REDIRECT_MANUAL);
++	icon->damage = xcb_generate_id(conn);
++	xcb_damage_create(conn, icon->damage, window,
++		XCB_DAMAGE_REPORT_LEVEL_NON_EMPTY);
++	send_embedded_notify(icon);
++	list_add(tray->icons, icon);
++
++	update_mapped(icon);
++}
++
++static void send_manager(struct tray *tray) {
++	union x11_event ev = {0};
++	ev.client_message.response_type = XCB_CLIENT_MESSAGE;
++	ev.client_message.format = 32;
++	ev.client_message.window = tray->screen->root;
++	ev.client_message.type = tray->atoms[ATOM_MANAGER];
++	ev.client_message.data.data32[0] = tray->time;
++	ev.client_message.data.data32[1] = tray->atoms[ATOM_SELECTION];
++	ev.client_message.data.data32[2] = tray->owner;
++	ev.client_message.data.data32[3] = 0;
++	ev.client_message.data.data32[4] = 0;
++	xcb_send_event(tray->conn, 0, tray->screen->root,
++		XCB_EVENT_MASK_STRUCTURE_NOTIFY, ev.bytes);
++}
++
++static xcb_window_t selection_owner(struct tray *tray) {
++	xcb_get_selection_owner_reply_t *reply = xcb_get_selection_owner_reply(
++		tray->conn, xcb_get_selection_owner(tray->conn,
++			tray->atoms[ATOM_SELECTION]), NULL);
++	xcb_window_t owner = reply ? reply->owner : XCB_NONE;
++	free(reply);
++	return owner;
++}
++
++// Claiming needs a server timestamp: get one from a property change.
++static void request_claim(struct tray *tray) {
++	if (tray->owns_selection || tray->claim_pending) {
++		return;
++	}
++	tray->claim_pending = true;
++	xcb_change_property(tray->conn, XCB_PROP_MODE_APPEND, tray->owner,
++		tray->atoms[ATOM_TIMESTAMP], XCB_ATOM_INTEGER, 32, 0, NULL);
++}
++
++static void claim(struct tray *tray) {
++	tray->claim_pending = false;
++	xcb_window_t owner = selection_owner(tray);
++	if (owner != XCB_NONE && owner != tray->owner) {
++		sway_log(SWAY_INFO, "Another tray manager (0x%x) owns the "
++			"selection, waiting for it to go away", owner);
++		return;
++	}
++	xcb_set_selection_owner(tray->conn, tray->owner,
++		tray->atoms[ATOM_SELECTION], tray->time);
++	if (selection_owner(tray) != tray->owner) {
++		return;
++	}
++	sway_log(SWAY_DEBUG, "Acquired the tray selection");
++	tray->owns_selection = true;
++	send_manager(tray);
++}
++
++static void lose_selection(struct tray *tray) {
++	if (!tray->owns_selection) {
++		return;
++	}
++	tray->owns_selection = false;
++	sway_log(SWAY_INFO, "Another program took the tray selection, "
++		"returning all icons");
++	forget_all_icons(tray, true);
++	if (selection_owner(tray) == XCB_NONE) {
++		request_claim(tray);
++	}
++}
++
++static void handle_client_message(struct tray *tray,
++		xcb_client_message_event_t *ev) {
++	if (ev->window != tray->owner || ev->type != tray->atoms[ATOM_OPCODE] ||
++			ev->format != 32 || !tray->owns_selection) {
++		return;
++	}
++	// BEGIN_MESSAGE and CANCEL_MESSAGE are ignored
++	if (ev->data.data32[1] == SYSTEM_TRAY_REQUEST_DOCK) {
++		dock(tray, ev->data.data32[2]);
++	}
++}
++
++static void handle_property(struct tray *tray, xcb_property_notify_event_t *ev) {
++	tray->time = ev->time;
++	if (ev->window == tray->owner) {
++		if (ev->atom == tray->atoms[ATOM_TIMESTAMP] && tray->claim_pending) {
++			claim(tray);
++		}
++		return;
++	}
++	struct tray_icon *icon = find_icon(tray, ev->window);
++	if (!icon) {
++		return;
++	}
++	if (ev->atom == tray->atoms[ATOM_XEMBED_INFO]) {
++		update_mapped(icon);
++	} else if (icon->shown && (ev->atom == tray->atoms[ATOM_NET_WM_NAME] ||
++			ev->atom == XCB_ATOM_WM_NAME)) {
++		char *title = read_title(icon);
++		if (title && strcmp(title, icon->title) != 0) {
++			free(icon->title);
++			icon->title = title;
++			tray_item_new_title(icon);
++		} else {
++			free(title);
++		}
++	}
++}
++
++// Clients can't resize their icons: answer with the size they have.
++static void handle_configure_request(struct tray *tray,
++		xcb_configure_request_event_t *ev) {
++	struct tray_icon *icon = find_icon_by_container(tray, ev->parent);
++	if (!icon || icon->window != ev->window) {
++		return;
++	}
++	bool clicking = tray->click && tray->click->icon == icon;
++	union x11_event notify = {0};
++	notify.configure_notify.response_type = XCB_CONFIGURE_NOTIFY;
++	notify.configure_notify.event = icon->window;
++	notify.configure_notify.window = icon->window;
++	notify.configure_notify.above_sibling = XCB_NONE;
++	notify.configure_notify.x = clicking ?
++		tray->click->root_x - TRAY_ICON_SIZE / 2 : OFFSCREEN_POS;
++	notify.configure_notify.y = clicking ?
++		tray->click->root_y - TRAY_ICON_SIZE / 2 : OFFSCREEN_POS;
++	notify.configure_notify.width = TRAY_ICON_SIZE;
++	notify.configure_notify.height = TRAY_ICON_SIZE;
++	notify.configure_notify.border_width = 0;
++	notify.configure_notify.override_redirect = 0;
++	xcb_send_event(tray->conn, 0, icon->window,
++		XCB_EVENT_MASK_STRUCTURE_NOTIFY, notify.bytes);
++}
++
++static void handle_destroy(struct tray *tray, xcb_destroy_notify_event_t *ev) {
++	struct tray_icon *icon = find_icon(tray, ev->window);
++	if (icon && icon->container == ev->event) {
++		sway_log(SWAY_DEBUG, "Icon 0x%x destroyed", icon->window);
++		forget_icon(icon, false);
++	}
++}
++
++static void handle_reparent(struct tray *tray, xcb_reparent_notify_event_t *ev) {
++	struct tray_icon *icon = find_icon(tray, ev->window);
++	if (icon && icon->container == ev->event &&
++			ev->parent != icon->container) {
++		sway_log(SWAY_DEBUG, "Icon 0x%x left the tray", icon->window);
++		release_window(icon);
++		forget_icon(icon, false);
++	}
++}
++
++static void handle_damage(struct tray *tray, xcb_damage_notify_event_t *ev) {
++	struct tray_icon *icon = find_icon_by_damage(tray, ev->damage);
++	if (icon) {
++		icon->dirty = true;
++	}
++}
++
++static void handle_selection_notify(struct tray *tray,
++		xcb_xfixes_selection_notify_event_t *ev) {
++	if (ev->selection != tray->atoms[ATOM_SELECTION]) {
++		return;
++	}
++	tray->time = ev->timestamp;
++	if (ev->owner == XCB_NONE) {
++		request_claim(tray);
++	} else if (ev->owner != tray->owner) {
++		lose_selection(tray);
++	}
++}
++
++static void handle_event(struct tray *tray, xcb_generic_event_t *event) {
++	uint8_t type = event->response_type & ~0x80;
++	if (type == 0) {
++		xcb_generic_error_t *error = (xcb_generic_error_t *)event;
++		sway_log(SWAY_DEBUG, "X11 error %d on request %d.%d (resource 0x%x)",
++			error->error_code, error->major_code, error->minor_code,
++			error->resource_id);
++		return;
++	}
++	if (type == tray->damage_ext->first_event + XCB_DAMAGE_NOTIFY) {
++		handle_damage(tray, (xcb_damage_notify_event_t *)event);
++		return;
++	}
++	if (type == tray->xfixes_ext->first_event + XCB_XFIXES_SELECTION_NOTIFY) {
++		handle_selection_notify(tray,
++			(xcb_xfixes_selection_notify_event_t *)event);
++		return;
++	}
++	switch (type) {
++	case XCB_CLIENT_MESSAGE:
++		handle_client_message(tray, (xcb_client_message_event_t *)event);
++		break;
++	case XCB_PROPERTY_NOTIFY:
++		handle_property(tray, (xcb_property_notify_event_t *)event);
++		break;
++	case XCB_SELECTION_CLEAR:;
++		xcb_selection_clear_event_t *clear =
++			(xcb_selection_clear_event_t *)event;
++		if (clear->owner == tray->owner &&
++				clear->selection == tray->atoms[ATOM_SELECTION]) {
++			lose_selection(tray);
++		}
++		break;
++	case XCB_CONFIGURE_REQUEST:
++		handle_configure_request(tray, (xcb_configure_request_event_t *)event);
++		break;
++	case XCB_MAP_REQUEST:
++		// mapping follows the icon's XEMBED_MAPPED flag
++		break;
++	case XCB_DESTROY_NOTIFY:
++		handle_destroy(tray, (xcb_destroy_notify_event_t *)event);
++		break;
++	case XCB_REPARENT_NOTIFY:
++		handle_reparent(tray, (xcb_reparent_notify_event_t *)event);
++		break;
++	case XCB_ENTER_NOTIFY:
++		handle_enter(tray, (xcb_enter_notify_event_t *)event);
++		break;
++	default:
++		break;
++	}
++}
++
++bool tray_dispatch_x11(struct tray *tray) {
++	bool dispatched = false;
++	xcb_generic_event_t *event;
++	while ((event = xcb_poll_for_event(tray->conn))) {
++		handle_event(tray, event);
++		free(event);
++		dispatched = true;
++	}
++	if (xcb_connection_has_error(tray->conn)) {
++		sway_log(SWAY_INFO, "Lost the connection to the X display");
++		tray->running = false;
++		tray->exit_code = EXIT_FAILURE;
++	}
++	return dispatched;
++}
++
++void tray_run_timers(struct tray *tray) {
++	if (!tray->running) {
++		return;
++	}
++	int64_t now = tray_now_ms();
++	if (tray->click && now >= tray->click->deadline) {
++		click_synthetic(tray);
++	}
++	for (int i = 0; i < tray->icons->length; ++i) {
++		struct tray_icon *icon = tray->icons->items[i];
++		if (icon->shown && icon->map_check && now >= icon->map_check) {
++			check_container_mapped(icon, now);
++		}
++		if (icon->dirty && icon->shown && now >= icon->next_capture) {
++			icon->dirty = false;
++			xcb_damage_subtract(tray->conn, icon->damage, XCB_NONE, XCB_NONE);
++			if (capture_icon(icon)) {
++				icon->next_capture = now + CAPTURE_INTERVAL_MS;
++				tray_item_new_icon(icon);
++			}
++		}
++	}
++}
++
++int tray_next_timeout(struct tray *tray, int timeout) {
++	int64_t now = tray_now_ms();
++	int64_t next = timeout < 0 ? INT64_MAX : now + timeout;
++	if (tray->click && tray->click->deadline < next) {
++		next = tray->click->deadline;
++	}
++	for (int i = 0; i < tray->icons->length; ++i) {
++		struct tray_icon *icon = tray->icons->items[i];
++		if (icon->dirty && icon->shown && icon->next_capture < next) {
++			next = icon->next_capture;
++		}
++		if (icon->shown && icon->map_check && icon->map_check < next) {
++			next = icon->map_check;
++		}
++	}
++	if (next == INT64_MAX) {
++		return -1;
++	}
++	return next <= now ? 0 : (int)(next - now);
++}
++
++static bool init_extensions(struct tray *tray) {
++	xcb_connection_t *conn = tray->conn;
++	xcb_prefetch_extension_data(conn, &xcb_composite_id);
++	xcb_prefetch_extension_data(conn, &xcb_damage_id);
++	xcb_prefetch_extension_data(conn, &xcb_xfixes_id);
++	xcb_prefetch_extension_data(conn, &xcb_test_id);
++	const xcb_query_extension_reply_t *composite =
++		xcb_get_extension_data(conn, &xcb_composite_id);
++	tray->damage_ext = xcb_get_extension_data(conn, &xcb_damage_id);
++	tray->xfixes_ext = xcb_get_extension_data(conn, &xcb_xfixes_id);
++	const xcb_query_extension_reply_t *test =
++		xcb_get_extension_data(conn, &xcb_test_id);
++	if (!composite || !composite->present || !tray->damage_ext ||
++			!tray->damage_ext->present || !tray->xfixes_ext ||
++			!tray->xfixes_ext->present || !test || !test->present) {
++		sway_log(SWAY_ERROR, "The X server lacks one of the Composite, "
++			"DAMAGE, XFIXES and XTEST extensions");
++		return false;
++	}
++
++	xcb_composite_query_version_reply_t *composite_version =
++		xcb_composite_query_version_reply(conn,
++			xcb_composite_query_version(conn, 0, 4), NULL);
++	xcb_damage_query_version_reply_t *damage_version =
++		xcb_damage_query_version_reply(conn,
++			xcb_damage_query_version(conn, 1, 1), NULL);
++	xcb_xfixes_query_version_reply_t *xfixes_version =
++		xcb_xfixes_query_version_reply(conn,
++			xcb_xfixes_query_version(conn, 5, 0), NULL);
++	xcb_test_get_version_reply_t *test_version =
++		xcb_test_get_version_reply(conn, xcb_test_get_version(conn, 2, 2),
++			NULL);
++	bool ok = composite_version && (composite_version->major_version > 0 ||
++		composite_version->minor_version >= 2) && damage_version &&
++		xfixes_version && xfixes_version->major_version >= 1 && test_version;
++	free(composite_version);
++	free(damage_version);
++	free(xfixes_version);
++	free(test_version);
++	if (!ok) {
++		sway_log(SWAY_ERROR, "Unsupported Composite, DAMAGE, XFIXES or XTEST "
++			"version");
++	}
++	return ok;
++}
++
++static bool init_atoms(struct tray *tray, int screen_number) {
++	char selection[32];
++	snprintf(selection, sizeof(selection), "_NET_SYSTEM_TRAY_S%d",
++		screen_number);
++	xcb_intern_atom_cookie_t cookies[ATOM_COUNT];
++	for (int i = 0; i < ATOM_COUNT; i++) {
++		const char *name = i == ATOM_SELECTION ? selection : atom_names[i];
++		cookies[i] = xcb_intern_atom(tray->conn, 0, strlen(name), name);
++	}
++	bool ok = true;
++	for (int i = 0; i < ATOM_COUNT; i++) {
++		xcb_intern_atom_reply_t *reply =
++			xcb_intern_atom_reply(tray->conn, cookies[i], NULL);
++		if (reply) {
++			tray->atoms[i] = reply->atom;
++		} else {
++			ok = false;
++		}
++		free(reply);
++	}
++	return ok;
++}
++
++bool tray_init_x11(struct tray *tray) {
++	int screen_number = 0;
++	tray->conn = xcb_connect(NULL, &screen_number);
++	if (xcb_connection_has_error(tray->conn)) {
++		const char *display = getenv("DISPLAY");
++		sway_log(SWAY_ERROR, "Unable to connect to the X display '%s'",
++			display ? display : "");
++		xcb_disconnect(tray->conn);
++		tray->conn = NULL;
++		return false;
++	}
++	xcb_screen_iterator_t iter =
++		xcb_setup_roots_iterator(xcb_get_setup(tray->conn));
++	for (int i = 0; i < screen_number && iter.rem; i++) {
++		xcb_screen_next(&iter);
++	}
++	tray->screen = iter.data;
++	if (!tray->screen || !init_extensions(tray) ||
++			!init_atoms(tray, screen_number)) {
++		return false;
++	}
++
++	// Icons may come with an alpha channel: advertise a depth-32 visual
++	// and embed in windows of that depth.
++	tray->visual = find_argb_visual(tray->screen);
++	tray->depth = 32;
++	tray->colormap = xcb_generate_id(tray->conn);
++	if (tray->visual != XCB_NONE) {
++		xcb_create_colormap(tray->conn, XCB_COLORMAP_ALLOC_NONE,
++			tray->colormap, tray->screen->root, tray->visual);
++	} else {
++		sway_log(SWAY_INFO, "No depth-32 visual, icons lose their alpha");
++		tray->visual = tray->screen->root_visual;
++		tray->depth = tray->screen->root_depth;
++		tray->colormap = tray->screen->default_colormap;
++	}
++
++	tray->owner = xcb_generate_id(tray->conn);
++	const uint32_t values[] = { 1, XCB_EVENT_MASK_PROPERTY_CHANGE };
++	xcb_create_window(tray->conn, XCB_COPY_FROM_PARENT, tray->owner,
++		tray->screen->root, -1, -1, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_ONLY,
++		XCB_COPY_FROM_PARENT, XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK,
++		values);
++	const uint32_t orientation = 0; // horizontal
++	xcb_change_property(tray->conn, XCB_PROP_MODE_REPLACE, tray->owner,
++		tray->atoms[ATOM_ORIENTATION], XCB_ATOM_CARDINAL, 32, 1, &orientation);
++	xcb_change_property(tray->conn, XCB_PROP_MODE_REPLACE, tray->owner,
++		tray->atoms[ATOM_VISUAL], XCB_ATOM_VISUALID, 32, 1, &tray->visual);
++	xcb_xfixes_select_selection_input(tray->conn, tray->owner,
++		tray->atoms[ATOM_SELECTION],
++		XCB_XFIXES_SELECTION_EVENT_MASK_SET_SELECTION_OWNER |
++		XCB_XFIXES_SELECTION_EVENT_MASK_SELECTION_WINDOW_DESTROY |
++		XCB_XFIXES_SELECTION_EVENT_MASK_SELECTION_CLIENT_CLOSE);
++
++	// An Xwayland built with libei first tries to route XTEST input through
++	// an EIS connection; when there is none it falls back to plain XTEST,
++	// but drops the event that made it try. Spend that on a motion that goes
++	// nowhere, so that the first click is not lost.
++	xcb_test_fake_input(tray->conn, XCB_MOTION_NOTIFY, 1, XCB_CURRENT_TIME,
++		XCB_NONE, 0, 0, 0);
++
++	request_claim(tray);
++	xcb_flush(tray->conn);
++	return true;
++}
++
++void tray_finish_x11(struct tray *tray, bool orderly) {
++	if (!tray->conn) {
++		return;
++	}
++	free(tray->click);
++	tray->click = NULL;
++	if (orderly && !xcb_connection_has_error(tray->conn)) {
++		forget_all_icons(tray, true);
++		if (tray->owns_selection) {
++			xcb_set_selection_owner(tray->conn, XCB_NONE,
++				tray->atoms[ATOM_SELECTION], tray->time);
++			tray->owns_selection = false;
++		}
++		xcb_destroy_window(tray->conn, tray->owner);
++		sync_x11(tray);
++	} else {
++		while (tray->icons->length) {
++			struct tray_icon *icon = tray->icons->items[0];
++			if (icon->shown) {
++				hide_icon(icon, false);
++			}
++			list_del(tray->icons, 0);
++			free(icon);
++		}
++	}
++	xcb_disconnect(tray->conn);
++	tray->conn = NULL;
++}
+--- /dev/null
++++ b/sway-xembed-tray/meson.build
+@@ -0,0 +1,18 @@
++executable(
++	'sway-xembed-tray', [
++		'item.c',
++		'main.c',
++		'manager.c',
++	],
++	include_directories: [sway_inc],
++	dependencies: [
++		sdbus,
++		xcb,
++		xcb_composite,
++		xcb_damage,
++		xcb_xfixes,
++		xcb_xtest,
++	],
++	link_with: [lib_sway_common],
++	install: true
++)
+--- /dev/null
++++ b/sway-xembed-tray/sway-xembed-tray.1.scd
+@@ -0,0 +1,75 @@
++sway-xembed-tray(1)
++
++# NAME
++
++sway-xembed-tray - Show XEmbed tray icons of X11 programs in the bar's tray
++
++# SYNOPSIS
++
++_sway-xembed-tray_ [options...]
++
++# OPTIONS
++
++*-h, --help*
++	Show help message and quit.
++
++*-v, --version*
++	Show the version number and quit.
++
++*-d, --debug*
++	Enable debug logging.
++
++# DESCRIPTION
++
++X11 programs that minimise to the system tray dock their icons through the
++XEmbed system tray protocol. *sway-xembed-tray* is the tray manager for the
++session's Xwayland display: it owns the _\_NET\_SYSTEM\_TRAY\_S0_ selection,
++embeds every icon that docks, and publishes each shown icon as a
++StatusNotifierItem on the session bus, registered with the
++_org.kde.StatusNotifierWatcher_ that *swaybar*(1) provides. The icons then
++show in the bar's tray next to its other items.
++
++Icons are kept at 22×22 pixels and are published as a 22×22 ARGB32 pixmap,
++updated when the program redraws. An icon is shown while its XEMBED_MAPPED
++flag is set, or when it has no _\_XEMBED\_INFO_ property. Activating an item
++clicks the icon with button 1, its secondary activation with button 2, its
++context menu with button 3, and scrolling with buttons 4 to 7. When the
++pointer reaches the icon within a second, which happens when the item is
++clicked in the bar, the click is delivered as real input; otherwise it is
++sent as a synthetic event.
++
++The windows *sway-xembed-tray* creates are never drawn, never take the
++keyboard focus, and stay outside the screen except while a click is
++delivered.
++
++If another tray manager owns the selection when *sway-xembed-tray* starts, it
++waits until the selection has no owner and never takes it away. When another
++program takes the tray selection, the icons are given back to their programs
++and their items go away; once the selection has no owner,
++*sway-xembed-tray* takes it again, and the programs dock their icons anew.
++On termination, or when the session bus goes away, it gives the icons back
++and releases the selection. If it is killed, the X server gives the icons back
++to the root window unmapped in the same way.
++
++# ENVIRONMENT
++
++*DISPLAY*
++	The X display to manage. *sway-xembed-tray* exits with an error if it
++	cannot connect to it.
++
++*DBUS\_SESSION\_BUS\_ADDRESS*
++	The session bus the items are published on.
++
++# NOTES
++
++sway starts *sway-xembed-tray* from _PATH_ when Xwayland is ready and at least
++one bar shows a tray, and stops it when sway exits or a configuration reload
++leaves no bar with a tray. One helper serves every bar. sway starts a new one
++whenever Xwayland starts again; a helper that exits by itself is started again
++by the next reload or Xwayland start that calls for a tray.
++With *xwayland enable*, its connection keeps Xwayland running once Xwayland
++has started.
++
++# SEE ALSO
++
++*sway*(1) *swaybar*(1) *sway-bar*(5)
+--- a/sway/commands/reload.c
++++ b/sway/commands/reload.c
+@@ -5,6 +5,7 @@
+ #include "sway/server.h"
+ #include "sway/tree/arrange.h"
+ #include "sway/tree/view.h"
++#include "sway/xembed_tray.h"
+ #include "list.h"
+ #include "log.h"
+ 
+@@ -34,6 +35,7 @@ static void do_reload(void *data) {
+ 	ipc_event_workspace(NULL, NULL, "reload");
+ 
+ 	load_swaybars();
++	xembed_tray_update();
+ 
+ 	for (int i = 0; i < config->bars->length; ++i) {
+ 		struct bar_config *bar = config->bars->items[i];
+--- /dev/null
++++ b/sway/desktop/xembed_tray.c
+@@ -0,0 +1,123 @@
++#define _DEFAULT_SOURCE // for syscall
++#include <errno.h>
++#include <signal.h>
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/syscall.h>
++#include <sys/types.h>
++#include <unistd.h>
++#include <wayland-server-core.h>
++#include <wlr/xwayland.h>
++#include <wlr/xwayland/server.h>
++#include "sway/config.h"
++#include "sway/server.h"
++#include "sway/xembed_tray.h"
++#include "list.h"
++#include "log.h"
++
++// sway-xembed-tray owns the XEmbed system tray selection on the Xwayland
++// display and republishes the docked icons as StatusNotifierItems, so they
++// show in the bars' trays.
++static struct {
++	pid_t pid;
++	int pidfd;
++	struct wl_event_source *source;
++} helper = { .pid = 0, .pidfd = -1, .source = NULL };
++
++static bool xwayland_ready(void) {
++	struct wlr_xwayland *xwayland = server.xwayland.wlr_xwayland;
++	return xwayland && xwayland->server && xwayland->server->ready;
++}
++
++static int cmp_str(const void *item, const void *cmp_to) {
++	return strcmp(item, cmp_to);
++}
++
++static bool any_bar_shows_tray(void) {
++	for (int i = 0; config->bars && i < config->bars->length; ++i) {
++		struct bar_config *bar = config->bars->items[i];
++		if (!bar->tray_outputs ||
++				list_seq_find(bar->tray_outputs, cmp_str, "none") == -1) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void forget_helper(void) {
++	if (helper.source) {
++		wl_event_source_remove(helper.source);
++		helper.source = NULL;
++	}
++	if (helper.pidfd >= 0) {
++		close(helper.pidfd);
++		helper.pidfd = -1;
++	}
++	helper.pid = 0;
++}
++
++static int handle_helper_exit(int fd, uint32_t mask, void *data) {
++	sway_log(SWAY_DEBUG, "sway-xembed-tray (pid %d) exited", helper.pid);
++	forget_helper();
++	return 0;
++}
++
++static void start_helper(void) {
++	pid_t pid = fork();
++	if (pid < 0) {
++		sway_log_errno(SWAY_ERROR, "Failed to fork for sway-xembed-tray");
++		return;
++	} else if (pid == 0) {
++		char *const cmd[] = { "sway-xembed-tray", NULL };
++		execvp(cmd[0], cmd);
++		_exit(EXIT_FAILURE);
++	}
++	helper.pid = pid;
++
++	// Children are not reaped (SIGCHLD is ignored): a pidfd tells when the
++	// helper is gone and makes sure a signal never reaches a reused pid.
++#ifdef SYS_pidfd_open
++	helper.pidfd = syscall(SYS_pidfd_open, pid, 0);
++#endif
++	if (helper.pidfd >= 0) {
++		helper.source = wl_event_loop_add_fd(server.wl_event_loop,
++			helper.pidfd, WL_EVENT_READABLE, handle_helper_exit, NULL);
++	} else if (errno == ESRCH) {
++		sway_log(SWAY_ERROR, "sway-xembed-tray exited at once");
++		helper.pid = 0;
++		return;
++	}
++	sway_log(SWAY_DEBUG, "Spawned sway-xembed-tray (pid %d)", pid);
++}
++
++void xembed_tray_stop(void) {
++	if (helper.pid <= 0) {
++		return;
++	}
++	sway_log(SWAY_DEBUG, "Stopping sway-xembed-tray (pid %d)", helper.pid);
++	int ret = -1;
++#ifdef SYS_pidfd_send_signal
++	if (helper.pidfd >= 0) {
++		ret = syscall(SYS_pidfd_send_signal, helper.pidfd, SIGTERM, NULL, 0);
++	}
++#endif
++	if (ret != 0 && helper.pidfd < 0) {
++		kill(helper.pid, SIGTERM);
++	}
++	forget_helper();
++}
++
++void xembed_tray_update(void) {
++	bool wanted = xwayland_ready() && any_bar_shows_tray();
++	if (wanted && helper.pid <= 0) {
++		start_helper();
++	} else if (!wanted && helper.pid > 0) {
++		xembed_tray_stop();
++	}
++}
++
++void xembed_tray_handle_xwayland_ready(void) {
++	xembed_tray_stop();
++	xembed_tray_update();
++}
+--- a/sway/desktop/xwayland.c
++++ b/sway/desktop/xwayland.c
+@@ -20,6 +20,7 @@
+ #include "sway/server.h"
+ #include "sway/tree/view.h"
+ #include "sway/tree/workspace.h"
++#include "sway/xembed_tray.h"
+ 
+ static const char *atom_map[ATOM_LAST] = {
+ 	[NET_WM_WINDOW_TYPE_NORMAL] = "_NET_WM_WINDOW_TYPE_NORMAL",
+@@ -939,6 +940,8 @@ void handle_xwayland_ready(struct wl_listener *listener, void *data) {
+ 		wl_container_of(listener, server, xwayland_ready);
+ 	struct sway_xwayland *xwayland = &server->xwayland;
+ 
++	xembed_tray_handle_xwayland_ready();
++
+ 	xcb_connection_t *xcb_conn = xcb_connect(NULL, NULL);
+ 	int err = xcb_connection_has_error(xcb_conn);
+ 	if (err) {
+--- a/sway/main.c
++++ b/sway/main.c
+@@ -22,6 +22,7 @@
+ #include "sway/desktop/transaction.h"
+ #include "sway/tree/root.h"
+ #include "sway/ipc-server.h"
++#include "sway/xembed_tray.h"
+ #include "ipc-client.h"
+ #include "log.h"
+ #include "stringop.h"
+@@ -393,6 +394,7 @@ int main(int argc, char **argv) {
+ 	config->active = true;
+ 	force_modeset();
+ 	load_swaybars();
++	xembed_tray_update();
+ 	run_deferred_commands();
+ 	run_deferred_bindings();
+ 	transaction_commit_dirty();
+@@ -406,6 +408,7 @@ int main(int argc, char **argv) {
+ shutdown:
+ 	sway_log(SWAY_INFO, "Shutting down sway");
+ 
++	xembed_tray_stop();
+ #if HAVE_A11Y
+ 	a11y_finish();
+ #endif
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -256,6 +256,10 @@ if wlroots_features['xwayland']
+ 	sway_sources += 'desktop/xwayland.c'
+ endif
+ 
++if have_xembed_tray
++	sway_sources += 'desktop/xembed_tray.c'
++endif
++
+ if have_a11y
+ 	sway_sources += 'a11y.c'
+ 	sway_deps += sdbus
+--- a/sway/sway-bar.5.scd
++++ b/sway/sway-bar.5.scd
+@@ -182,6 +182,10 @@ ContextMenu|Activate|SecondaryActivate|ScrollDown|ScrollLeft|ScrollRight|ScrollU
+ 	given at any point to reset it to display on all outputs. _primary_ and
+ 	_nonprimary_ are accepted as for *output*.
+ 
++	X11 programs that dock classic XEmbed tray icons show them in the trays as
++	well, through *sway-xembed-tray*(1). sway runs it while Xwayland is up and
++	at least one bar's tray is not set to _none_.
++
+ *icon_theme* <name>
+ 	Sets the icon theme that sway will look for item icons in. This option has
+ 	no default value, because sway will always default to the fallback theme,
+--- a/swaybar/tray/item.c
++++ b/swaybar/tray/item.c
+@@ -367,8 +367,8 @@ static void handle_click(struct swaybar_sni *sni, struct swaybar_output *output,
+ 		method = "ContextMenu";
+ 	}
+ 
+-	if (strcmp(method, "ContextMenu") == 0) {
+-		if (sni->menu && !sni->tray->menu) {
++	if (strcmp(method, "ContextMenu") == 0 && sni->menu) {
++		if (!sni->tray->menu) {
+ 			swaybar_dbusmenu_open(sni, output, seat, serial, x, y);
+ 		}
+ 	} else if (strncmp(method, "Scroll", strlen("Scroll")) == 0) {
+@@ -409,8 +409,9 @@ static enum hotspot_event_handling icon_hotspot_callback(
+ 		struct swaybar_config *config = tray->bar->config;
+ 		int global_x = output->output_x + config->gaps.left + x;
+ 		bool top_bar = config->position & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP;
+-		int global_y = output->output_y + (top_bar ? config->gaps.top + y:
+-				(int) output->output_height - config->gaps.bottom - y);
++		int global_y = output->output_y + (top_bar ? config->gaps.top + y :
++				(int)output->output_height - config->gaps.bottom -
++				(int)output->height + y);
+ 
+ 		sway_log(SWAY_DEBUG, "Guessing click position at (%d, %d)", global_x, global_y);
+ 		// TODO get delta from event
+--- a/swaybar/tray/watcher.c
++++ b/swaybar/tray/watcher.c
+@@ -18,6 +18,13 @@ static int cmp_id(const void *item, const void *cmp_to) {
+ 	return strcmp(item, cmp_to);
+ }
+ 
++// Whether the item with this id lives under the bus name service: the id is
++// either the name itself or the name followed by an object path.
++static bool id_has_service(const char *id, const char *service) {
++	size_t len = strcspn(id, "/");
++	return len == strlen(service) && strncmp(id, service, len) == 0;
++}
++
+ static int handle_lost_service(sd_bus_message *msg,
+ 		void *data, sd_bus_error *error) {
+ 	char *service, *old_owner, *new_owner;
+@@ -32,7 +39,7 @@ static int handle_lost_service(sd_bus_message *msg,
+ 		for (int idx = 0; idx < watcher->items->length; ++idx) {
+ 			char *id = watcher->items->items[idx];
+ 			bool cmp_res = using_standard_protocol(watcher) ?
+-				cmp_id(id, service) == 0 : has_prefix(id, service);
++				cmp_id(id, service) == 0 : id_has_service(id, service);
+ 			if (cmp_res) {
+ 				sway_log(SWAY_DEBUG, "Unregistering Status Notifier Item '%s'", id);
+ 				list_del(watcher->items, idx--);
