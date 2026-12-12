@@ -1,0 +1,194 @@
+#!/bin/sh
+# 43-ipc-socket-discovery: sway --get-socketpath, sway <command>, swaymsg and
+# i3's own clients find the sway that serves WAYLAND_DISPLAY or DISPLAY
+# without SWAYSOCK. Two headless sways run side by side, the first one with
+# Xwayland.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+unset SWAYSOCK I3SOCK WAYLAND_DISPLAY DISPLAY
+
+PIDS=""
+discovery_cleanup() {
+	for pid in $PIDS; do
+		kill "$pid" 2>/dev/null || true
+		wait "$pid" 2>/dev/null || true
+	done
+	cleanup
+}
+trap discovery_cleanup EXIT
+
+# start NAME XWAYLAND: start a headless sway and read the WAYLAND_DISPLAY,
+# SWAYSOCK and DISPLAY it hands to its children into NAME_display,
+# NAME_sock and NAME_x.
+start() {
+	cat > "$WORK/$1.config" <<EOF2
+xwayland $2
+exec printf '%s\n' "\$WAYLAND_DISPLAY" "\$SWAYSOCK" "\$DISPLAY" > $WORK/$1.env.tmp && mv $WORK/$1.env.tmp $WORK/$1.env
+EOF2
+	env -u SWAYSOCK -u WAYLAND_DISPLAY -u DISPLAY \
+		sway -c "$WORK/$1.config" > "$WORK/$1.log" 2>&1 &
+	eval "$1_pid=$!"
+	PIDS="$PIDS $!"
+	i=0
+	until [ -s "$WORK/$1.env" ]; do
+		i=$((i + 1))
+		if [ "$i" -gt 100 ]; then
+			cat "$WORK/$1.log"
+			fail "sway $1 did not start"
+		fi
+		sleep 0.1
+	done
+	eval "$1_display=\$(sed -n 1p "$WORK/$1.env")"
+	eval "$1_sock=\$(sed -n 2p "$WORK/$1.env")"
+	eval "$1_x=\$(sed -n 3p "$WORK/$1.env")"
+}
+
+# expect DESCRIPTION EXPECTED COMMAND...: COMMAND prints EXPECTED and exits 0.
+expect() {
+	description=$1 expected=$2
+	shift 2
+	out=$("$@" 2> "$WORK/stderr") || fail "$description: exit $? ($(cat "$WORK/stderr"))"
+	[ "$out" = "$expected" ] || fail "$description: got '$out', expected '$expected'"
+	echo "ok: $description"
+}
+
+# expect_none DESCRIPTION COMMAND...: COMMAND exits 1 and prints nothing.
+expect_none() {
+	description=$1
+	shift
+	rc=0
+	out=$("$@" 2> /dev/null) || rc=$?
+	[ "$rc" = 1 ] && [ -z "$out" ] || fail "$description: exit $rc, output '$out'"
+	echo "ok: $description"
+}
+
+# ipc_pid SOCKET: the pid in the default socket name sway-ipc.UID.PID.sock.
+ipc_pid() {
+	basename "$1" .sock | cut -d. -f3
+}
+
+start a force
+start b disable
+[ "$a_display" != "$b_display" ] || fail "both instances report display $a_display"
+[ -n "$a_x" ] || fail "sway a reports no DISPLAY"
+
+# The display's sway, with no SWAYSOCK at all and with a stale one.
+expect "get-socketpath from WAYLAND_DISPLAY=$a_display" "$a_sock" \
+	env WAYLAND_DISPLAY="$a_display" sway --get-socketpath
+expect "get-socketpath from WAYLAND_DISPLAY=$b_display" "$b_sock" \
+	env WAYLAND_DISPLAY="$b_display" sway --get-socketpath
+expect "get-socketpath from an absolute WAYLAND_DISPLAY without XDG_RUNTIME_DIR" "$b_sock" \
+	env -u XDG_RUNTIME_DIR WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/$b_display" sway --get-socketpath
+expect "get-socketpath ignores a stale SWAYSOCK" "$a_sock" \
+	env SWAYSOCK="$XDG_RUNTIME_DIR/sway-ipc.0.1.sock" WAYLAND_DISPLAY="$a_display" \
+	sway --get-socketpath
+expect "get-socketpath prefers the display's sway over a live SWAYSOCK" "$b_sock" \
+	env SWAYSOCK="$a_sock" WAYLAND_DISPLAY="$b_display" sway --get-socketpath
+expect "get-socketpath falls back to a live SWAYSOCK" "$a_sock" \
+	env SWAYSOCK="$a_sock" sway --get-socketpath
+expect_none "get-socketpath with nothing to go by" env sway --get-socketpath
+expect_none "get-socketpath with only a stale SWAYSOCK" \
+	env SWAYSOCK="$XDG_RUNTIME_DIR/sway-ipc.0.1.sock" sway --get-socketpath
+
+# sway <command> and swaymsg: mark each instance and read the mark back over
+# its own socket.
+env WAYLAND_DISPLAY="$b_display" sway workspace marked-b > /dev/null ||
+	fail "sway <command> from WAYLAND_DISPLAY"
+swaymsg -s "$b_sock" -t get_workspaces | grep -Eq '"name": ?"marked-b"' ||
+	fail "sway <command> did not reach sway b"
+echo "ok: sway <command> from WAYLAND_DISPLAY reaches its sway"
+env WAYLAND_DISPLAY="$a_display" swaymsg workspace marked-a > /dev/null ||
+	fail "swaymsg from WAYLAND_DISPLAY"
+swaymsg -s "$a_sock" -t get_workspaces | grep -Eq '"name": ?"marked-a"' ||
+	fail "swaymsg did not reach sway a"
+echo "ok: swaymsg from WAYLAND_DISPLAY reaches its sway"
+env SWAYSOCK="$a_sock" WAYLAND_DISPLAY="$b_display" swaymsg workspace marked-a2 > /dev/null
+swaymsg -s "$a_sock" -t get_workspaces | grep -Eq '"name": ?"marked-a2"' ||
+	fail "swaymsg with a live SWAYSOCK did not reach it"
+echo "ok: swaymsg prefers a live SWAYSOCK"
+rc=0
+env swaymsg -q -t get_version > /dev/null 2>&1 || rc=$?
+[ "$rc" = 1 ] || fail "swaymsg with nothing to go by: exit $rc"
+echo "ok: swaymsg with nothing to go by exits 1"
+
+# Xwayland advertises the socket, so DISPLAY alone is enough, also for i3's
+# own clients.
+i=0
+until xprop -display "$a_x" -root I3_SOCKET_PATH 2> /dev/null | grep -qF "\"$a_sock\""; do
+	i=$((i + 1))
+	if [ "$i" -gt 100 ]; then
+		xprop -display "$a_x" -root I3_SOCKET_PATH || true
+		fail "I3_SOCKET_PATH not advertised on $a_x"
+	fi
+	sleep 0.1
+done
+xprop -display "$a_x" -root -notype I3_SOCKET_PATH
+xprop -display "$a_x" -root I3_SOCKET_PATH | grep -q '(UTF8_STRING)' ||
+	fail "I3_SOCKET_PATH is not a UTF8_STRING"
+echo "ok: Xwayland root window carries I3_SOCKET_PATH"
+expect "get-socketpath from DISPLAY=$a_x" "$a_sock" \
+	env DISPLAY="$a_x" sway --get-socketpath
+expect "get-socketpath prefers WAYLAND_DISPLAY over DISPLAY" "$b_sock" \
+	env DISPLAY="$a_x" WAYLAND_DISPLAY="$b_display" sway --get-socketpath
+expect "i3 --get-socketpath from DISPLAY=$a_x" "$a_sock" \
+	env DISPLAY="$a_x" i3 --get-socketpath
+env DISPLAY="$a_x" i3-msg -t get_version | grep -Eq '"variant": ?"sway"' ||
+	fail "i3-msg from DISPLAY did not reach sway"
+echo "ok: i3-msg from DISPLAY reaches sway"
+env DISPLAY="$a_x" swaymsg workspace marked-x > /dev/null ||
+	fail "swaymsg from DISPLAY"
+swaymsg -s "$a_sock" -t get_workspaces | grep -Eq '"name": ?"marked-x"' ||
+	fail "swaymsg from DISPLAY did not reach sway a"
+echo "ok: swaymsg from DISPLAY reaches its sway"
+
+# sway beats i3: with SWAYSOCK dead and I3SOCK unset, an i3 found on PATH
+# loses against the display's sway.
+mkdir "$WORK/bin"
+printf '#!/bin/sh\necho %s\n' "$b_sock" > "$WORK/bin/i3"
+chmod +x "$WORK/bin/i3"
+env PATH="$WORK/bin:$PATH" SWAYSOCK=/nonexistent WAYLAND_DISPLAY="$a_display" \
+	swaymsg workspace marked-a3 > /dev/null
+swaymsg -s "$a_sock" -t get_workspaces | grep -Eq '"name": ?"marked-a3"' ||
+	fail "swaymsg chose i3 --get-socketpath over the display's sway"
+echo "ok: swaymsg prefers the display's sway over i3 --get-socketpath"
+
+# A hidden record next to the display socket, removed on a clean exit. Scripts
+# find displays and IPC sockets with these globs, so the record must not
+# match them.
+for entry in "$XDG_RUNTIME_DIR"/wayland-* "$XDG_RUNTIME_DIR"/sway-ipc.*.sock; do
+	case "$entry" in
+		*.lock) ;;
+		*) [ -S "$entry" ] || fail "$entry matches a display or IPC socket glob" ;;
+	esac
+done
+echo "ok: display and IPC socket globs match only sockets"
+[ -f "$XDG_RUNTIME_DIR/.$b_display.swaysock" ] ||
+	fail "no record .$b_display.swaysock"
+[ "$(cat "$XDG_RUNTIME_DIR/.$b_display.swaysock")" = "$b_sock" ] ||
+	fail "record does not hold $b_sock"
+swaymsg -s "$b_sock" exit > /dev/null 2>&1 || true
+wait "$b_pid" || true
+for entry in "$b_display" "$b_display.lock" ".$b_display.swaysock" "$(basename "$b_sock")"; do
+	[ ! -e "$XDG_RUNTIME_DIR/$entry" ] || fail "$entry left behind after a clean exit"
+done
+echo "ok: a clean exit removes the record"
+expect_none "nothing found on the display of an instance that exited" \
+	env WAYLAND_DISPLAY="$b_display" sway --get-socketpath
+
+# A crashed instance leaves its sockets and record behind; none of them is
+# returned, and a new sway on the same display name is found instead.
+kill -9 "$a_pid"
+wait "$a_pid" 2> /dev/null || true
+[ -e "$XDG_RUNTIME_DIR/.$a_display.swaysock" ] || fail "crash removed the record"
+expect_none "nothing found on the display of a crashed instance" \
+	env WAYLAND_DISPLAY="$a_display" sway --get-socketpath
+rm -f "$WORK/c.env"
+start c disable
+[ "$c_display" = "$a_display" ] ||
+	echo "note: sway c took $c_display, not $a_display"
+expect "get-socketpath finds the successor on $c_display" "$c_sock" \
+	env WAYLAND_DISPLAY="$c_display" sway --get-socketpath
+[ "$(ipc_pid "$c_sock")" = "$c_pid" ] || fail "successor socket $c_sock is not sway c's"
+echo "PASS"
