@@ -1,0 +1,196 @@
+#!/bin/sh
+# jq programs sit in single quotes; lists of sizes are split on purpose.
+# shellcheck disable=SC2016,SC2046,SC2086
+#
+# 38-resize-share-like-i3: resize grow|shrink|set width|height share the
+# space with every sibling of the resized column or row in equal whole-pixel
+# parts, act on the nearest ancestor that has siblings along the axis, move
+# the latent layout of a fullscreen window, and refuse a resize that would
+# leave a container with less than 1 px of window without moving anything,
+# as in i3 4.25.1.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+
+cat > "$WORK/config" <<-EOF
+xwayland disable
+default_border normal
+focus_follows_mouse no
+mouse_warping none
+output HEADLESS-1 mode --custom 1280x800 position 0 0
+EOF
+export WLR_HEADLESS_OUTPUTS=1
+start_sway "$WORK/config"
+for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+	case "$socket" in *.lock) continue ;; esac
+	export WAYLAND_DISPLAY="${socket##*/}"
+done
+
+JQ_DEFS='
+def ws: first(.. | objects | select(.type? == "workspace" and .name == $ws));
+def L: {"splith": "H", "splitv": "V", "tabbed": "T", "stacked": "S"}[.layout];
+def rep: if .app_id then .app_id
+	else L + "[" + ([.nodes[] | rep] | join(" ")) + "]" end;
+'
+
+cmd() {
+	swaymsg "$1" > /dev/null || fail "command failed: $1"
+}
+
+# query JQ: run a jq filter (with JQ_DEFS) on the current tree
+query() {
+	swaymsg -t get_tree -r | jq -r --arg ws "$WS" "$JQ_DEFS $1"
+}
+
+# wait_for JQ WANT: poll the tree until JQ prints WANT
+wait_for() {
+	i=0
+	until [ "$(query "$1")" = "$2" ]; do
+		i=$((i + 1))
+		[ "$i" -le 50 ] || fail "expected '$2' from '$1', got '$(query "$1")'"
+		sleep 0.1
+	done
+}
+
+# open NAME...: open foot windows whose app_id is NAME
+open() {
+	for name in "$@"; do
+		foot --app-id "$name" sh -c 'exec sleep 600' > /dev/null 2>&1 &
+		wait_for "first(.. | objects | select(.app_id? == \"$name\")) | .focused" true
+	done
+}
+
+layout() { query 'ws | "\(L)[" + ([.nodes[] | rep] | join(" ")) + "]"'; }
+widths() { query '[ws | .nodes[] | .rect.width] | join(" ")'; }
+heights() { query '[ws | .nodes[] | .rect.height + .deco_rect.height] | join(" ")'; }
+geometry() { query '[ws | .. | objects | select(.rect?) | .rect] | tostring'; }
+
+# expect_layout WANT: the workspace has the layout WANT
+expect_layout() {
+	wait_for 'ws | "\(L)[" + ([.nodes[] | rep] | join(" ")) + "]"' "$1"
+}
+
+# check NAME BEFORE AFTER DELTAS: every size moved by its delta, within 1 px
+check() {
+	echo "$1: $2 -> $3"
+	ok=$(jq -n --arg b "$2" --arg a "$3" --arg d "$4" '
+		[$b, $a, $d] | map(split(" ") | map(tonumber)) as [$b, $a, $d]
+		| [range($b | length)] | all(($a[.] - $b[.] - $d[.]) | (if . < 0 then -. else . end) <= 1)')
+	[ "$ok" = true ] || fail "$1: expected deltas $4"
+}
+
+# applied COMMAND: the command replies success
+applied() {
+	reply=$(swaymsg -r "$1" || true)
+	[ "$(echo "$reply" | jq -r '.[0].success')" = true ] ||
+		fail "'$1' did not reply success: $reply"
+}
+
+# refused COMMAND: the command replies a failure (not a parse error) and
+# the layout does not move
+refused() {
+	before=$(geometry)
+	reply=$(swaymsg -r "$1" || true)
+	[ "$(echo "$reply" | jq -r '.[0].success')" = false ] ||
+		fail "'$1' was not refused: $reply"
+	[ "$(echo "$reply" | jq -r '.[0].parse_error // false | tostring')" = false ] ||
+		fail "'$1' was refused as a parse error: $reply"
+	sleep 0.3
+	[ "$(geometry)" = "$before" ] || fail "'$1' was refused but moved the layout"
+	echo "'$1': refused, layout unchanged"
+}
+
+# Three columns: the first one grows and both others pay the same share.
+WS=1
+cmd "workspace $WS"
+open a b c
+expect_layout "H[a b c]"
+cmd '[app_id="^a$"] focus'
+before=$(widths)
+applied "resize grow width 120 px"
+check "grow a by 120 px" "$before" "$(widths)" "120 -60 -60"
+
+before=$(widths)
+cmd '[app_id="^c$"] focus'
+applied "resize shrink width 10 ppt"
+check "shrink c by 10 ppt" "$before" "$(widths)" "64 64 -128"
+
+before=$(widths)
+cmd '[app_id="^b$"] focus'
+applied "resize set width 600 px"
+set -- $before
+check "set b to 600 px" "$before" "$(widths)" \
+	"$(((600 - $2) / -2)) $((600 - $2)) $(((600 - $2) / -2))"
+
+# Crossing the 1 px floor of a sibling is refused as a whole, in px and ppt.
+set -- $(widths)
+refused "resize grow width $(($1 + $3)) px"
+refused "resize set width 100 ppt"
+cmd '[app_id="^a$"] focus'
+set -- $(widths)
+refused "resize shrink width $1 px"
+
+# Three rows: the height is shared the same way, title bars included.
+WS=2
+cmd "workspace $WS"
+cmd "layout splitv"
+open d e f
+expect_layout "V[d e f]"
+before=$(heights)
+applied "resize grow height 80 px"
+check "grow f by 80 px" "$before" "$(heights)" "-40 -40 80"
+set -- $(heights)
+refused "resize grow height $(($1 + $2)) px"
+
+# Four columns of 320 px: shares are exact whole pixels, and the pixel left
+# over by a grow of 151 px comes from the widest of the other columns.
+WS=3
+cmd "workspace $WS"
+open g h i j
+expect_layout "H[g h i j]"
+[ "$(widths)" = "320 320 320 320" ] || fail "unexpected widths $(widths)"
+cmd '[app_id="^g$"] focus'
+applied "resize grow width 30 px"
+cmd '[app_id="^h$"] focus'
+applied "resize grow width 12 px"
+cmd '[app_id="^i$"] focus'
+applied "resize grow width 3 px"
+[ "$(widths)" = "345 321 309 305" ] ||
+	fail "equal shares of 30, 12 and 3 px: got $(widths), expected 345 321 309 305"
+cmd '[app_id="^g$"] focus'
+applied "resize grow width 151 px"
+[ "$(widths)" = "496 270 259 255" ] ||
+	fail "grow g by 151 px: got $(widths), expected 496 270 259 255"
+echo "grow g by 151 px: 345 321 309 305 -> $(widths)"
+
+# A window inside a split column resizes the column, and says so.
+WS=4
+cmd "workspace $WS"
+open k l
+cmd "splitv"
+open m
+cmd "focus parent"
+open n
+expect_layout "H[k V[l m] n]"
+cmd '[app_id="^m$"] focus'
+before=$(widths)
+applied "resize grow width 10 ppt"
+check "grow V[l m] from m by 10 ppt" "$before" "$(widths)" "-64 128 -64"
+
+# A fullscreen window resizes the tiled layout it returns to.
+WS=5
+cmd "workspace $WS"
+open o p q
+expect_layout "H[o p q]"
+before=$(widths)
+cmd '[app_id="^p$"] focus'
+cmd "fullscreen enable"
+wait_for 'first(.. | objects | select(.app_id? == "p")) | .rect.width' 1280
+applied "resize grow width 120 px"
+cmd "fullscreen disable"
+wait_for 'first(.. | objects | select(.app_id? == "p")) | .fullscreen_mode' 0
+sleep 0.3
+check "grow fullscreen p by 120 px" "$before" "$(widths)" "-60 120 -60"
+
+echo "PASS: resize-share-like-i3"
