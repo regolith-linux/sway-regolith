@@ -159,35 +159,15 @@ class Sway:
                                     background_pixel=self.screen.white_pixel)
         w.set_wm_class(name, name)
         w.set_wm_name(name)
-        self.map_window(w, desktop)
-        if not self.appears(w) and w.get_attributes().map_state == X.IsViewable:
-            # Xwayland's first buffer commit (Wayland socket) and the
-            # window's WL_SURFACE_SERIAL message (X11 socket) are not
-            # ordered. wlroots 0.19 maps a window associated after its commit
-            # only on its next commit, which a window that draws once never
-            # makes: X has mapped it, sway never does. Map it again; every
-            # check still runs on that window.
-            print('NOTE sway lost the first map of', name, '- mapping it again',
-                  flush=True)
-            w.unmap()
-            self.d.sync()
-            until(lambda: w.get_attributes().map_state, X.IsUnmapped)
-            self.map_window(w, desktop)
-            self.appears(w)
-        if self.ws_of(w) is None:
-            failures.append('window ' + name)
-            print('FAIL window did not appear:', name, flush=True)
-        return w
-
-    def map_window(self, w, desktop):
         if desktop is not None:
             w.change_property(self.atom('_NET_WM_DESKTOP'), self.atom('CARDINAL'), 32,
                               [desktop])
         w.map()
         self.d.flush()
-
-    def appears(self, w):
-        return until(lambda: self.ws_of(w) is not None, True, 10) is True
+        if until(lambda: self.ws_of(w) is not None, True, 10) is not True:
+            failures.append('window ' + name)
+            print('FAIL window did not appear:', name, flush=True)
+        return w
 
     def send_wm_desktop(self, win, value):
         ev = event.ClientMessage(window=win, client_type=self.atom('_NET_WM_DESKTOP'),
