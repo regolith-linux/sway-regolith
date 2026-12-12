@@ -47,3 +47,4 @@
 44-scratchpad-like-i3.patch
 54-escape-parent-titles.patch
 26-xwayland-ewmh-desktops.patch
+29-xwayland-map-on-late-association.patch
