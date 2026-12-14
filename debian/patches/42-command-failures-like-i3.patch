@@ -781,7 +781,7 @@ Last-Update: 2026-12-07
  
 --- a/sway/commands/resize.c
 +++ b/sway/commands/resize.c
-@@ -229,7 +229,7 @@ static struct cmd_results *resize_adjust_floating(uint32_t axis,
+@@ -307,7 +307,7 @@ static struct cmd_results *resize_adjust_floating(uint32_t axis,
  		grow_x = -grow_width;
  	}
  	if (grow_width == 0 && grow_height == 0) {
@@ -790,7 +790,7 @@ Last-Update: 2026-12-07
  	}
  	con->pending.x += grow_x;
  	con->pending.y += grow_y;
-@@ -290,7 +290,7 @@ static struct cmd_results *resize_adjust_tiled(uint32_t axis,
+@@ -368,7 +368,7 @@ static struct cmd_results *resize_adjust_tiled(uint32_t axis,
  	container_resize_tiled(current, axis, amount->amount);
  	if (current->width_fraction == old_width &&
  			current->height_fraction == old_height) {
@@ -799,7 +799,7 @@ Last-Update: 2026-12-07
  	}
  	return cmd_results_new(CMD_SUCCESS, NULL);
  }
-@@ -417,6 +417,17 @@ static struct cmd_results *resize_set_floating(struct sway_container *con,
+@@ -583,6 +583,17 @@ static struct cmd_results *resize_set_floating(struct sway_container *con,
  	return cmd_results_new(CMD_SUCCESS, NULL);
  }
  
@@ -817,17 +817,17 @@ Last-Update: 2026-12-07
  /**
   * resize set <args>
   *
-@@ -464,6 +475,9 @@ static struct cmd_results *cmd_resize_set(int argc, char **argv) {
+@@ -630,6 +641,9 @@ static struct cmd_results *cmd_resize_set(int argc, char **argv) {
  
  	// If 0, don't resize that dimension
  	struct sway_container *con = config->handler_context.container;
 +	if ((error = check_resize_target(con))) {
 +		return error;
 +	}
+ 	bool width_given = width.amount > 0;
+ 	bool height_given = height.amount > 0;
  	if (width.amount <= 0) {
- 		width.amount = con->pending.width;
- 	}
-@@ -535,6 +549,10 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
+@@ -704,6 +718,10 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
  	second_amount.amount *= multiplier;
  
  	struct sway_container *con = config->handler_context.container;
@@ -838,16 +838,16 @@ Last-Update: 2026-12-07
  	if (container_is_floating(con)) {
  		// Floating containers can only resize in px. Choose an amount which
  		// uses px, with fallback to an amount that specified no unit.
-@@ -547,7 +565,7 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
+@@ -716,7 +734,7 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
  		} else if (second_amount.unit == MOVEMENT_UNIT_DEFAULT) {
- 			return resize_adjust_floating(axis, &second_amount);
+ 			return resize_adjust_floating(axis, &second_amount, multiplier);
  		} else {
 -			return cmd_results_new(CMD_INVALID,
 +			return cmd_results_new(CMD_FAILURE,
  					"Floating containers cannot use ppt measurements");
  		}
  	}
-@@ -567,15 +585,6 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
+@@ -736,15 +754,6 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
  }
  
  struct cmd_results *cmd_resize(int argc, char **argv) {
