@@ -47,17 +47,17 @@ Last-Update: 2026-12-14
 ---
 --- a/include/sway/xwayland.h
 +++ b/include/sway/xwayland.h
-@@ -16,6 +16,7 @@ enum atom_name {
- 	NET_WM_WINDOW_TYPE_TOOLTIP,
- 	NET_WM_WINDOW_TYPE_NOTIFICATION,
- 	NET_WM_STATE_MODAL,
+@@ -23,6 +23,7 @@ enum atom_name {
+ 	NET_WM_STATE,
+ 	NET_WM_STATE_STICKY,
+ 	WM_CLIENT_LEADER,
 +	NET_WM_USER_TIME,
  	ATOM_LAST,
  };
  
-@@ -34,4 +35,10 @@ void handle_xwayland_ready(struct wl_listener *listener, void *data);
-  */
- void xwayland_withdraw_ipc_socket(struct sway_xwayland *xwayland);
+@@ -49,4 +50,10 @@ void xwayland_withdraw_ipc_socket(struct sway_xwayland *xwayland);
+ bool handle_xwayland_event(struct wlr_xwayland *wlr_xwayland,
+ 	xcb_generic_event_t *event);
  
 +/**
 + * Whether the X11 window has _NET_WM_USER_TIME set to 0, meaning that it
@@ -68,17 +68,17 @@ Last-Update: 2026-12-14
  #endif
 --- a/sway/desktop/xwayland.c
 +++ b/sway/desktop/xwayland.c
-@@ -36,6 +36,7 @@ static const char *atom_map[ATOM_LAST] = {
- 	[NET_WM_WINDOW_TYPE_TOOLTIP] = "_NET_WM_WINDOW_TYPE_TOOLTIP",
- 	[NET_WM_WINDOW_TYPE_NOTIFICATION] = "_NET_WM_WINDOW_TYPE_NOTIFICATION",
- 	[NET_WM_STATE_MODAL] = "_NET_WM_STATE_MODAL",
+@@ -45,6 +45,7 @@ static const char *atom_map[ATOM_LAST] = {
+ 	[NET_WM_STATE] = "_NET_WM_STATE",
+ 	[NET_WM_STATE_STICKY] = "_NET_WM_STATE_STICKY",
+ 	[WM_CLIENT_LEADER] = "WM_CLIENT_LEADER",
 +	[NET_WM_USER_TIME] = "_NET_WM_USER_TIME",
  };
  
  static void unmanaged_handle_request_configure(struct wl_listener *listener,
-@@ -1037,3 +1038,24 @@ void handle_xwayland_ready(struct wl_listener *listener, void *data) {
- 
- 	xcb_disconnect(xcb_conn);
+@@ -1529,3 +1530,24 @@ void handle_xwayland_ready(struct wl_listener *listener, void *data) {
+ 		xcb_flush(xwm_conn);
+ 	}
  }
 +
 +bool xwayland_surface_has_zero_user_time(struct wlr_xwayland_surface *xsurface) {
@@ -156,7 +156,7 @@ Last-Update: 2026-12-14
  	For details on output subcommands, see *sway-output*(5).
 --- a/sway/tree/view.c
 +++ b/sway/tree/view.c
-@@ -564,47 +564,181 @@ void view_assign_ctx(struct sway_view *view, struct launcher_ctx *ctx) {
+@@ -605,47 +605,181 @@ void view_assign_ctx(struct sway_view *view, struct launcher_ctx *ctx) {
  	view->ctx = ctx;
  }
  
@@ -361,7 +361,7 @@ Last-Update: 2026-12-14
  	if (ws) {
  		view_assign_ctx(view, NULL);
  		return ws;
-@@ -632,9 +766,12 @@ static void update_ext_foreign_toplevel(struct sway_view *view) {
+@@ -673,9 +807,12 @@ static void update_ext_foreign_toplevel(struct sway_view *view) {
  	wlr_ext_foreign_toplevel_handle_v1_update_state(view->ext_foreign_toplevel, &toplevel_state);
  }
  
@@ -375,7 +375,7 @@ Last-Update: 2026-12-14
  	struct sway_workspace *prev_ws = seat_get_focused_workspace(seat);
  	struct sway_workspace *map_ws = view->container->pending.workspace;
  
-@@ -654,12 +791,8 @@ static bool should_focus(struct sway_view *view) {
+@@ -695,12 +832,8 @@ static bool should_focus(struct sway_view *view) {
  
  	// If the view is the only one in the focused workspace, it'll get focus
  	// regardless of any no_focus criteria.
@@ -390,7 +390,7 @@ Last-Update: 2026-12-14
  	}
  
  	// Check no_focus criteria
-@@ -764,11 +897,12 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+@@ -805,11 +938,12 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
  		}
  	}
  
@@ -408,7 +408,7 @@ Last-Update: 2026-12-14
  		struct sway_output *output = fullscreen_output->data;
  		ws = output_get_active_workspace(output);
  	}
-@@ -806,6 +940,18 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+@@ -847,6 +981,18 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
  			}
  		} else {
  			target_sibling = node->sway_container;
@@ -427,7 +427,7 @@ Last-Update: 2026-12-14
  		}
  	}
  
-@@ -877,6 +1023,10 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+@@ -921,6 +1067,10 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
  		}
  	}
  
@@ -437,8 +437,8 @@ Last-Update: 2026-12-14
 +
  	view_execute_criteria(view);
  
- 	bool set_focus = should_focus(view);
-@@ -886,6 +1036,10 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+ 	view->initial_placement = false;
+@@ -932,6 +1082,10 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
  	if ((xsurface = wlr_xwayland_surface_try_from_wlr_surface(wlr_surface))) {
  		set_focus &= wlr_xwayland_surface_icccm_input_model(xsurface) !=
  				WLR_ICCCM_INPUT_MODEL_NONE;
