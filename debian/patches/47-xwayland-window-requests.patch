@@ -25,6 +25,11 @@ Description: Honour X11 window requests and publish frame extents, like i3
  that the size a window asks for when it's mapped floating also goes
  through its size hints, as 48-floating-x11-size-hints does when a
  window becomes floating.
+ .
+ On top of 31-sticky-floating-output-removal, the sticky command now goes
+ through container_set_sticky(), which also forgets the output a
+ container left when it stops being sticky (31 did that in the command
+ itself), so _NET_WM_STATE requests that remove sticky clear it too.
 Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
 Forwarded: https://github.com/swaywm/sway/pull/9356
 Bug: https://github.com/swaywm/sway/issues/7012
@@ -34,17 +39,17 @@ Last-Update: 2026-12-14
  include/sway/tree/container.h |  13 +
  include/sway/tree/view.h      |  43 +++
  include/sway/xwayland.h       |  15 +
- sway/commands/sticky.c        |  23 +-
+ sway/commands/sticky.c        |  27 +-
  sway/desktop/transaction.c    |   5 +
  sway/desktop/xwayland.c       | 526 ++++++++++++++++++++++++++++++++--
  sway/server.c                 |   2 +
- sway/tree/container.c         |  40 +++
+ sway/tree/container.c         |  44 +++
  sway/tree/view.c              |  46 +++
- 9 files changed, 675 insertions(+), 38 deletions(-)
+ 9 files changed, 679 insertions(+), 42 deletions(-)
 
 --- a/include/sway/tree/container.h
 +++ b/include/sway/tree/container.h
-@@ -389,6 +389,19 @@ bool container_is_sticky(struct sway_container *con);
+@@ -428,6 +428,19 @@ bool container_is_sticky(struct sway_container *con);
  
  bool container_is_sticky_or_child(struct sway_container *con);
  
@@ -181,11 +186,15 @@ Last-Update: 2026-12-14
  #endif
 --- a/sway/commands/sticky.c
 +++ b/sway/commands/sticky.c
-@@ -23,27 +23,8 @@ struct cmd_results *cmd_sticky(int argc, char **argv) {
+@@ -23,31 +23,8 @@ struct cmd_results *cmd_sticky(int argc, char **argv) {
  		return cmd_results_new(CMD_FAILURE, "No current container");
  	};
  
 -	container->is_sticky = parse_boolean(argv[0], container->is_sticky);
+-	if (!container->is_sticky) {
+-		// Only sticky containers go back to the output they left
+-		container_sticky_home_clear(container);
+-	}
 -
 -	if (container_is_sticky_or_child(container) &&
 -			!container_is_scratchpad_hidden(container)) {
@@ -863,7 +872,7 @@ Last-Update: 2026-12-14
  
 --- a/sway/tree/container.c
 +++ b/sway/tree/container.c
-@@ -1233,6 +1233,9 @@ void container_set_floating(struct sway_container *container, bool enable) {
+@@ -1235,6 +1235,9 @@ void container_set_floating(struct sway_container *container, bool enable) {
  		}
  		container_floating_set_default_size(container);
  		floating_resize_and_center(container, true);
@@ -873,7 +882,7 @@ Last-Update: 2026-12-14
  		if (old_parent) {
  			container_reap_empty(old_parent);
  		}
-@@ -1922,6 +1925,43 @@ bool container_is_sticky_or_child(struct sway_container *con) {
+@@ -1961,6 +1964,47 @@ bool container_is_sticky_or_child(struct sway_container *con) {
  	return container_is_sticky(container_toplevel_ancestor(con));
  }
  
@@ -890,6 +899,10 @@ Last-Update: 2026-12-14
 +
 +void container_set_sticky(struct sway_container *con, bool sticky) {
 +	con->is_sticky = sticky;
++	if (!con->is_sticky) {
++		// Only sticky containers go back to the output they left
++		container_sticky_home_clear(con);
++	}
 +	container_update_sticky(con);
 +
 +	if (!container_is_sticky_or_child(con) ||
