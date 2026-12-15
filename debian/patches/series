@@ -33,4 +33,5 @@
 43-ipc-socket-discovery.patch
 42-command-failures-like-i3.patch
 31-sticky-floating-output-removal.patch
+47-xwayland-window-requests.patch
 38-resize-share-like-i3.patch
