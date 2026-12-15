@@ -43,7 +43,7 @@ Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
 Bug: https://github.com/swaywm/sway/issues/9384
 Forwarded: no
 Applied-Upstream: no
-Last-Update: 2026-12-10
+Last-Update: 2026-12-14
 ---
 --- a/include/sway/xwayland.h
 +++ b/include/sway/xwayland.h
@@ -55,9 +55,9 @@ Last-Update: 2026-12-10
  	ATOM_LAST,
  };
  
-@@ -28,4 +29,10 @@ struct sway_xwayland {
- 
- void handle_xwayland_ready(struct wl_listener *listener, void *data);
+@@ -34,4 +35,10 @@ void handle_xwayland_ready(struct wl_listener *listener, void *data);
+  */
+ void xwayland_withdraw_ipc_socket(struct sway_xwayland *xwayland);
  
 +/**
 + * Whether the X11 window has _NET_WM_USER_TIME set to 0, meaning that it
@@ -68,7 +68,7 @@ Last-Update: 2026-12-10
  #endif
 --- a/sway/desktop/xwayland.c
 +++ b/sway/desktop/xwayland.c
-@@ -33,6 +33,7 @@ static const char *atom_map[ATOM_LAST] = {
+@@ -36,6 +36,7 @@ static const char *atom_map[ATOM_LAST] = {
  	[NET_WM_WINDOW_TYPE_TOOLTIP] = "_NET_WM_WINDOW_TYPE_TOOLTIP",
  	[NET_WM_WINDOW_TYPE_NOTIFICATION] = "_NET_WM_WINDOW_TYPE_NOTIFICATION",
  	[NET_WM_STATE_MODAL] = "_NET_WM_STATE_MODAL",
@@ -76,7 +76,7 @@ Last-Update: 2026-12-10
  };
  
  static void unmanaged_handle_request_configure(struct wl_listener *listener,
-@@ -970,3 +971,24 @@ void handle_xwayland_ready(struct wl_listener *listener, void *data) {
+@@ -1037,3 +1038,24 @@ void handle_xwayland_ready(struct wl_listener *listener, void *data) {
  
  	xcb_disconnect(xcb_conn);
  }
@@ -103,7 +103,7 @@ Last-Update: 2026-12-10
 +}
 --- a/sway/sway.5.scd
 +++ b/sway/sway.5.scd
-@@ -450,17 +450,29 @@ runtime.
+@@ -506,17 +506,29 @@ runtime.
  
  *assign* <criteria> [→] [workspace] [number] <workspace>
  	Assigns windows matching _criteria_ (see *CRITERIA* for details) to
@@ -143,7 +143,7 @@ Last-Update: 2026-12-10
  
  *bindsym* [--whole-window] [--border] [--exclude-titlebar] [--release] [--locked] \
  [--to-code] [--input-device=<device>] [--no-warn] [--no-repeat] [--inhibited] \
-@@ -935,7 +947,9 @@ The default colors are:
+@@ -991,7 +1003,9 @@ The default colors are:
  
  *no_focus* <criteria>
  	Prevents windows matching <criteria> from being focused automatically when
