@@ -1,0 +1,91 @@
+#!/usr/bin/python3
+"""X11 test client for launch workspace placement.
+
+    x11-launch-client TITLE COUNT DELAY INTERVAL
+
+Waits DELAY seconds, then maps COUNT windows titled TITLE-1 ... TITLE-COUNT,
+INTERVAL seconds apart, and keeps running. Every window has _NET_WM_PID and
+WM_CLIENT_LEADER pointing to an unmapped leader window. DESKTOP_STARTUP_ID,
+if set, goes into _NET_STARTUP_ID of the first window (LAUNCH_STARTUP_ID=all:
+of every window; =leader: of the leader window only), and startup
+notification is completed once the first window is mapped, as toolkits do.
+"""
+import os
+import sys
+import time
+
+from Xlib import X, Xatom, display
+from Xlib.protocol import event
+
+
+def complete_startup(d, screen, startup_id):
+    """Sends the startup notification "remove" message for startup_id."""
+    message = ('remove: ID="%s"' % startup_id).encode() + b"\0"
+    sender = screen.root.create_window(-100, -100, 1, 1, 0, 0, X.InputOnly,
+                                       X.CopyFromParent,
+                                       override_redirect=True)
+    begin = d.intern_atom("_NET_STARTUP_INFO_BEGIN")
+    more = d.intern_atom("_NET_STARTUP_INFO")
+    for offset in range(0, len(message), 20):
+        chunk = message[offset:offset + 20].ljust(20, b"\0")
+        ev = event.ClientMessage(window=sender,
+                                 client_type=begin if offset == 0 else more,
+                                 data=(8, chunk))
+        screen.root.send_event(ev, event_mask=X.PropertyChangeMask)
+    d.flush()
+
+
+def main():
+    title, count, delay, interval = sys.argv[1], int(sys.argv[2]), \
+        float(sys.argv[3]), float(sys.argv[4])
+    startup_id = os.environ.get("DESKTOP_STARTUP_ID")
+    mode = os.environ.get("LAUNCH_STARTUP_ID", "first")
+
+    d = display.Display()
+    screen = d.screen()
+    utf8 = d.intern_atom("UTF8_STRING")
+    net_startup_id = d.intern_atom("_NET_STARTUP_ID")
+
+    def create(name):
+        w = screen.root.create_window(0, 0, 200, 150, 0, screen.root_depth,
+                                      X.InputOutput, X.CopyFromParent,
+                                      background_pixel=screen.white_pixel)
+        w.set_wm_name(name)
+        w.change_property(d.intern_atom("_NET_WM_NAME"), utf8, 8,
+                          name.encode())
+        w.set_wm_class("x11-launch-client", "x11-launch-client")
+        w.change_property(d.intern_atom("_NET_WM_PID"), Xatom.CARDINAL, 32,
+                          [os.getpid()])
+        return w
+
+    leader = create(title + "-leader")
+    leader.change_property(d.intern_atom("WM_CLIENT_LEADER"), Xatom.WINDOW,
+                           32, [leader.id])
+    if startup_id and mode == "leader":
+        leader.change_property(net_startup_id, utf8, 8, startup_id.encode())
+    d.flush()
+
+    start = time.monotonic()
+    windows = []
+    for i in range(count):
+        pause = start + delay + i * interval - time.monotonic()
+        if pause > 0:
+            time.sleep(pause)
+        w = create("%s-%d" % (title, i + 1))
+        w.change_property(d.intern_atom("WM_CLIENT_LEADER"), Xatom.WINDOW,
+                          32, [leader.id])
+        if startup_id and (mode == "all" or (mode == "first" and i == 0)):
+            w.change_property(net_startup_id, utf8, 8, startup_id.encode())
+        w.map()
+        d.flush()
+        windows.append(w)
+        if startup_id and i == 0:
+            # Startup notification is complete once the first window is
+            # mapped, as toolkits announce it
+            complete_startup(d, screen, startup_id)
+    while True:
+        d.next_event()
+
+
+if __name__ == "__main__":
+    main()
