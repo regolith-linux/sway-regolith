@@ -43,7 +43,7 @@ Description: Add tiling_resize preview, an i3-style mouse resize of tiled window
  preview of their window's split right after checking their target.
 Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
 Forwarded: no
-Last-Update: 2026-12-10
+Last-Update: 2026-12-14
 ---
 --- a/include/sway/commands.h
 +++ b/include/sway/commands.h
@@ -132,14 +132,9 @@ Last-Update: 2026-12-10
  #include "sway/commands.h"
 +#include "sway/input/seat.h"
  #include "sway/tree/arrange.h"
+ #include "sway/tree/root.h"
  #include "sway/tree/view.h"
- #include "sway/tree/workspace.h"
-@@ -639,11 +640,15 @@ static struct cmd_results *cmd_resize_set(int argc, char **argv) {
- 		}
- 	}
- 
--	// If 0, don't resize that dimension
- 	struct sway_container *con = config->handler_context.container;
+@@ -827,6 +828,10 @@ static struct cmd_results *cmd_resize_set(int argc, char **argv) {
  	if ((error = check_resize_target(con))) {
  		return error;
  	}
@@ -147,11 +142,10 @@ Last-Update: 2026-12-10
 +	// command acts on the layout the windows had before the drag
 +	seatop_resize_tiling_cancel_preview(con);
 +
-+	// If 0, don't resize that dimension
  	bool width_given = width.amount > 0;
  	bool height_given = height.amount > 0;
- 	if (width.amount <= 0) {
-@@ -722,6 +727,7 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
+ 	if (container_is_floating(con)) {
+@@ -905,6 +910,7 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
  	if ((error = check_resize_target(con))) {
  		return error;
  	}
@@ -702,7 +696,7 @@ Last-Update: 2026-12-10
  	'commands/titlebar_border_thickness.c',
 --- a/sway/sway.5.scd
 +++ b/sway/sway.5.scd
-@@ -998,6 +998,19 @@ The default colors are:
+@@ -1054,6 +1054,19 @@ The default colors are:
  	be held. _none_ disables swapping. The default is _Shift_. This does not
  	change which drag styles are enabled.
  
