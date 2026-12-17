@@ -1,0 +1,841 @@
+Description: Size floating X11 windows from WM_NORMAL_HINTS, as i3 does
+ X11 programs in the sway session had their size hints ignored, apart from
+ the minimum and maximum size in mouse resizes. Terminals and editors that
+ size themselves in character cells (xterm, urxvt, st, gvim, X11 Emacs)
+ opened at any pixel size and resized one pixel at a time, video players
+ could be stretched out of their aspect ratio, and resize commands could
+ push a window past its minimum or maximum size. floating_minimum_size and
+ floating_maximum_size also limited different things depending on the path:
+ the window's size at mapping, the outer size in commands, and in mouse
+ resizes the maximum ended two borders short.
+ .
+ A floating X11 window is now sized from PMinSize, PMaxSize, PResizeInc,
+ PBaseSize and PAspect, with the ICCCM rule that a missing minimum size is
+ the base size and the other way round; the base size subtracted for the
+ aspect ratio has no such fallback. From a proposed size, sway clamps each
+ axis to the minimum and maximum, brings the aspect ratio within its limits
+ in two rounding steps, rounds down to the base size plus whole increments,
+ and then applies floating_minimum_size and a configured
+ floating_maximum_size to the window's own size. This happens when a window
+ becomes floating (the width deciding the ratio), in resize set (the
+ requested outer size less the decorations; the height decides when no
+ width is given or the width stays the same), in resize grow and shrink (at
+ least one increment, the resized axis deciding, left and up keeping the
+ opposite edge in place) and in mouse resizes (the width deciding, with no
+ minimum step). A tiled window sent to the scratchpad takes the scratchpad
+ size (half the workspace's width, three quarters of its height) as its
+ proposal, as i3 does for a fresh scratchpad window. A floating tabbed or
+ stacked container whose focused child is an X11 window is sized from that
+ child's hints in all of these places, the tab or stack bar and the child's
+ borders being the decorations, as i3 does with the focused leaf. The hints
+ are read at each resize, so a change takes effect at the next one.
+ Fullscreen and tiled windows, split floating containers, the client's own
+ configure requests, native Wayland windows and the automatic
+ floating_maximum_size are unchanged.
+ .
+ Two choices differ from i3 4.25.1 on purpose. resize set always rounds
+ down to the increments, where i3's rounding there depends on unsigned
+ wrap-around. resize shrink by 0 shrinks by one increment, where i3 grows
+ because it takes the sign from the negated amount.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-05
+---
+--- a/include/sway/tree/container.h
++++ b/include/sway/tree/container.h
+@@ -201,6 +201,41 @@ size_t container_titlebar_height(void);
+ void floating_calculate_constraints(int *min_width, int *max_width,
+ 		int *min_height, int *max_height);
+ 
++struct sway_view_size_hints;
++
++/**
++ * If the container is a floating, non-fullscreen view that is sized from its
++ * size hints (an X11 window), or a floating tabbed or stacked container whose
++ * focused child is such a view, read that view's hints as they are now and
++ * return true.
++ */
++bool container_floating_get_size_hints(struct sway_container *con,
++		struct sway_view_size_hints *hints);
++
++enum floating_hints_axis {
++	FLOATING_HINTS_WIDTH = 1 << 0,
++	FLOATING_HINTS_HEIGHT = 1 << 1,
++};
++
++/**
++ * Turn a proposed window size (excluding decorations) into the size the window
++ * gets: clamp to the hinted minimum and maximum, bring the aspect ratio within
++ * its limits (keeping the height when height_decides, else the width), round
++ * down to the resize increments, then apply floating_minimum_size and a
++ * configured floating_maximum_size. Returns the axes the aspect ratio step
++ * changed, as enum floating_hints_axis flags.
++ */
++int floating_apply_size_hints(const struct sway_view_size_hints *hints,
++		int *width, int *height, bool height_decides);
++
++/**
++ * Get the size the container's border and title bar add to its content. For a
++ * tabbed or stacked container sized from its focused child's size hints, this
++ * is the container's size less that child's window size, as laid out now.
++ */
++void container_get_decoration_size(struct sway_container *con,
++		int *width, int *height);
++
+ void floating_fix_coordinates(struct sway_container *con,
+ 		struct wlr_box *old, struct wlr_box *new);
+ 
+--- a/include/sway/tree/view.h
++++ b/include/sway/tree/view.h
+@@ -41,9 +41,25 @@ enum sway_view_tearing_mode {
+ 	TEARING_WINDOW_HINT,
+ };
+ 
++/**
++ * A view's size hints (X11 WM_NORMAL_HINTS), reduced to the values that size
++ * a floating window, per axis. Sizes exclude decorations.
++ */
++struct sway_view_size_hints {
++	int min_width, min_height;
++	int max_width, max_height; // 0 when unbounded
++	int base_width, base_height; // where resize increments count from
++	int width_inc, height_inc; // 0 when there is no increment
++	double min_aspect, max_aspect; // width / height; 0 when not set
++	int aspect_base_width, aspect_base_height; // subtracted for the ratio
++};
++
+ struct sway_view_impl {
+ 	void (*get_constraints)(struct sway_view *view, double *min_width,
+ 			double *max_width, double *min_height, double *max_height);
++	// Only for views sized from their size hints while floating
++	void (*get_size_hints)(struct sway_view *view,
++			struct sway_view_size_hints *hints);
+ 	const char *(*get_string_prop)(struct sway_view *view,
+ 			enum sway_view_prop prop);
+ 	uint32_t (*get_int_prop)(struct sway_view *view, enum sway_view_prop prop);
+--- a/sway/commands/resize.c
++++ b/sway/commands/resize.c
+@@ -189,12 +189,90 @@ void container_resize_tiled(struct sway_container *con,
+ 	}
+ }
+ 
++/**
++ * Implement `resize <grow|shrink>` for a floating window sized from its size
++ * hints. The amount is at least one resize increment. multiplier is 1 for
++ * grow and -1 for shrink, and amount has already been multiplied by it.
++ */
++static struct cmd_results *resize_adjust_floating_hints(
++		struct sway_container *con, uint32_t axis, int amount, int multiplier,
++		const struct sway_view_size_hints *hints) {
++	int deco_width, deco_height;
++	container_get_decoration_size(con, &deco_width, &deco_height);
++	int old_width = con->pending.width - deco_width;
++	int old_height = con->pending.height - deco_height;
++
++	// The step is at least one increment. Its sign is taken from the amount
++	// as written in the command, so that shrinking by 0 still shrinks.
++	bool vertical = !is_horizontal(axis);
++	int inc = vertical ? hints->height_inc : hints->width_inc;
++	int given = amount * multiplier;
++	if (abs(given) < inc) {
++		given = given < 0 ? -inc : inc;
++	}
++	amount = given * multiplier;
++
++	int width = old_width, height = old_height;
++	if (vertical) {
++		height += amount;
++	} else {
++		width += amount;
++	}
++
++	// The automatic maximum applies to the outer size, as for other windows
++	int min_width, max_width, min_height, max_height;
++	floating_calculate_constraints(&min_width, &max_width,
++			&min_height, &max_height);
++	if (config->floating_maximum_width == 0) {
++		width = fmin(width, max_width - deco_width);
++	}
++	if (config->floating_maximum_height == 0) {
++		height = fmin(height, max_height - deco_height);
++	}
++
++	floating_apply_size_hints(hints, &width, &height, vertical);
++	if (width == old_width && height == old_height) {
++		return cmd_results_new(CMD_INVALID, "Cannot resize any further");
++	}
++
++	int grow_width = width - old_width;
++	int grow_height = height - old_height;
++	int grow_x = 0, grow_y = 0;
++	if (axis == AXIS_HORIZONTAL) {
++		grow_x = -grow_width / 2;
++	} else if (axis == AXIS_VERTICAL) {
++		grow_y = -grow_height / 2;
++	} else if (axis == WLR_EDGE_TOP) {
++		grow_y = -grow_height;
++	} else if (axis == WLR_EDGE_LEFT) {
++		grow_x = -grow_width;
++	}
++	con->pending.x += grow_x;
++	con->pending.y += grow_y;
++	con->pending.width += grow_width;
++	con->pending.height += grow_height;
++
++	con->pending.content_x += grow_x;
++	con->pending.content_y += grow_y;
++	con->pending.content_width += grow_width;
++	con->pending.content_height += grow_height;
++
++	arrange_container(con);
++
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
+ /**
+  * Implement `resize <grow|shrink>` for a floating container.
+  */
+ static struct cmd_results *resize_adjust_floating(uint32_t axis,
+-		struct movement_amount *amount) {
++		struct movement_amount *amount, int multiplier) {
+ 	struct sway_container *con = config->handler_context.container;
++	struct sway_view_size_hints hints;
++	if (container_floating_get_size_hints(con, &hints)) {
++		return resize_adjust_floating_hints(con, axis, amount->amount,
++				multiplier, &hints);
++	}
+ 	int grow_width = 0, grow_height = 0;
+ 
+ 	if (is_horizontal(axis)) {
+@@ -350,11 +428,99 @@ static struct cmd_results *resize_set_tiled(struct sway_container *con,
+ 	return cmd_results_new(CMD_SUCCESS, NULL);
+ }
+ 
++/**
++ * Convert a floating `resize set` amount to px, ppt being a share of the
++ * workspace's width or height.
++ */
++static bool floating_amount_to_px(struct sway_container *con,
++		struct movement_amount *amount, double workspace_size) {
++	if (amount->unit == MOVEMENT_UNIT_PPT) {
++		if (container_is_scratchpad_hidden(con)) {
++			return false;
++		}
++		amount->amount = workspace_size * amount->amount / 100;
++		amount->unit = MOVEMENT_UNIT_PX;
++	}
++	return true;
++}
++
++/**
++ * Implement `resize set` for a floating window sized from its size hints.
++ * The requested outer size without decorations is the proposed window size.
++ * width_given and height_given tell whether the command named that axis.
++ */
++static struct cmd_results *resize_set_floating_hints(struct sway_container *con,
++		struct movement_amount *width, struct movement_amount *height,
++		bool width_given, bool height_given,
++		const struct sway_view_size_hints *hints) {
++	if (!floating_amount_to_px(con, width, con->pending.workspace ?
++				con->pending.workspace->width : 0) ||
++			!floating_amount_to_px(con, height, con->pending.workspace ?
++				con->pending.workspace->height : 0)) {
++		return cmd_results_new(CMD_FAILURE,
++				"Cannot resize a hidden scratchpad container by ppt");
++	}
++
++	// Keep the height on an aspect ratio conflict when the width stays
++	bool height_decides = width->amount == (int)con->pending.width;
++
++	int min_width, max_width, min_height, max_height;
++	floating_calculate_constraints(&min_width, &max_width,
++			&min_height, &max_height);
++	int outer_width = width->amount;
++	int outer_height = height->amount;
++	if (config->floating_maximum_width == 0) {
++		outer_width = fmin(outer_width, max_width);
++	}
++	if (config->floating_maximum_height == 0) {
++		outer_height = fmin(outer_height, max_height);
++	}
++
++	int deco_width, deco_height;
++	container_get_decoration_size(con, &deco_width, &deco_height);
++	int new_width = outer_width - deco_width;
++	int new_height = outer_height - deco_height;
++	int ratio_changed = floating_apply_size_hints(hints,
++			&new_width, &new_height, height_decides);
++
++	int grow_width = new_width + deco_width - con->pending.width;
++	int grow_height = new_height + deco_height - con->pending.height;
++	// Centre the change, except that an axis the command did not name and
++	// the aspect ratio changed keeps its left or top edge
++	int grow_x = -grow_width / 2;
++	int grow_y = -grow_height / 2;
++	if (!width_given && (ratio_changed & FLOATING_HINTS_WIDTH)) {
++		grow_x = 0;
++	}
++	if (!height_given && (ratio_changed & FLOATING_HINTS_HEIGHT)) {
++		grow_y = 0;
++	}
++	con->pending.x += grow_x;
++	con->pending.y += grow_y;
++	con->pending.width += grow_width;
++	con->pending.height += grow_height;
++
++	con->pending.content_x += grow_x;
++	con->pending.content_y += grow_y;
++	con->pending.content_width += grow_width;
++	con->pending.content_height += grow_height;
++
++	arrange_container(con);
++
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
+ /**
+  * Implement `resize set` for a floating container.
+  */
+ static struct cmd_results *resize_set_floating(struct sway_container *con,
+-		struct movement_amount *width, struct movement_amount *height) {
++		struct movement_amount *width, struct movement_amount *height,
++		bool width_given, bool height_given) {
++	struct sway_view_size_hints hints;
++	if (container_floating_get_size_hints(con, &hints)) {
++		return resize_set_floating_hints(con, width, height,
++				width_given, height_given, &hints);
++	}
+ 	int min_width, max_width, min_height, max_height, grow_width = 0, grow_height = 0;
+ 	floating_calculate_constraints(&min_width, &max_width,
+ 			&min_height, &max_height);
+@@ -464,6 +630,8 @@ static struct cmd_results *cmd_resize_set(int argc, char **argv) {
+ 
+ 	// If 0, don't resize that dimension
+ 	struct sway_container *con = config->handler_context.container;
++	bool width_given = width.amount > 0;
++	bool height_given = height.amount > 0;
+ 	if (width.amount <= 0) {
+ 		width.amount = con->pending.width;
+ 	}
+@@ -472,7 +640,8 @@ static struct cmd_results *cmd_resize_set(int argc, char **argv) {
+ 	}
+ 
+ 	if (container_is_floating(con)) {
+-		return resize_set_floating(con, &width, &height);
++		return resize_set_floating(con, &width, &height,
++				width_given, height_given);
+ 	}
+ 	return resize_set_tiled(con, &width, &height);
+ }
+@@ -539,13 +708,13 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
+ 		// Floating containers can only resize in px. Choose an amount which
+ 		// uses px, with fallback to an amount that specified no unit.
+ 		if (first_amount.unit == MOVEMENT_UNIT_PX) {
+-			return resize_adjust_floating(axis, &first_amount);
++			return resize_adjust_floating(axis, &first_amount, multiplier);
+ 		} else if (second_amount.unit == MOVEMENT_UNIT_PX) {
+-			return resize_adjust_floating(axis, &second_amount);
++			return resize_adjust_floating(axis, &second_amount, multiplier);
+ 		} else if (first_amount.unit == MOVEMENT_UNIT_DEFAULT) {
+-			return resize_adjust_floating(axis, &first_amount);
++			return resize_adjust_floating(axis, &first_amount, multiplier);
+ 		} else if (second_amount.unit == MOVEMENT_UNIT_DEFAULT) {
+-			return resize_adjust_floating(axis, &second_amount);
++			return resize_adjust_floating(axis, &second_amount, multiplier);
+ 		} else {
+ 			return cmd_results_new(CMD_INVALID,
+ 					"Floating containers cannot use ppt measurements");
+--- a/sway/desktop/xwayland.c
++++ b/sway/desktop/xwayland.c
+@@ -398,8 +398,62 @@ static void get_constraints(struct sway_view *view, double *min_width,
+ 	*max_height = size_hints->max_height > 0 ? size_hints->max_height : DBL_MAX;
+ }
+ 
++static void get_size_hints(struct sway_view *view,
++		struct sway_view_size_hints *hints) {
++	*hints = (struct sway_view_size_hints){0};
++	xcb_size_hints_t *size_hints = view->wlr_xwayland_surface->size_hints;
++	if (size_hints == NULL) {
++		return;
++	}
++	uint32_t flags = size_hints->flags;
++
++	// wlroots copies a missing minimum or base size from the other one, so
++	// only the flags tell which of the two the client actually set.
++	bool has_min = flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE;
++	bool has_base = flags & XCB_ICCCM_SIZE_HINT_BASE_SIZE;
++	int base_width = has_base ? size_hints->base_width : 0;
++	int base_height = has_base ? size_hints->base_height : 0;
++
++	// ICCCM 4.1.2.3: a missing minimum is the base size and vice versa
++	hints->min_width = has_min && size_hints->min_width != 0 ?
++		size_hints->min_width : base_width;
++	hints->min_height = has_min && size_hints->min_height != 0 ?
++		size_hints->min_height : base_height;
++	hints->base_width = has_base ? base_width : hints->min_width;
++	hints->base_height = has_base ? base_height : hints->min_height;
++
++	if (flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE) {
++		hints->max_width = size_hints->max_width > 0 ? size_hints->max_width : 0;
++		hints->max_height =
++			size_hints->max_height > 0 ? size_hints->max_height : 0;
++	}
++
++	if (flags & XCB_ICCCM_SIZE_HINT_P_RESIZE_INC) {
++		if (size_hints->width_inc > 0 && size_hints->width_inc < 0xFFFF) {
++			hints->width_inc = size_hints->width_inc;
++		}
++		if (size_hints->height_inc > 0 && size_hints->height_inc < 0xFFFF) {
++			hints->height_inc = size_hints->height_inc;
++		}
++	}
++
++	// The ratio is taken without the base size, which here does not fall
++	// back to the minimum size
++	if ((flags & XCB_ICCCM_SIZE_HINT_P_ASPECT) &&
++			size_hints->min_aspect_num >= 0 && size_hints->min_aspect_den > 0 &&
++			size_hints->max_aspect_num >= 0 && size_hints->max_aspect_den > 0) {
++		hints->min_aspect =
++			(double)size_hints->min_aspect_num / size_hints->min_aspect_den;
++		hints->max_aspect =
++			(double)size_hints->max_aspect_num / size_hints->max_aspect_den;
++		hints->aspect_base_width = base_width;
++		hints->aspect_base_height = base_height;
++	}
++}
++
+ static const struct sway_view_impl view_impl = {
+ 	.get_constraints = get_constraints,
++	.get_size_hints = get_size_hints,
+ 	.get_string_prop = get_string_prop,
+ 	.get_int_prop = get_int_prop,
+ 	.configure = configure,
+--- a/sway/input/seatop_resize_floating.c
++++ b/sway/input/seatop_resize_floating.c
+@@ -80,15 +80,42 @@ static void handle_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
+ 	int min_width, max_width, min_height, max_height;
+ 	floating_calculate_constraints(&min_width, &max_width,
+ 		&min_height, &max_height);
+-	width = fmin(width, max_width - border_width);
+-	width = fmax(width, min_width + border_width);
+-	width = fmax(width, 1);
+-	height = fmin(height, max_height - border_height);
+-	height = fmax(height, min_height + border_height);
+-	height = fmax(height, 1);
++	struct sway_view_size_hints hints;
++	bool size_hints = container_floating_get_size_hints(con, &hints);
++	if (size_hints) {
++		// Size the window from its size hints, the width deciding any aspect
++		// ratio conflict. The automatic maximum applies as for other windows.
++		// A tabbed or stacked container is sized from its focused child, so
++		// its decorations are everything around that child's window.
++		if (!con->view) {
++			int deco_width, deco_height;
++			container_get_decoration_size(con, &deco_width, &deco_height);
++			border_width = deco_width;
++			border_height = deco_height;
++		}
++		if (config->floating_maximum_width == 0) {
++			width = fmin(width, max_width - border_width);
++		}
++		if (config->floating_maximum_height == 0) {
++			height = fmin(height, max_height - border_height);
++		}
++		// Whole pixels as today: a proportional drag's fraction is dropped
++		int content_width = width - border_width;
++		int content_height = height - border_height;
++		floating_apply_size_hints(&hints, &content_width, &content_height, false);
++		width = content_width + border_width;
++		height = content_height + border_height;
++	} else {
++		width = fmin(width, max_width - border_width);
++		width = fmax(width, min_width + border_width);
++		width = fmax(width, 1);
++		height = fmin(height, max_height - border_height);
++		height = fmax(height, min_height + border_height);
++		height = fmax(height, 1);
++	}
+ 
+ 	// Apply the view's min/max size
+-	if (con->view) {
++	if (con->view && !size_hints) {
+ 		double view_min_width, view_max_width, view_min_height, view_max_height;
+ 		view_get_constraints(con->view, &view_min_width, &view_max_width,
+ 				&view_min_height, &view_max_height);
+--- a/sway/sway.5.scd
++++ b/sway/sway.5.scd
+@@ -279,6 +279,13 @@ set|plus|minus|toggle <amount>
+ *move* [container|window] [to] scratchpad
+ 	Moves the focused container to the scratchpad.
+ 
++	A tiled container sent to the scratchpad becomes floating at half the
++	width and three quarters of the height of its workspace. For an X11
++	window that size is the proposed window size, which its size hints then
++	adjust (see *floating_minimum_size*), and the window is centred at the
++	resulting size. A window that already floats keeps its size, and
++	*scratchpad show* never resizes it.
++
+ *move* workspace [to] output <name-or-id>|current
+ 	Moves the focused workspace to the specified output.
+ 
+@@ -308,6 +315,13 @@ set|plus|minus|toggle <amount>
+ 	percentage points. If the units are omitted, floating containers are resized
+ 	in px and tiled containers by ppt. _amount_ will default to 10 if omitted.
+ 
++	A floating X11 window is sized from its size hints, see
++	*floating_minimum_size*. It changes by at least one resize increment,
++	even for an _amount_ of 0, and the resized axis decides the aspect ratio.
++	Growing or shrinking _left_ or _up_ keeps the opposite edge in place. If
++	the hints leave the size as it was, the window is not resized and the
++	command fails.
++
+ *resize* set height <height> [px|ppt]
+ 	Sets the height of the container to _height_, specified in pixels or
+ 	percentage points. If the units are omitted, floating containers are
+@@ -326,6 +340,14 @@ set|plus|minus|toggle <amount>
+ 	floating containers are resized in px and tiled containers by ppt. If
+ 	_width_ or _height_ is 0, the container will not be resized on that axis.
+ 
++	A floating X11 window is sized from its size hints, see
++	*floating_minimum_size*. The requested size, without the border and title
++	bar, is the proposed window size, which is rounded down to the resize
++	increments. The height decides the aspect ratio when the width is not
++	given or stays the same; otherwise the width does. An axis the command
++	does not give but the aspect ratio changes keeps its left or top edge in
++	place.
++
+ *scratchpad* show
+ 	Shows a window from the scratchpad. Repeatedly using this command will
+ 	cycle through the windows in the scratchpad.
+@@ -724,8 +746,53 @@ The default colors are:
+ 	limit. The default is 0 x 0, which will use the width and height of the
+ 	entire output layout as the maximums
+ 
++	For X11 windows, a configured maximum limits the window's own size,
++	without its border and title bar, and applies after the window's size
++	hints, wherever sway sizes the window. See *floating_minimum_size*.
++
+ *floating_minimum_size* <width> x <height>
+-	Specifies the minimum size of floating windows. The default is 75 x 50.
++	Specifies the minimum size of floating windows. -1 x -1 removes the lower
++	limit. The default is 75 x 50.
++
++	For X11 windows, the minimum limits the window's own size, without its
++	border and title bar, and applies after the window's size hints, wherever
++	sway sizes the window, so it can take a window off its resize increments
++	or aspect ratio.
++
++	Sway sizes a floating X11 window from the size hints in its
++	WM_NORMAL_HINTS property: the minimum and maximum size, the resize
++	increments with the base size they count from, and the aspect ratio. A
++	missing minimum size is taken from the base size and the other way
++	round, as ICCCM specifies; the base size subtracted for the aspect ratio
++	has no such fallback. The hints are read whenever sway sizes the window,
++	so a change takes effect at the next resize; changing them does not
++	resize the window by itself.
++
++	From a proposed size, sway clamps each axis to the minimum and maximum,
++	brings the aspect ratio within its limits by rounding the other axis and
++	then the deciding axis to whole pixels, rounds each axis down to the base
++	size plus a whole number of increments, and finally applies
++	*floating_minimum_size* and a configured *floating_maximum_size*.
++
++	This happens when the window becomes floating (the proposed size is the
++	size the window asked for, and the width decides the aspect ratio), in
++	*resize set*, in *resize grow* and *resize shrink*, in mouse resizes
++	(which follow the pointer with no minimum step, the width deciding the
++	aspect ratio), and when a tiled window is sent to the scratchpad (see
++	*move scratchpad*). Fullscreen and tiled windows, and the window's own
++	requests to resize itself, are not adjusted.
++
++	A floating container in tabbed or stacked layout whose focused child is
++	an X11 window is sized from that child's hints in the same places, with
++	the container in the window's place: its decorations are the tab or
++	stack bar and the child's borders, the size hints adjust the container's
++	size less those decorations, and *floating_minimum_size* and
++	*floating_maximum_size* limit the child's window size. When the
++	container becomes floating, half the width and three quarters of the
++	height of its workspace is the proposed outer size. Focusing another
++	child changes whose hints apply from the next resize on. Split
++	containers, and tabbed or stacked containers whose focused child is not
++	an X11 window, are not adjusted.
+ 
+ *floating_modifier* <modifier> [normal|inverse]
+ 	When the _modifier_ key is held down, you may hold left click to move
+--- a/sway/tree/container.c
++++ b/sway/tree/container.c
+@@ -879,6 +879,152 @@ void floating_calculate_constraints(int *min_width, int *max_width,
+ 
+ }
+ 
++/**
++ * The container whose size hints size a floating container: the container
++ * itself when it is a view sized from its hints, or the focused child of a
++ * tabbed or stacked container when that child is such a view.
++ */
++static struct sway_container *floating_size_hints_leaf(
++		struct sway_container *con) {
++	if (con->pending.fullscreen_mode != FULLSCREEN_NONE ||
++			!container_is_floating(con)) {
++		return NULL;
++	}
++	struct sway_container *leaf = con;
++	if (!con->view) {
++		if (con->pending.layout != L_TABBED &&
++				con->pending.layout != L_STACKED) {
++			return NULL;
++		}
++		struct sway_seat *seat = input_manager_current_seat();
++		struct sway_node *focus = seat ?
++			seat_get_active_tiling_child(seat, &con->node) : NULL;
++		if (!focus || focus->type != N_CONTAINER) {
++			return NULL;
++		}
++		leaf = focus->sway_container;
++		if (leaf->pending.fullscreen_mode != FULLSCREEN_NONE) {
++			return NULL;
++		}
++	}
++	if (!leaf->view || !leaf->view->impl->get_size_hints) {
++		return NULL;
++	}
++	return leaf;
++}
++
++bool container_floating_get_size_hints(struct sway_container *con,
++		struct sway_view_size_hints *hints) {
++	struct sway_container *leaf = floating_size_hints_leaf(con);
++	if (!leaf) {
++		return false;
++	}
++	leaf->view->impl->get_size_hints(leaf->view, hints);
++	return true;
++}
++
++static int64_t round_to_increment(int64_t size, int64_t base, int64_t inc) {
++	if (inc <= 0 || size < base) {
++		return size;
++	}
++	return base + (size - base) / inc * inc;
++}
++
++static int64_t clamp_size(double size) {
++	return fmax(-(double)INT_MAX, fmin(size, INT_MAX));
++}
++
++int floating_apply_size_hints(const struct sway_view_size_hints *hints,
++		int *width, int *height, bool height_decides) {
++	int64_t w = *width, h = *height;
++	int ratio_changed = 0;
++
++	w = fmax(w, hints->min_width);
++	h = fmax(h, hints->min_height);
++	if (hints->max_width > 0) {
++		w = fmin(w, hints->max_width);
++	}
++	if (hints->max_height > 0) {
++		h = fmin(h, hints->max_height);
++	}
++
++	if (hints->min_aspect > 0 || hints->max_aspect > 0) {
++		double aw = w - hints->aspect_base_width;
++		double ah = h - hints->aspect_base_height;
++		double ratio = aw / ah;
++		double limit = 0;
++		if (hints->min_aspect > 0 && ratio < hints->min_aspect) {
++			limit = hints->min_aspect;
++		} else if (hints->max_aspect > 0 && ratio > hints->max_aspect) {
++			limit = hints->max_aspect;
++		}
++		if (limit > 0) {
++			if (height_decides) {
++				aw = clamp_size(round(ah * limit));
++				ah = clamp_size(round(aw / limit));
++			} else {
++				ah = clamp_size(round(aw / limit));
++				aw = clamp_size(round(ah * limit));
++			}
++			int64_t new_w = aw + hints->aspect_base_width;
++			int64_t new_h = ah + hints->aspect_base_height;
++			if (new_w != w) {
++				ratio_changed |= FLOATING_HINTS_WIDTH;
++			}
++			if (new_h != h) {
++				ratio_changed |= FLOATING_HINTS_HEIGHT;
++			}
++			w = new_w;
++			h = new_h;
++		}
++	}
++
++	w = round_to_increment(w, hints->base_width, hints->width_inc);
++	h = round_to_increment(h, hints->base_height, hints->height_inc);
++
++	int min_width, max_width, min_height, max_height;
++	floating_calculate_constraints(&min_width, &max_width,
++			&min_height, &max_height);
++	w = fmax(w, min_width);
++	h = fmax(h, min_height);
++	// The automatic maximum is left to the callers, which keep applying it
++	// as they do for every other window
++	if (config->floating_maximum_width > 0) {
++		w = fmin(w, config->floating_maximum_width);
++	}
++	if (config->floating_maximum_height > 0) {
++		h = fmin(h, config->floating_maximum_height);
++	}
++
++	*width = fmax(1, fmin(w, INT_MAX));
++	*height = fmax(1, fmin(h, INT_MAX));
++	return ratio_changed;
++}
++
++void container_get_decoration_size(struct sway_container *con,
++		int *width, int *height) {
++	struct sway_container *leaf = con->view ? NULL :
++		floating_size_hints_leaf(con);
++	if (leaf) {
++		// Everything between the container's outer size and the focused
++		// child's window: the tab or stack bar and the child's borders, as
++		// the container is laid out now
++		arrange_container(con);
++		*width = con->pending.width - leaf->pending.content_width;
++		*height = con->pending.height - leaf->pending.content_height;
++		return;
++	}
++	int border_width = 0;
++	int top = 0;
++	if (con->pending.border != B_CSD && !con->pending.fullscreen_mode) {
++		border_width = con->pending.border_thickness * (con->pending.border != B_NONE);
++		top = con->pending.border == B_NORMAL ?
++			(int)container_titlebar_height() : border_width;
++	}
++	*width = border_width * 2;
++	*height = top + border_width;
++}
++
+ void floating_fix_coordinates(struct sway_container *con, struct wlr_box *old, struct wlr_box *new) {
+ 	if (!old->width || !old->height) {
+ 		// Fall back to centering on the workspace.
+@@ -894,13 +1040,59 @@ void floating_fix_coordinates(struct sway_container *con, struct wlr_box *old, s
+ 	}
+ }
+ 
+-static void floating_natural_resize(struct sway_container *con) {
++/**
++ * Size a floating container from its size hints, the width deciding any aspect
++ * ratio conflict. The proposal is a window size for a view and an outer size
++ * for a tabbed or stacked container. The automatic maximum bounds the proposal
++ * as it does for other containers; configured limits apply in the hint steps.
++ */
++static void floating_size_from_hints(struct sway_container *con,
++		const struct sway_view_size_hints *hints, int width, int height) {
+ 	int min_width, max_width, min_height, max_height;
+ 	floating_calculate_constraints(&min_width, &max_width,
+ 			&min_height, &max_height);
++	if (config->floating_maximum_width == 0) {
++		width = fmin(width, max_width);
++	}
++	if (config->floating_maximum_height == 0) {
++		height = fmin(height, max_height);
++	}
++	if (con->view) {
++		floating_apply_size_hints(hints, &width, &height, false);
++		con->pending.content_width = width;
++		con->pending.content_height = height;
++		container_set_geometry_from_content(con);
++		return;
++	}
++	con->pending.width = width;
++	con->pending.height = height;
++	int deco_width, deco_height;
++	container_get_decoration_size(con, &deco_width, &deco_height);
++	int content_width = width - deco_width;
++	int content_height = height - deco_height;
++	floating_apply_size_hints(hints, &content_width, &content_height, false);
++	con->pending.width = content_width + deco_width;
++	con->pending.height = content_height + deco_height;
++	arrange_container(con);
++}
++
++static void floating_natural_resize(struct sway_container *con,
++		bool size_hints) {
++	int min_width, max_width, min_height, max_height;
++	floating_calculate_constraints(&min_width, &max_width,
++			&min_height, &max_height);
++	struct sway_view_size_hints hints;
+ 	if (!con->view) {
+-		con->pending.width = fmax(min_width, fmin(con->pending.width, max_width));
+-		con->pending.height = fmax(min_height, fmin(con->pending.height, max_height));
++		// A container sized from its focused child's hints already got its
++		// size from container_floating_set_default_size
++		if (!size_hints || !container_floating_get_size_hints(con, &hints)) {
++			con->pending.width = fmax(min_width, fmin(con->pending.width, max_width));
++			con->pending.height = fmax(min_height, fmin(con->pending.height, max_height));
++		}
++	} else if (size_hints && container_floating_get_size_hints(con, &hints)) {
++		struct sway_view *view = con->view;
++		floating_size_from_hints(con, &hints,
++				view->natural_width, view->natural_height);
+ 	} else {
+ 		struct sway_view *view = con->view;
+ 		con->pending.content_width =
+@@ -911,11 +1103,12 @@ static void floating_natural_resize(struct sway_container *con) {
+ 	}
+ }
+ 
+-void container_floating_resize_and_center(struct sway_container *con) {
++static void floating_resize_and_center(struct sway_container *con,
++		bool size_hints) {
+ 	struct sway_workspace *ws = con->pending.workspace;
+ 	if (!ws) {
+ 		// On scratchpad, just resize
+-		floating_natural_resize(con);
++		floating_natural_resize(con, size_hints);
+ 		return;
+ 	}
+ 
+@@ -930,7 +1123,7 @@ void container_floating_resize_and_center(struct sway_container *con) {
+ 		return;
+ 	}
+ 
+-	floating_natural_resize(con);
++	floating_natural_resize(con, size_hints);
+ 	if (!con->view) {
+ 		if (con->pending.width > ws->width || con->pending.height > ws->height) {
+ 			con->pending.x = ob.x + (ob.width - con->pending.width) / 2;
+@@ -957,6 +1150,10 @@ void container_floating_resize_and_center(struct sway_container *con) {
+ 	}
+ }
+ 
++void container_floating_resize_and_center(struct sway_container *con) {
++	floating_resize_and_center(con, false);
++}
++
+ void container_floating_set_default_size(struct sway_container *con) {
+ 	if (!sway_assert(con->pending.workspace, "Expected a container on a workspace")) {
+ 		return;
+@@ -968,6 +1165,14 @@ void container_floating_set_default_size(struct sway_container *con) {
+ 	struct wlr_box box;
+ 	workspace_get_box(con->pending.workspace, &box);
+ 
++	// Half the workspace's width and three quarters of its height are the
++	// proposal for a container sized from its size hints
++	struct sway_view_size_hints hints;
++	if (container_floating_get_size_hints(con, &hints)) {
++		floating_size_from_hints(con, &hints, box.width * 0.5, box.height * 0.75);
++		return;
++	}
++
+ 	double width = fmax(min_width, fmin(box.width * 0.5, max_width));
+ 	double height = fmax(min_height, fmin(box.height * 0.75, max_height));
+ 	if (!con->view) {
+@@ -1027,7 +1232,7 @@ void container_set_floating(struct sway_container *container, bool enable) {
+ 			}
+ 		}
+ 		container_floating_set_default_size(container);
+-		container_floating_resize_and_center(container);
++		floating_resize_and_center(container, true);
+ 		if (old_parent) {
+ 			container_reap_empty(old_parent);
+ 		}

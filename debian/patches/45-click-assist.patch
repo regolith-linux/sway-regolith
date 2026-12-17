@@ -1,0 +1,2322 @@
+Description: Click assist (secondary and hover click) and mouse keys per seat
+ The desktop's accessibility settings offer pointing aids for people who
+ can't operate mouse buttons precisely: a simulated secondary click
+ (holding the primary button), hover click (a click when the pointer
+ rests) and mouse keys (the numeric keypad drives the pointer). GNOME
+ Shell provides them in mutter; sway had only a per-keyboard mouse keys
+ without buttons (07-keyboard-accessibility.patch).
+ .
+ New seat settings, in the config file and at run time with swaymsg:
+ .
+   secondary_click enabled|disabled
+   secondary_click_delay <ms>                         (1200)
+   hover_click enabled|disabled
+   hover_click_delay <ms>                             (1200)
+   hover_click_threshold <px>                         (10)
+   hover_click_mode window|gesture
+   hover_click_type primary|double|secondary|middle|drag|none
+   hover_click_gesture single|double|secondary|drag left|right|up|down|none
+   mouse_keys enabled|disabled
+   mouse_keys_init_delay <ms>                         (300)
+   mouse_keys_accel_time <ms>                         (300)
+   mouse_keys_max_speed <px/s>                        (10)
+ .
+ They behave as in mutter. Holding the primary button for the delay
+ without moving adds a secondary click on release. Hover click clicks
+ where the pointer comes to rest, with the selected click type (window
+ mode) or the one picked by a short movement after the rest (gesture
+ mode); drag presses the button on one hover and releases it on the
+ next. Mouse keys acts while Num Lock is off: the direction keys move
+ the pointer with an initial delay and acceleration, keypad 5, 0, the
+ decimal key and + click, press, release and double-click the current
+ button, and /, * and - select it. The keys it takes reach neither
+ bindings nor clients. Generated clicks and motion go through sway's
+ normal pointer paths (focus, mouse bindings, title bar and floating
+ drags); mouse keys input counts as physical for the click aids.
+ get_seats reports every setting, the current hover click type and the
+ current mouse keys button.
+ .
+ Mouse keys moves from the keyboard to the seat, so this patch removes it
+ from 07-keyboard-accessibility.patch. The input <identifier> mouse_keys*
+ options remain as deprecated aliases: they apply to the seats of the
+ matching keyboards unless the seat sets the value itself, and mouse keys
+ enabled that way keeps the former default maximum speed of 1000 pixels
+ per second. get_inputs no longer reports them.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-02
+---
+ include/sway/commands.h           |  16 +
+ include/sway/config.h             |  27 ++
+ include/sway/input/mouse_keys.h   |  84 ++++++
+ include/sway/input/pointer_a11y.h | 145 +++++++++
+ include/sway/input/seat.h         |   5 +
+ sway/commands/input.c             |   4 +
+ sway/commands/input/mouse_keys.c  |  94 ++++++
+ sway/commands/seat.c              |  12 +
+ sway/commands/seat/click_assist.c | 211 +++++++++++++
+ sway/config/input.c               |  16 +
+ sway/config/seat.c                |  68 +++++
+ sway/input/cursor.c               |  12 +-
+ sway/input/keyboard.c             |   9 +
+ sway/input/mouse_keys.c           | 460 +++++++++++++++++++++++++++++
+ sway/input/pointer_a11y.c         | 476 ++++++++++++++++++++++++++++++
+ sway/input/seat.c                 |  42 +++
+ sway/ipc-json.c                   |  36 +++
+ sway/meson.build                  |   4 +
+ sway/sway-input.5.scd             | 105 ++++++-
+ sway/sway-ipc.7.scd               |  63 +++-
+ 20 files changed, 1884 insertions(+), 5 deletions(-)
+ create mode 100644 include/sway/input/mouse_keys.h
+ create mode 100644 include/sway/input/pointer_a11y.h
+ create mode 100644 sway/commands/input/mouse_keys.c
+ create mode 100644 sway/commands/seat/click_assist.c
+ create mode 100644 sway/input/mouse_keys.c
+ create mode 100644 sway/input/pointer_a11y.c
+
+diff --git a/include/sway/commands.h b/include/sway/commands.h
+index 269fb3f..82cca6e 100644
+--- a/include/sway/commands.h
++++ b/include/sway/commands.h
+@@ -265,6 +265,10 @@ sway_cmd input_cmd_map_from_region;
+ sway_cmd input_cmd_map_to_output;
+ sway_cmd input_cmd_map_to_region;
+ sway_cmd input_cmd_middle_emulation;
++sway_cmd input_cmd_mouse_keys;
++sway_cmd input_cmd_mouse_keys_accel_time;
++sway_cmd input_cmd_mouse_keys_init_delay;
++sway_cmd input_cmd_mouse_keys_max_speed;
+ sway_cmd input_cmd_natural_scroll;
+ sway_cmd input_cmd_pointer_accel;
+ sway_cmd input_cmd_rotation_angle;
+@@ -315,10 +319,22 @@ sway_cmd seat_cmd_attach;
+ sway_cmd seat_cmd_cursor;
+ sway_cmd seat_cmd_fallback;
+ sway_cmd seat_cmd_hide_cursor;
++sway_cmd seat_cmd_hover_click;
++sway_cmd seat_cmd_hover_click_delay;
++sway_cmd seat_cmd_hover_click_gesture;
++sway_cmd seat_cmd_hover_click_mode;
++sway_cmd seat_cmd_hover_click_threshold;
++sway_cmd seat_cmd_hover_click_type;
+ sway_cmd seat_cmd_idle_inhibit;
+ sway_cmd seat_cmd_idle_wake;
+ sway_cmd seat_cmd_keyboard_grouping;
++sway_cmd seat_cmd_mouse_keys;
++sway_cmd seat_cmd_mouse_keys_accel_time;
++sway_cmd seat_cmd_mouse_keys_init_delay;
++sway_cmd seat_cmd_mouse_keys_max_speed;
+ sway_cmd seat_cmd_pointer_constraint;
++sway_cmd seat_cmd_secondary_click;
++sway_cmd seat_cmd_secondary_click_delay;
+ sway_cmd seat_cmd_shortcuts_inhibitor;
+ sway_cmd seat_cmd_xcursor_theme;
+ 
+diff --git a/include/sway/config.h b/include/sway/config.h
+index 9698c4a..f1d4a41 100644
+--- a/include/sway/config.h
++++ b/include/sway/config.h
+@@ -16,6 +16,7 @@
+ #include "stringop.h"
+ #include "swaynag.h"
+ #include "tree/container.h"
++#include "sway/input/pointer_a11y.h"
+ #include "sway/input/tablet.h"
+ #include "sway/tree/root.h"
+ #include "wlr-layer-shell-unstable-v1-protocol.h"
+@@ -188,6 +189,13 @@ struct input_config {
+ 	int slow_keys;
+ 	int bounce_keys;
+ 
++	// Deprecated mouse keys options, applied to the seats of the matching
++	// keyboards (see mouse_keys_apply_config); INT_MIN when unset
++	int mouse_keys;
++	int mouse_keys_init_delay;
++	int mouse_keys_accel_time;
++	int mouse_keys_max_speed;
++
+ 	struct input_config_mapped_from_region *mapped_from_region;
+ 
+ 	enum input_config_mapped_to mapped_to;
+@@ -258,6 +266,25 @@ struct seat_config {
+ 		char *name;
+ 		int size;
+ 	} xcursor_theme;
++
++	// Click assistance; -1 means not set
++	int secondary_click; // 0 disabled, 1 enabled
++	int secondary_click_delay;
++	int hover_click; // 0 disabled, 1 enabled
++	int hover_click_delay;
++	int hover_click_threshold;
++	int hover_click_mode; // enum hover_click_mode
++	int hover_click_type; // enum hover_click_type
++	// Distinguishes each hover_click_type command; 0 while the type is unset
++	unsigned int hover_click_type_serial;
++	// enum hover_click_direction, indexed by enum hover_click_gesture
++	int hover_click_gesture[HOVER_CLICK_GESTURE_COUNT];
++
++	// Mouse keys; -1 means not set
++	int mouse_keys; // 0 disabled, 1 enabled
++	int mouse_keys_init_delay;
++	int mouse_keys_accel_time;
++	int mouse_keys_max_speed;
+ };
+ 
+ enum scale_filter_mode {
+diff --git a/include/sway/input/mouse_keys.h b/include/sway/input/mouse_keys.h
+new file mode 100644
+index 0000000..4fb48cf
+--- /dev/null
++++ b/include/sway/input/mouse_keys.h
+@@ -0,0 +1,84 @@
++#ifndef _SWAY_INPUT_MOUSE_KEYS_H
++#define _SWAY_INPUT_MOUSE_KEYS_H
++#include <stdbool.h>
++#include <stdint.h>
++#include <wayland-server-core.h>
++#include <xkbcommon/xkbcommon.h>
++
++/**
++ * Mouse keys: the numeric keypad drives the seat's pointer while Num Lock is
++ * off. Direction keys move it (with an initial delay, then accelerating up to
++ * a maximum speed), keypad 5, 0, decimal and + click, press, release and
++ * double-click the current button, and /, * and - select the primary, middle
++ * or secondary button as the current one.
++ */
++
++#define MOUSE_KEYS_DEFAULT_INIT_DELAY 300
++#define MOUSE_KEYS_DEFAULT_ACCEL_TIME 300
++#define MOUSE_KEYS_DEFAULT_MAX_SPEED 10
++// Default maximum speed when mouse keys is enabled with the deprecated
++// "input <identifier> mouse_keys" command, whose default it was.
++#define MOUSE_KEYS_INPUT_DEFAULT_MAX_SPEED 1000
++// Time between two pointer movements once the initial delay is over.
++#define MOUSE_KEYS_INTERVAL_MS 100
++
++struct sway_seat;
++struct seat_config;
++struct sway_keyboard;
++
++enum mouse_keys_button {
++	MOUSE_KEYS_BUTTON_PRIMARY,
++	MOUSE_KEYS_BUTTON_MIDDLE,
++	MOUSE_KEYS_BUTTON_SECONDARY,
++	MOUSE_KEYS_BUTTON_COUNT,
++};
++
++struct mouse_keys_settings {
++	bool enabled;
++	int init_delay; // ms, 0 or more
++	int accel_time; // ms, more than 0
++	int max_speed; // pixels per second, more than 0
++};
++
++struct sway_mouse_keys {
++	struct sway_seat *seat;
++	struct mouse_keys_settings settings;
++
++	enum mouse_keys_button button; // the current button
++	bool held[MOUSE_KEYS_BUTTON_COUNT]; // buttons mouse keys holds down
++
++	struct wl_event_source *move_timer;
++	bool moving; // a movement is under way (the timer is armed)
++	xkb_keysym_t move_key; // the direction key driving it
++	// Whether the first step of the movement has happened; then the start of
++	// the acceleration (the end of the initial delay) and the time of the
++	// last step, in ms.
++	bool accelerating;
++	uint32_t first_motion_time, last_motion_time;
++	int init_delay; // the initial delay of the movement under way
++};
++
++void mouse_keys_init(struct sway_mouse_keys *mouse_keys,
++	struct sway_seat *seat);
++
++void mouse_keys_finish(struct sway_mouse_keys *mouse_keys);
++
++/**
++ * Take the settings from a seat config; settings it leaves unset come from the
++ * deprecated input options of the seat's keyboards, then the defaults. Turning
++ * mouse keys off stops a movement and lets go of the buttons it holds.
++ */
++void mouse_keys_apply_config(struct sway_mouse_keys *mouse_keys,
++	const struct seat_config *seat_config);
++
++/**
++ * Whether mouse keys takes this key event, which then goes to neither key
++ * bindings nor clients. When act is false nothing is done; this is for the
++ * member keyboards of a keyboard group, whose events also reach the group.
++ */
++bool mouse_keys_handle_key(struct sway_mouse_keys *mouse_keys,
++	struct sway_keyboard *keyboard, uint32_t keycode, bool pressed, bool act);
++
++const char *mouse_keys_button_name(enum mouse_keys_button button);
++
++#endif
+diff --git a/include/sway/input/pointer_a11y.h b/include/sway/input/pointer_a11y.h
+new file mode 100644
+index 0000000..801d498
+--- /dev/null
++++ b/include/sway/input/pointer_a11y.h
+@@ -0,0 +1,145 @@
++#ifndef _SWAY_INPUT_POINTER_A11Y_H
++#define _SWAY_INPUT_POINTER_A11Y_H
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <wayland-server-core.h>
++#include <wayland-server-protocol.h>
++
++/**
++ * Pointer click assistance: a simulated secondary click from holding the
++ * primary button, and a hover (dwell) click performed when the pointer rests,
++ * either with a preselected click type ("window" mode) or with a click type
++ * chosen by a short pointer gesture after the rest ("gesture" mode).
++ */
++
++#define POINTER_A11Y_DEFAULT_DELAY 1200
++#define POINTER_A11Y_DEFAULT_THRESHOLD 10
++// How long the pointer has to stay put after its last motion before a hover
++// delay may begin.
++#define POINTER_A11Y_REST_CHECK_MS 100
++
++struct sway_seat;
++struct seat_config;
++
++enum hover_click_mode {
++	HOVER_CLICK_MODE_WINDOW,
++	HOVER_CLICK_MODE_GESTURE,
++};
++
++enum hover_click_type {
++	HOVER_CLICK_TYPE_PRIMARY,
++	HOVER_CLICK_TYPE_DOUBLE,
++	HOVER_CLICK_TYPE_SECONDARY,
++	HOVER_CLICK_TYPE_MIDDLE,
++	HOVER_CLICK_TYPE_DRAG,
++	HOVER_CLICK_TYPE_NONE,
++};
++
++/**
++ * The click types a gesture can select, in the order in which their
++ * directions are matched when several share one.
++ */
++enum hover_click_gesture {
++	HOVER_CLICK_GESTURE_SINGLE,
++	HOVER_CLICK_GESTURE_DOUBLE,
++	HOVER_CLICK_GESTURE_DRAG,
++	HOVER_CLICK_GESTURE_SECONDARY,
++	HOVER_CLICK_GESTURE_COUNT,
++};
++
++enum hover_click_direction {
++	HOVER_CLICK_DIRECTION_NONE,
++	HOVER_CLICK_DIRECTION_LEFT,
++	HOVER_CLICK_DIRECTION_RIGHT,
++	HOVER_CLICK_DIRECTION_UP,
++	HOVER_CLICK_DIRECTION_DOWN,
++};
++
++struct pointer_a11y_settings {
++	bool secondary_click;
++	int secondary_click_delay;
++	bool hover_click;
++	int hover_click_delay;
++	int hover_click_threshold;
++	enum hover_click_mode hover_click_mode;
++	enum hover_click_direction hover_click_gesture[HOVER_CLICK_GESTURE_COUNT];
++};
++
++enum hover_click_phase {
++	HOVER_CLICK_IDLE, // no hover timer running
++	HOVER_CLICK_DELAY, // the pointer rests; the hover delay runs
++	HOVER_CLICK_GESTURE, // gesture mode: the gesture period runs
++	HOVER_CLICK_COOLDOWN, // gesture mode: no hover until this delay ends
++};
++
++struct sway_pointer_a11y {
++	struct sway_seat *seat;
++	struct pointer_a11y_settings settings;
++
++	// The click type the next window-mode hover performs. It starts as the
++	// configured type and changes on its own after some clicks.
++	enum hover_click_type hover_click_type;
++	// Serial of the hover_click_type command last applied to the seat, so
++	// that unrelated seat commands don't undo those changes.
++	unsigned int hover_click_type_serial;
++
++	// Buttons held on the seat's physical pointer devices.
++	size_t physical_buttons;
++	// Pointer position after the last physical motion (layout coordinates).
++	double x, y;
++
++	// Simulated secondary click
++	struct wl_event_source *secondary_timer;
++	bool secondary_pending; // the delay runs
++	bool secondary_armed; // the delay elapsed with the primary button held
++	double secondary_x, secondary_y; // where the primary button went down
++	int secondary_threshold;
++
++	// Hover click
++	struct wl_event_source *rest_timer;
++	struct wl_event_source *hover_timer;
++	enum hover_click_phase phase;
++	double rest_x, rest_y; // the resting point
++	int hover_delay, hover_threshold; // values in force for this rest
++	bool dragging; // a hover drag holds the primary button down
++};
++
++void pointer_a11y_init(struct sway_pointer_a11y *a11y, struct sway_seat *seat);
++
++void pointer_a11y_finish(struct sway_pointer_a11y *a11y);
++
++/**
++ * Take the settings from a seat config. Disabling an aid cancels what it has
++ * pending and ends a hover drag; other changes apply from the next press or
++ * rest.
++ */
++void pointer_a11y_apply_config(struct sway_pointer_a11y *a11y,
++		const struct seat_config *seat_config);
++
++/**
++ * Notify of motion from a physical pointer device; x and y are the cursor
++ * position after the motion was applied.
++ */
++void pointer_a11y_handle_motion(struct sway_pointer_a11y *a11y,
++		double x, double y);
++
++/**
++ * Notify of a button event from a physical pointer device, after it has been
++ * dispatched.
++ */
++void pointer_a11y_handle_button(struct sway_pointer_a11y *a11y,
++		uint32_t button, enum wl_pointer_button_state state);
++
++// Names used by the seat commands and get_seats; parsers return -1 for an
++// unknown name.
++const char *hover_click_mode_name(enum hover_click_mode mode);
++int hover_click_mode_from_name(const char *name);
++const char *hover_click_type_name(enum hover_click_type type);
++int hover_click_type_from_name(const char *name);
++const char *hover_click_gesture_name(enum hover_click_gesture gesture);
++int hover_click_gesture_from_name(const char *name);
++const char *hover_click_direction_name(enum hover_click_direction direction);
++int hover_click_direction_from_name(const char *name);
++
++#endif
+diff --git a/include/sway/input/seat.h b/include/sway/input/seat.h
+index 0db5c1e..7c420d3 100644
+--- a/include/sway/input/seat.h
++++ b/include/sway/input/seat.h
+@@ -9,6 +9,8 @@
+ #include <wlr/util/edges.h>
+ #include "sway/config.h"
+ #include "sway/input/input-manager.h"
++#include "sway/input/mouse_keys.h"
++#include "sway/input/pointer_a11y.h"
+ #include "sway/input/tablet.h"
+ #include "sway/input/text_input.h"
+ 
+@@ -114,6 +116,9 @@ struct sway_seat {
+ 
+ 	uint32_t idle_inhibit_sources, idle_wake_sources;
+ 
++	struct sway_pointer_a11y pointer_a11y;
++	struct sway_mouse_keys mouse_keys;
++
+ 	list_t *deferred_bindings; // struct sway_binding
+ 
+ 	struct sway_input_method_relay im_relay;
+diff --git a/sway/commands/input.c b/sway/commands/input.c
+index b144dd6..150f110 100644
+--- a/sway/commands/input.c
++++ b/sway/commands/input.c
+@@ -24,6 +24,10 @@ static const struct cmd_handler input_handlers[] = {
+ 	{ "map_to_output", input_cmd_map_to_output },
+ 	{ "map_to_region", input_cmd_map_to_region },
+ 	{ "middle_emulation", input_cmd_middle_emulation },
++	{ "mouse_keys", input_cmd_mouse_keys },
++	{ "mouse_keys_accel_time", input_cmd_mouse_keys_accel_time },
++	{ "mouse_keys_init_delay", input_cmd_mouse_keys_init_delay },
++	{ "mouse_keys_max_speed", input_cmd_mouse_keys_max_speed },
+ 	{ "natural_scroll", input_cmd_natural_scroll },
+ 	{ "pointer_accel", input_cmd_pointer_accel },
+ 	{ "repeat_delay", input_cmd_repeat_delay },
+diff --git a/sway/commands/input/mouse_keys.c b/sway/commands/input/mouse_keys.c
+new file mode 100644
+index 0000000..763a86f
+--- /dev/null
++++ b/sway/commands/input/mouse_keys.c
+@@ -0,0 +1,94 @@
++#include <limits.h>
++#include <stdlib.h>
++#include <strings.h>
++#include "log.h"
++#include "sway/config.h"
++#include "sway/commands.h"
++
++/*
++ * Deprecated: mouse keys used to be a keyboard option. These commands are
++ * kept so that existing configurations keep working; the values apply to the
++ * seats of the keyboards they match, unless the seat sets them itself (see
++ * mouse_keys_apply_config).
++ */
++
++static struct cmd_results *get_input_config(const char *name, int argc,
++		struct input_config **ic) {
++	struct cmd_results *error = NULL;
++	if ((error = checkarg(argc, name, EXPECTED_EQUAL_TO, 1))) {
++		return error;
++	}
++	*ic = config->handler_context.input_config;
++	if (!*ic) {
++		return cmd_results_new(CMD_FAILURE, "No input device defined.");
++	}
++	sway_log(SWAY_INFO, "'input <identifier> %s' is deprecated, "
++		"use 'seat <name> %s' instead", name, name);
++	return NULL;
++}
++
++static struct cmd_results *parse_ms(const char *name, int argc, char **argv,
++		long min, const char *expected, int *value) {
++	struct input_config *ic;
++	struct cmd_results *error = get_input_config(name, argc, &ic);
++	if (error) {
++		return error;
++	}
++	char *end;
++	long parsed = strtol(argv[0], &end, 10);
++	if (end == argv[0] || *end || parsed < min || parsed > INT_MAX) {
++		return cmd_results_new(CMD_INVALID, "%s expects %s", name, expected);
++	}
++	*value = parsed;
++	return NULL;
++}
++
++struct cmd_results *input_cmd_mouse_keys(int argc, char **argv) {
++	struct input_config *ic;
++	struct cmd_results *error = get_input_config("mouse_keys", argc, &ic);
++	if (error) {
++		return error;
++	}
++	if (strcasecmp(argv[0], "enabled") == 0) {
++		ic->mouse_keys = 1;
++	} else if (strcasecmp(argv[0], "disabled") == 0) {
++		ic->mouse_keys = 0;
++	} else {
++		return cmd_results_new(CMD_INVALID,
++			"Expected 'mouse_keys enabled|disabled'");
++	}
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *input_cmd_mouse_keys_init_delay(int argc, char **argv) {
++	int value = 0;
++	struct cmd_results *error = parse_ms("mouse_keys_init_delay", argc, argv,
++		0, "a non-negative number of milliseconds", &value);
++	if (error) {
++		return error;
++	}
++	config->handler_context.input_config->mouse_keys_init_delay = value;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *input_cmd_mouse_keys_accel_time(int argc, char **argv) {
++	int value = 0;
++	struct cmd_results *error = parse_ms("mouse_keys_accel_time", argc, argv,
++		0, "a non-negative number of milliseconds", &value);
++	if (error) {
++		return error;
++	}
++	config->handler_context.input_config->mouse_keys_accel_time = value;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *input_cmd_mouse_keys_max_speed(int argc, char **argv) {
++	int value = 0;
++	struct cmd_results *error = parse_ms("mouse_keys_max_speed", argc, argv,
++		1, "at least 1 pixel per second", &value);
++	if (error) {
++		return error;
++	}
++	config->handler_context.input_config->mouse_keys_max_speed = value;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
+diff --git a/sway/commands/seat.c b/sway/commands/seat.c
+index 2d197b6..1a60c77 100644
+--- a/sway/commands/seat.c
++++ b/sway/commands/seat.c
+@@ -18,10 +18,22 @@ static const struct cmd_handler seat_handlers[] = {
+ 	{ "attach", seat_cmd_attach },
+ 	{ "fallback", seat_cmd_fallback },
+ 	{ "hide_cursor", seat_cmd_hide_cursor },
++	{ "hover_click", seat_cmd_hover_click },
++	{ "hover_click_delay", seat_cmd_hover_click_delay },
++	{ "hover_click_gesture", seat_cmd_hover_click_gesture },
++	{ "hover_click_mode", seat_cmd_hover_click_mode },
++	{ "hover_click_threshold", seat_cmd_hover_click_threshold },
++	{ "hover_click_type", seat_cmd_hover_click_type },
+ 	{ "idle_inhibit", seat_cmd_idle_inhibit },
+ 	{ "idle_wake", seat_cmd_idle_wake },
+ 	{ "keyboard_grouping", seat_cmd_keyboard_grouping },
++	{ "mouse_keys", seat_cmd_mouse_keys },
++	{ "mouse_keys_accel_time", seat_cmd_mouse_keys_accel_time },
++	{ "mouse_keys_init_delay", seat_cmd_mouse_keys_init_delay },
++	{ "mouse_keys_max_speed", seat_cmd_mouse_keys_max_speed },
+ 	{ "pointer_constraint", seat_cmd_pointer_constraint },
++	{ "secondary_click", seat_cmd_secondary_click },
++	{ "secondary_click_delay", seat_cmd_secondary_click_delay },
+ 	{ "shortcuts_inhibitor", seat_cmd_shortcuts_inhibitor },
+ 	{ "xcursor_theme", seat_cmd_xcursor_theme },
+ };
+diff --git a/sway/commands/seat/click_assist.c b/sway/commands/seat/click_assist.c
+new file mode 100644
+index 0000000..21efd2f
+--- /dev/null
++++ b/sway/commands/seat/click_assist.c
+@@ -0,0 +1,211 @@
++#include <ctype.h>
++#include <errno.h>
++#include <limits.h>
++#include <stdlib.h>
++#include <string.h>
++#include "sway/commands.h"
++#include "sway/config.h"
++#include "sway/input/pointer_a11y.h"
++
++// Each hover_click_type command gets its own serial, so that the seat takes
++// the type over even when it equals the configured one.
++static unsigned int hover_click_type_serial = 0;
++
++static struct cmd_results *check_args(const char *name, int argc,
++		int expected) {
++	struct cmd_results *error = NULL;
++	if ((error = checkarg(argc, name, EXPECTED_EQUAL_TO, expected))) {
++		return error;
++	}
++	if (!config->handler_context.seat_config) {
++		return cmd_results_new(CMD_FAILURE, "No seat defined");
++	}
++	return NULL;
++}
++
++// enabled|disabled -> 1|0
++static struct cmd_results *parse_state(const char *name, int argc,
++		char **argv, int *state) {
++	struct cmd_results *error = check_args(name, argc, 1);
++	if (error) {
++		return error;
++	}
++	if (strcmp(argv[0], "enabled") == 0) {
++		*state = 1;
++	} else if (strcmp(argv[0], "disabled") == 0) {
++		*state = 0;
++	} else {
++		return cmd_results_new(CMD_INVALID,
++			"Expected '%s enabled|disabled'", name);
++	}
++	return NULL;
++}
++
++// A plain decimal integer of at least min that fits an int.
++static struct cmd_results *parse_int(const char *name, int argc, char **argv,
++		long min, int *value) {
++	struct cmd_results *error = check_args(name, argc, 1);
++	if (error) {
++		return error;
++	}
++	const char *str = argv[0];
++	bool digits = *str != '\0';
++	for (const char *c = str; *c; c++) {
++		digits = digits && isdigit((unsigned char)*c);
++	}
++	errno = 0;
++	long parsed = digits ? strtol(str, NULL, 10) : -1;
++	if (!digits || errno == ERANGE || parsed < min || parsed > INT_MAX) {
++		return cmd_results_new(CMD_INVALID, min > 0 ?
++			"Expected '%s <integer greater than 0>'" :
++			"Expected '%s <integer, 0 or more>'", name);
++	}
++	*value = parsed;
++	return NULL;
++}
++
++struct cmd_results *seat_cmd_secondary_click(int argc, char **argv) {
++	int state = 0;
++	struct cmd_results *error =
++		parse_state("secondary_click", argc, argv, &state);
++	if (error) {
++		return error;
++	}
++	config->handler_context.seat_config->secondary_click = state;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *seat_cmd_secondary_click_delay(int argc, char **argv) {
++	int delay = 0;
++	struct cmd_results *error =
++		parse_int("secondary_click_delay", argc, argv, 1, &delay);
++	if (error) {
++		return error;
++	}
++	config->handler_context.seat_config->secondary_click_delay = delay;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *seat_cmd_hover_click(int argc, char **argv) {
++	int state = 0;
++	struct cmd_results *error = parse_state("hover_click", argc, argv, &state);
++	if (error) {
++		return error;
++	}
++	config->handler_context.seat_config->hover_click = state;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *seat_cmd_hover_click_delay(int argc, char **argv) {
++	int delay = 0;
++	struct cmd_results *error =
++		parse_int("hover_click_delay", argc, argv, 1, &delay);
++	if (error) {
++		return error;
++	}
++	config->handler_context.seat_config->hover_click_delay = delay;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *seat_cmd_hover_click_threshold(int argc, char **argv) {
++	int threshold = 0;
++	struct cmd_results *error =
++		parse_int("hover_click_threshold", argc, argv, 0, &threshold);
++	if (error) {
++		return error;
++	}
++	config->handler_context.seat_config->hover_click_threshold = threshold;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *seat_cmd_hover_click_mode(int argc, char **argv) {
++	struct cmd_results *error = check_args("hover_click_mode", argc, 1);
++	if (error) {
++		return error;
++	}
++	int mode = hover_click_mode_from_name(argv[0]);
++	if (mode < 0) {
++		return cmd_results_new(CMD_INVALID,
++			"Expected 'hover_click_mode window|gesture'");
++	}
++	config->handler_context.seat_config->hover_click_mode = mode;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *seat_cmd_hover_click_type(int argc, char **argv) {
++	struct cmd_results *error = check_args("hover_click_type", argc, 1);
++	if (error) {
++		return error;
++	}
++	int type = hover_click_type_from_name(argv[0]);
++	if (type < 0) {
++		return cmd_results_new(CMD_INVALID, "Expected 'hover_click_type "
++			"primary|double|secondary|middle|drag|none'");
++	}
++	if (++hover_click_type_serial == 0) {
++		++hover_click_type_serial; // 0 means unset
++	}
++	struct seat_config *sc = config->handler_context.seat_config;
++	sc->hover_click_type = type;
++	sc->hover_click_type_serial = hover_click_type_serial;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *seat_cmd_mouse_keys(int argc, char **argv) {
++	int state = 0;
++	struct cmd_results *error = parse_state("mouse_keys", argc, argv, &state);
++	if (error) {
++		return error;
++	}
++	config->handler_context.seat_config->mouse_keys = state;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *seat_cmd_mouse_keys_init_delay(int argc, char **argv) {
++	int delay = 0;
++	struct cmd_results *error =
++		parse_int("mouse_keys_init_delay", argc, argv, 0, &delay);
++	if (error) {
++		return error;
++	}
++	config->handler_context.seat_config->mouse_keys_init_delay = delay;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *seat_cmd_mouse_keys_accel_time(int argc, char **argv) {
++	int time = 0;
++	struct cmd_results *error =
++		parse_int("mouse_keys_accel_time", argc, argv, 1, &time);
++	if (error) {
++		return error;
++	}
++	config->handler_context.seat_config->mouse_keys_accel_time = time;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *seat_cmd_mouse_keys_max_speed(int argc, char **argv) {
++	int speed = 0;
++	struct cmd_results *error =
++		parse_int("mouse_keys_max_speed", argc, argv, 1, &speed);
++	if (error) {
++		return error;
++	}
++	config->handler_context.seat_config->mouse_keys_max_speed = speed;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *seat_cmd_hover_click_gesture(int argc, char **argv) {
++	struct cmd_results *error = check_args("hover_click_gesture", argc, 2);
++	if (error) {
++		return error;
++	}
++	int gesture = hover_click_gesture_from_name(argv[0]);
++	int direction = hover_click_direction_from_name(argv[1]);
++	if (gesture < 0 || direction < 0) {
++		return cmd_results_new(CMD_INVALID, "Expected 'hover_click_gesture "
++			"single|double|secondary|drag left|right|up|down|none'");
++	}
++	config->handler_context.seat_config->hover_click_gesture[gesture] =
++		direction;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
+diff --git a/sway/config/input.c b/sway/config/input.c
+index 64d777d..b15ebe4 100644
+--- a/sway/config/input.c
++++ b/sway/config/input.c
+@@ -47,6 +47,10 @@ struct input_config *new_input_config(const char* identifier) {
+ 	input->sticky_keys_two_key_off = INT_MIN;
+ 	input->slow_keys = INT_MIN;
+ 	input->bounce_keys = INT_MIN;
++	input->mouse_keys = INT_MIN;
++	input->mouse_keys_init_delay = INT_MIN;
++	input->mouse_keys_accel_time = INT_MIN;
++	input->mouse_keys_max_speed = INT_MIN;
+ 	input->xkb_file_is_set = false;
+ 	input->tools = create_list();
+ 
+@@ -160,6 +164,18 @@ void merge_input_config(struct input_config *dst, struct input_config *src) {
+ 	if (src->bounce_keys != INT_MIN) {
+ 		dst->bounce_keys = src->bounce_keys;
+ 	}
++	if (src->mouse_keys != INT_MIN) {
++		dst->mouse_keys = src->mouse_keys;
++	}
++	if (src->mouse_keys_init_delay != INT_MIN) {
++		dst->mouse_keys_init_delay = src->mouse_keys_init_delay;
++	}
++	if (src->mouse_keys_accel_time != INT_MIN) {
++		dst->mouse_keys_accel_time = src->mouse_keys_accel_time;
++	}
++	if (src->mouse_keys_max_speed != INT_MIN) {
++		dst->mouse_keys_max_speed = src->mouse_keys_max_speed;
++	}
+ 	if (src->mapped_from_region) {
+ 		free(dst->mapped_from_region);
+ 		dst->mapped_from_region =
+diff --git a/sway/config/seat.c b/sway/config/seat.c
+index f232618..2ba706e 100644
+--- a/sway/config/seat.c
++++ b/sway/config/seat.c
+@@ -35,6 +35,23 @@ struct seat_config *new_seat_config(const char* name) {
+ 	seat->xcursor_theme.name = NULL;
+ 	seat->xcursor_theme.size = 24;
+ 
++	seat->secondary_click = -1;
++	seat->secondary_click_delay = -1;
++	seat->hover_click = -1;
++	seat->hover_click_delay = -1;
++	seat->hover_click_threshold = -1;
++	seat->hover_click_mode = -1;
++	seat->hover_click_type = -1;
++	seat->hover_click_type_serial = 0;
++	for (int i = 0; i < HOVER_CLICK_GESTURE_COUNT; i++) {
++		seat->hover_click_gesture[i] = -1;
++	}
++
++	seat->mouse_keys = -1;
++	seat->mouse_keys_init_delay = -1;
++	seat->mouse_keys_accel_time = -1;
++	seat->mouse_keys_max_speed = -1;
++
+ 	return seat;
+ }
+ 
+@@ -179,6 +196,57 @@ void merge_seat_config(struct seat_config *dest, struct seat_config *source) {
+ 	if (source->idle_wake_sources != UINT32_MAX) {
+ 		dest->idle_wake_sources = source->idle_wake_sources;
+ 	}
++
++	if (source->secondary_click != -1) {
++		dest->secondary_click = source->secondary_click;
++	}
++
++	if (source->secondary_click_delay != -1) {
++		dest->secondary_click_delay = source->secondary_click_delay;
++	}
++
++	if (source->hover_click != -1) {
++		dest->hover_click = source->hover_click;
++	}
++
++	if (source->hover_click_delay != -1) {
++		dest->hover_click_delay = source->hover_click_delay;
++	}
++
++	if (source->hover_click_threshold != -1) {
++		dest->hover_click_threshold = source->hover_click_threshold;
++	}
++
++	if (source->hover_click_mode != -1) {
++		dest->hover_click_mode = source->hover_click_mode;
++	}
++
++	if (source->hover_click_type != -1) {
++		dest->hover_click_type = source->hover_click_type;
++		dest->hover_click_type_serial = source->hover_click_type_serial;
++	}
++
++	for (int i = 0; i < HOVER_CLICK_GESTURE_COUNT; i++) {
++		if (source->hover_click_gesture[i] != -1) {
++			dest->hover_click_gesture[i] = source->hover_click_gesture[i];
++		}
++	}
++
++	if (source->mouse_keys != -1) {
++		dest->mouse_keys = source->mouse_keys;
++	}
++
++	if (source->mouse_keys_init_delay != -1) {
++		dest->mouse_keys_init_delay = source->mouse_keys_init_delay;
++	}
++
++	if (source->mouse_keys_accel_time != -1) {
++		dest->mouse_keys_accel_time = source->mouse_keys_accel_time;
++	}
++
++	if (source->mouse_keys_max_speed != -1) {
++		dest->mouse_keys_max_speed = source->mouse_keys_max_speed;
++	}
+ }
+ 
+ struct seat_config *copy_seat_config(struct seat_config *seat) {
+diff --git a/sway/input/cursor.c b/sway/input/cursor.c
+index 1fd57ec..7612190 100644
+--- a/sway/input/cursor.c
++++ b/sway/input/cursor.c
+@@ -301,8 +301,10 @@ void pointer_motion(struct sway_cursor *cursor, uint32_t time_msec,
+ 		cursor->seat->wlr_seat, (uint64_t)time_msec * 1000,
+ 		dx, dy, dx_unaccel, dy_unaccel);
+ 
+-	// Only apply pointer constraints to real pointer input.
+-	if (cursor->active_constraint && device->type == WLR_INPUT_DEVICE_POINTER) {
++	// Only apply pointer constraints to real pointer input, and to the
++	// motion mouse keys makes (which comes without a device).
++	if (cursor->active_constraint &&
++			(!device || device->type == WLR_INPUT_DEVICE_POINTER)) {
+ 		struct wlr_surface *surface = NULL;
+ 		double sx, sy;
+ 		node_at_coords(cursor->seat,
+@@ -335,6 +337,8 @@ static void handle_pointer_motion_relative(
+ 
+ 	pointer_motion(cursor, e->time_msec, &e->pointer->base, e->delta_x,
+ 		e->delta_y, e->unaccel_dx, e->unaccel_dy);
++	pointer_a11y_handle_motion(&cursor->seat->pointer_a11y,
++		cursor->cursor->x, cursor->cursor->y);
+ }
+ 
+ static void handle_pointer_motion_absolute(
+@@ -353,6 +357,8 @@ static void handle_pointer_motion_absolute(
+ 
+ 	pointer_motion(cursor, event->time_msec, &event->pointer->base, dx, dy,
+ 		dx, dy);
++	pointer_a11y_handle_motion(&cursor->seat->pointer_a11y,
++		cursor->cursor->x, cursor->cursor->y);
+ }
+ 
+ void dispatch_cursor_button(struct sway_cursor *cursor,
+@@ -382,6 +388,8 @@ static void handle_pointer_button(struct wl_listener *listener, void *data) {
+ 	cursor_handle_activity_from_device(cursor, &event->pointer->base);
+ 	dispatch_cursor_button(cursor, &event->pointer->base,
+ 			event->time_msec, event->button, event->state);
++	pointer_a11y_handle_button(&cursor->seat->pointer_a11y,
++		event->button, event->state);
+ }
+ 
+ void dispatch_cursor_axis(struct sway_cursor *cursor,
+diff --git a/sway/input/keyboard.c b/sway/input/keyboard.c
+index 9d60ee4..b37625e 100644
+--- a/sway/input/keyboard.c
++++ b/sway/input/keyboard.c
+@@ -592,6 +592,15 @@ void sway_keyboard_handle_key(struct sway_keyboard *keyboard,
+ 	struct key_info keyinfo;
+ 	update_keyboard_state(keyboard, event->keycode, event->state, &keyinfo);
+ 
++	// Keys mouse keys takes reach neither bindings nor clients. The member
++	// keyboards of a group only check this: the group's keyboard acts.
++	if (mouse_keys_handle_key(&seat->mouse_keys, keyboard, event->keycode,
++			event->state == WL_KEYBOARD_KEY_STATE_PRESSED,
++			keyboard->wlr->group == NULL)) {
++		free(device_identifier);
++		return;
++	}
++
+ 	bool handled = false;
+ 	// Identify active release binding
+ 	struct sway_binding *binding_released = NULL;
+diff --git a/sway/input/mouse_keys.c b/sway/input/mouse_keys.c
+new file mode 100644
+index 0000000..3546ef1
+--- /dev/null
++++ b/sway/input/mouse_keys.c
+@@ -0,0 +1,460 @@
++#include <limits.h>
++#include <linux/input-event-codes.h>
++#include <math.h>
++#include <time.h>
++#include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_keyboard.h>
++#include <wlr/types/wlr_seat.h>
++#include <xkbcommon/xkbcommon-keysyms.h>
++#include <xkbcommon/xkbcommon-names.h>
++#include "log.h"
++#include "sway/config.h"
++#include "sway/input/cursor.h"
++#include "sway/input/input-manager.h"
++#include "sway/input/keyboard.h"
++#include "sway/input/mouse_keys.h"
++#include "sway/input/pointer_a11y.h"
++#include "sway/input/seat.h"
++#include "sway/server.h"
++
++// Exponent of the acceleration curve.
++#define MOUSE_KEYS_CURVE (1.0 + 50.0 * 0.001)
++
++static const char *const button_names[] = {
++	[MOUSE_KEYS_BUTTON_PRIMARY] = "primary",
++	[MOUSE_KEYS_BUTTON_MIDDLE] = "middle",
++	[MOUSE_KEYS_BUTTON_SECONDARY] = "secondary",
++};
++
++static const uint32_t button_codes[] = {
++	[MOUSE_KEYS_BUTTON_PRIMARY] = BTN_LEFT,
++	[MOUSE_KEYS_BUTTON_MIDDLE] = BTN_MIDDLE,
++	[MOUSE_KEYS_BUTTON_SECONDARY] = BTN_RIGHT,
++};
++
++const char *mouse_keys_button_name(enum mouse_keys_button button) {
++	return button_names[button];
++}
++
++static uint32_t now_msec(void) {
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++// The deprecated "input <identifier> mouse_keys*" options; INT_MIN when unset.
++struct input_options {
++	int enabled, init_delay, accel_time, max_speed;
++};
++
++/**
++ * Collect the input options of the seat's keyboards: each value comes from the
++ * first keyboard that sets it.
++ */
++static void get_input_options(struct sway_seat *seat,
++		struct input_options *options) {
++	*options = (struct input_options){ INT_MIN, INT_MIN, INT_MIN, INT_MIN };
++	if (!seat) {
++		return;
++	}
++	struct sway_seat_device *seat_device;
++	wl_list_for_each(seat_device, &seat->devices, link) {
++		struct sway_input_device *device = seat_device->input_device;
++		if (device->wlr_device->type != WLR_INPUT_DEVICE_KEYBOARD) {
++			continue;
++		}
++		struct input_config *ic = input_device_get_config(device);
++		if (!ic) {
++			continue;
++		}
++		if (options->enabled == INT_MIN) {
++			options->enabled = ic->mouse_keys;
++		}
++		if (options->init_delay == INT_MIN) {
++			options->init_delay = ic->mouse_keys_init_delay;
++		}
++		if (options->accel_time == INT_MIN) {
++			options->accel_time = ic->mouse_keys_accel_time;
++		}
++		if (options->max_speed == INT_MIN) {
++			options->max_speed = ic->mouse_keys_max_speed;
++		}
++	}
++}
++
++/**
++ * The seat's own settings come first, then the deprecated input options of
++ * its keyboards, then the defaults.
++ */
++static void settings_from_config(struct mouse_keys_settings *settings,
++		const struct seat_config *sc, struct sway_seat *seat) {
++	struct input_options in;
++	get_input_options(seat, &in);
++
++	bool seat_enables = sc && sc->mouse_keys != -1;
++	bool input_enables = !seat_enables && in.enabled == 1;
++	settings->enabled = seat_enables ? sc->mouse_keys == 1 : input_enables;
++
++	if (sc && sc->mouse_keys_init_delay >= 0) {
++		settings->init_delay = sc->mouse_keys_init_delay;
++	} else if (in.init_delay >= 0) {
++		settings->init_delay = in.init_delay;
++	} else {
++		settings->init_delay = MOUSE_KEYS_DEFAULT_INIT_DELAY;
++	}
++
++	if (sc && sc->mouse_keys_accel_time > 0) {
++		settings->accel_time = sc->mouse_keys_accel_time;
++	} else if (in.accel_time >= 0) {
++		// The input option allowed 0: full speed at once
++		settings->accel_time = in.accel_time > 0 ? in.accel_time : 1;
++	} else {
++		settings->accel_time = MOUSE_KEYS_DEFAULT_ACCEL_TIME;
++	}
++
++	if (sc && sc->mouse_keys_max_speed > 0) {
++		settings->max_speed = sc->mouse_keys_max_speed;
++	} else if (in.max_speed > 0) {
++		settings->max_speed = in.max_speed;
++	} else if (input_enables) {
++		// Keep the default of the input option it was switched on with
++		settings->max_speed = MOUSE_KEYS_INPUT_DEFAULT_MAX_SPEED;
++	} else {
++		settings->max_speed = MOUSE_KEYS_DEFAULT_MAX_SPEED;
++	}
++}
++
++/**
++ * Mouse keys' button and motion events go through the same paths as those of
++ * a physical pointer, and the click assistance aids see them as physical.
++ */
++static void emit_button(struct sway_mouse_keys *mouse_keys,
++		enum mouse_keys_button button, enum wl_pointer_button_state state) {
++	struct sway_seat *seat = mouse_keys->seat;
++	struct sway_cursor *cursor = seat->cursor;
++	uint32_t code = button_codes[button];
++	if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
++		cursor->pressed_button_count++;
++	} else if (cursor->pressed_button_count > 0) {
++		cursor->pressed_button_count--;
++	}
++	cursor_handle_activity_from_idle_source(cursor, IDLE_SOURCE_POINTER);
++	dispatch_cursor_button(cursor, NULL, now_msec(), code, state);
++	wlr_seat_pointer_notify_frame(seat->wlr_seat);
++	pointer_a11y_handle_button(&seat->pointer_a11y, code, state);
++}
++
++static void button_press(struct sway_mouse_keys *mouse_keys) {
++	enum mouse_keys_button button = mouse_keys->button;
++	if (mouse_keys->held[button]) {
++		return;
++	}
++	mouse_keys->held[button] = true;
++	emit_button(mouse_keys, button, WL_POINTER_BUTTON_STATE_PRESSED);
++}
++
++static void button_release(struct sway_mouse_keys *mouse_keys) {
++	enum mouse_keys_button button = mouse_keys->button;
++	if (!mouse_keys->held[button]) {
++		return;
++	}
++	mouse_keys->held[button] = false;
++	emit_button(mouse_keys, button, WL_POINTER_BUTTON_STATE_RELEASED);
++}
++
++static void button_click(struct sway_mouse_keys *mouse_keys) {
++	button_press(mouse_keys);
++	button_release(mouse_keys);
++}
++
++static void release_all(struct sway_mouse_keys *mouse_keys) {
++	for (int i = 0; i < MOUSE_KEYS_BUTTON_COUNT; i++) {
++		mouse_keys->button = i;
++		button_release(mouse_keys);
++	}
++	mouse_keys->button = MOUSE_KEYS_BUTTON_PRIMARY;
++}
++
++// How many pixels per unit of direction the movement made now covers.
++static double speed_factor(struct sway_mouse_keys *mouse_keys, uint32_t time) {
++	if (!mouse_keys->accelerating) {
++		// Acceleration starts once the initial delay is over.
++		mouse_keys->accelerating = true;
++		mouse_keys->first_motion_time = time + mouse_keys->init_delay;
++		mouse_keys->last_motion_time = mouse_keys->first_motion_time;
++		return 1.0;
++	}
++
++	// The millisecond clock wraps around; differences stay small
++	int32_t init_time = (int32_t)(time - mouse_keys->first_motion_time);
++	int32_t delta_t = (int32_t)(time - mouse_keys->last_motion_time);
++	if (delta_t < 0) {
++		return 0.0;
++	}
++
++	const struct mouse_keys_settings *s = &mouse_keys->settings;
++	double speed;
++	if (init_time < s->accel_time) {
++		double curve_factor = s->max_speed / pow(s->accel_time, MOUSE_KEYS_CURVE);
++		speed = curve_factor * pow(init_time > 0 ? init_time : 0,
++			MOUSE_KEYS_CURVE) * delta_t / 1000.0;
++	} else {
++		speed = (double)s->max_speed * delta_t / 1000.0;
++	}
++	mouse_keys->last_motion_time = time;
++	return speed;
++}
++
++static void move_pointer(struct sway_mouse_keys *mouse_keys, int dx, int dy) {
++	uint32_t time = now_msec();
++	double speed = speed_factor(mouse_keys, time);
++	// Any fraction of a pixel counts as a whole one.
++	double mx = dx < 0 ? floor(dx * speed) : ceil(dx * speed);
++	double my = dy < 0 ? floor(dy * speed) : ceil(dy * speed);
++	if (mx == 0 && my == 0) {
++		return;
++	}
++
++	struct sway_seat *seat = mouse_keys->seat;
++	struct sway_cursor *cursor = seat->cursor;
++	cursor_handle_activity_from_idle_source(cursor, IDLE_SOURCE_POINTER);
++	pointer_motion(cursor, time, NULL, mx, my, mx, my);
++	wlr_seat_pointer_notify_frame(seat->wlr_seat);
++	pointer_a11y_handle_motion(&seat->pointer_a11y,
++		cursor->cursor->x, cursor->cursor->y);
++}
++
++static void key_direction(xkb_keysym_t sym, int *dx, int *dy) {
++	*dx = *dy = 0;
++	switch (sym) {
++	case XKB_KEY_KP_Home:
++	case XKB_KEY_KP_7:
++	case XKB_KEY_KP_Up:
++	case XKB_KEY_KP_8:
++	case XKB_KEY_KP_Page_Up:
++	case XKB_KEY_KP_9:
++		*dy = -1;
++		break;
++	case XKB_KEY_KP_End:
++	case XKB_KEY_KP_1:
++	case XKB_KEY_KP_Down:
++	case XKB_KEY_KP_2:
++	case XKB_KEY_KP_Page_Down:
++	case XKB_KEY_KP_3:
++		*dy = 1;
++		break;
++	default:
++		break;
++	}
++	switch (sym) {
++	case XKB_KEY_KP_Home:
++	case XKB_KEY_KP_7:
++	case XKB_KEY_KP_Left:
++	case XKB_KEY_KP_4:
++	case XKB_KEY_KP_End:
++	case XKB_KEY_KP_1:
++		*dx = -1;
++		break;
++	case XKB_KEY_KP_Page_Up:
++	case XKB_KEY_KP_9:
++	case XKB_KEY_KP_Right:
++	case XKB_KEY_KP_6:
++	case XKB_KEY_KP_Page_Down:
++	case XKB_KEY_KP_3:
++		*dx = 1;
++		break;
++	default:
++		break;
++	}
++}
++
++static void timer_set(struct sway_mouse_keys *mouse_keys, int ms) {
++	// A zero timeout would disarm the timer.
++	wl_event_source_timer_update(mouse_keys->move_timer, ms > 0 ? ms : 1);
++}
++
++// One step of a movement: move, and schedule the next step.
++static void move_step(struct sway_mouse_keys *mouse_keys) {
++	mouse_keys->moving = true;
++	timer_set(mouse_keys, mouse_keys->accelerating ?
++		MOUSE_KEYS_INTERVAL_MS : mouse_keys->init_delay);
++	int dx, dy;
++	key_direction(mouse_keys->move_key, &dx, &dy);
++	if (dx != 0 || dy != 0) {
++		move_pointer(mouse_keys, dx, dy);
++	}
++}
++
++static int handle_move_timer(void *data) {
++	struct sway_mouse_keys *mouse_keys = data;
++	if (mouse_keys->moving) {
++		move_step(mouse_keys);
++	}
++	return 0;
++}
++
++static void move_stop(struct sway_mouse_keys *mouse_keys) {
++	mouse_keys->moving = false;
++	mouse_keys->accelerating = false;
++	if (mouse_keys->move_timer) {
++		wl_event_source_timer_update(mouse_keys->move_timer, 0);
++	}
++}
++
++static void move_start(struct sway_mouse_keys *mouse_keys, xkb_keysym_t sym) {
++	mouse_keys->move_key = sym;
++	if (mouse_keys->moving) {
++		return;
++	}
++	mouse_keys->init_delay = mouse_keys->settings.init_delay;
++	move_step(mouse_keys);
++}
++
++static bool is_direction_key(xkb_keysym_t sym) {
++	int dx, dy;
++	key_direction(sym, &dx, &dy);
++	return dx != 0 || dy != 0;
++}
++
++// Keys whose release mouse keys takes (and which stop a movement).
++static bool is_keypad_key(xkb_keysym_t sym) {
++	switch (sym) {
++	case XKB_KEY_KP_0:
++	case XKB_KEY_KP_5:
++	case XKB_KEY_KP_Add:
++	case XKB_KEY_KP_Begin:
++	case XKB_KEY_KP_Decimal:
++	case XKB_KEY_KP_Delete:
++	case XKB_KEY_KP_Divide:
++	case XKB_KEY_KP_Insert:
++	case XKB_KEY_KP_Multiply:
++	case XKB_KEY_KP_Subtract:
++		return true;
++	default:
++		return is_direction_key(sym);
++	}
++}
++
++static bool num_lock_active(struct sway_keyboard *keyboard) {
++	struct xkb_state *state = keyboard->wlr->xkb_state;
++	return state && xkb_state_mod_name_is_active(state, XKB_MOD_NAME_NUM,
++		XKB_STATE_MODS_LOCKED) > 0;
++}
++
++static bool handle_press(struct sway_mouse_keys *mouse_keys,
++		xkb_keysym_t sym, bool act) {
++	switch (sym) {
++	case XKB_KEY_KP_Divide:
++		if (act) {
++			mouse_keys->button = MOUSE_KEYS_BUTTON_PRIMARY;
++		}
++		return true;
++	case XKB_KEY_KP_Multiply:
++		if (act) {
++			mouse_keys->button = MOUSE_KEYS_BUTTON_MIDDLE;
++		}
++		return true;
++	case XKB_KEY_KP_Subtract:
++		if (act) {
++			mouse_keys->button = MOUSE_KEYS_BUTTON_SECONDARY;
++		}
++		return true;
++	case XKB_KEY_KP_Begin:
++	case XKB_KEY_KP_5:
++		if (act) {
++			button_click(mouse_keys);
++		}
++		return true;
++	case XKB_KEY_KP_Insert:
++	case XKB_KEY_KP_0:
++		if (act) {
++			button_press(mouse_keys);
++		}
++		return true;
++	case XKB_KEY_KP_Decimal:
++	case XKB_KEY_KP_Delete:
++		if (act) {
++			button_release(mouse_keys);
++		}
++		return true;
++	case XKB_KEY_KP_Add:
++		if (act) {
++			button_click(mouse_keys);
++			button_click(mouse_keys);
++		}
++		return true;
++	default:
++		break;
++	}
++	if (is_direction_key(sym)) {
++		if (act) {
++			move_start(mouse_keys, sym);
++		}
++		return true;
++	}
++	return false;
++}
++
++bool mouse_keys_handle_key(struct sway_mouse_keys *mouse_keys,
++		struct sway_keyboard *keyboard, uint32_t keycode, bool pressed,
++		bool act) {
++	if (!mouse_keys->settings.enabled || !keyboard->wlr->xkb_state) {
++		return false;
++	}
++	// Any key press interrupts a movement; a direction key starts it anew.
++	if (pressed && act) {
++		move_stop(mouse_keys);
++	}
++	if (num_lock_active(keyboard)) {
++		return false;
++	}
++	xkb_keysym_t sym =
++		xkb_state_key_get_one_sym(keyboard->wlr->xkb_state, keycode + 8);
++	if (pressed) {
++		return handle_press(mouse_keys, sym, act);
++	}
++	if (is_keypad_key(sym)) {
++		if (act) {
++			move_stop(mouse_keys);
++		}
++		return true;
++	}
++	return false;
++}
++
++void mouse_keys_apply_config(struct sway_mouse_keys *mouse_keys,
++		const struct seat_config *seat_config) {
++	struct mouse_keys_settings settings;
++	settings_from_config(&settings, seat_config, mouse_keys->seat);
++	bool was_enabled = mouse_keys->settings.enabled;
++	// Speed and acceleration apply from the next step of a movement, the
++	// initial delay from the next movement.
++	mouse_keys->settings = settings;
++	if (was_enabled && !settings.enabled) {
++		move_stop(mouse_keys);
++		release_all(mouse_keys);
++	} else if (!was_enabled && settings.enabled) {
++		move_stop(mouse_keys);
++		mouse_keys->button = MOUSE_KEYS_BUTTON_PRIMARY;
++	}
++}
++
++void mouse_keys_init(struct sway_mouse_keys *mouse_keys,
++		struct sway_seat *seat) {
++	*mouse_keys = (struct sway_mouse_keys){
++		.seat = seat,
++		.button = MOUSE_KEYS_BUTTON_PRIMARY,
++	};
++	settings_from_config(&mouse_keys->settings, NULL, NULL);
++	mouse_keys->move_timer = wl_event_loop_add_timer(server.wl_event_loop,
++		handle_move_timer, mouse_keys);
++	sway_assert(mouse_keys->move_timer, "could not create the mouse keys timer");
++}
++
++void mouse_keys_finish(struct sway_mouse_keys *mouse_keys) {
++	if (mouse_keys->move_timer) {
++		wl_event_source_remove(mouse_keys->move_timer);
++		mouse_keys->move_timer = NULL;
++	}
++	mouse_keys->moving = false;
++}
+diff --git a/sway/input/pointer_a11y.c b/sway/input/pointer_a11y.c
+new file mode 100644
+index 0000000..762e600
+--- /dev/null
++++ b/sway/input/pointer_a11y.c
+@@ -0,0 +1,476 @@
++#include <linux/input-event-codes.h>
++#include <math.h>
++#include <string.h>
++#include <time.h>
++#include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_seat.h>
++#include "log.h"
++#include "sway/config.h"
++#include "sway/input/cursor.h"
++#include "sway/input/pointer_a11y.h"
++#include "sway/input/seat.h"
++#include "sway/server.h"
++
++static const char *const mode_names[] = {
++	[HOVER_CLICK_MODE_WINDOW] = "window",
++	[HOVER_CLICK_MODE_GESTURE] = "gesture",
++};
++
++static const char *const type_names[] = {
++	[HOVER_CLICK_TYPE_PRIMARY] = "primary",
++	[HOVER_CLICK_TYPE_DOUBLE] = "double",
++	[HOVER_CLICK_TYPE_SECONDARY] = "secondary",
++	[HOVER_CLICK_TYPE_MIDDLE] = "middle",
++	[HOVER_CLICK_TYPE_DRAG] = "drag",
++	[HOVER_CLICK_TYPE_NONE] = "none",
++};
++
++static const char *const gesture_names[] = {
++	[HOVER_CLICK_GESTURE_SINGLE] = "single",
++	[HOVER_CLICK_GESTURE_DOUBLE] = "double",
++	[HOVER_CLICK_GESTURE_DRAG] = "drag",
++	[HOVER_CLICK_GESTURE_SECONDARY] = "secondary",
++};
++
++static const char *const direction_names[] = {
++	[HOVER_CLICK_DIRECTION_NONE] = "none",
++	[HOVER_CLICK_DIRECTION_LEFT] = "left",
++	[HOVER_CLICK_DIRECTION_RIGHT] = "right",
++	[HOVER_CLICK_DIRECTION_UP] = "up",
++	[HOVER_CLICK_DIRECTION_DOWN] = "down",
++};
++
++static int name_index(const char *const *names, size_t len, const char *name) {
++	for (size_t i = 0; i < len; i++) {
++		if (strcmp(names[i], name) == 0) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++#define NAMES_LEN(names) (sizeof(names) / sizeof((names)[0]))
++
++const char *hover_click_mode_name(enum hover_click_mode mode) {
++	return mode_names[mode];
++}
++
++int hover_click_mode_from_name(const char *name) {
++	return name_index(mode_names, NAMES_LEN(mode_names), name);
++}
++
++const char *hover_click_type_name(enum hover_click_type type) {
++	return type_names[type];
++}
++
++int hover_click_type_from_name(const char *name) {
++	return name_index(type_names, NAMES_LEN(type_names), name);
++}
++
++const char *hover_click_gesture_name(enum hover_click_gesture gesture) {
++	return gesture_names[gesture];
++}
++
++int hover_click_gesture_from_name(const char *name) {
++	return name_index(gesture_names, NAMES_LEN(gesture_names), name);
++}
++
++const char *hover_click_direction_name(enum hover_click_direction direction) {
++	return direction_names[direction];
++}
++
++int hover_click_direction_from_name(const char *name) {
++	return name_index(direction_names, NAMES_LEN(direction_names), name);
++}
++
++static void settings_from_config(struct pointer_a11y_settings *settings,
++		const struct seat_config *sc) {
++	settings->secondary_click = sc && sc->secondary_click == 1;
++	settings->secondary_click_delay = sc && sc->secondary_click_delay > 0 ?
++		sc->secondary_click_delay : POINTER_A11Y_DEFAULT_DELAY;
++	settings->hover_click = sc && sc->hover_click == 1;
++	settings->hover_click_delay = sc && sc->hover_click_delay > 0 ?
++		sc->hover_click_delay : POINTER_A11Y_DEFAULT_DELAY;
++	settings->hover_click_threshold = sc && sc->hover_click_threshold >= 0 ?
++		sc->hover_click_threshold : POINTER_A11Y_DEFAULT_THRESHOLD;
++	settings->hover_click_mode = sc && sc->hover_click_mode >= 0 ?
++		(enum hover_click_mode)sc->hover_click_mode : HOVER_CLICK_MODE_WINDOW;
++
++	static const enum hover_click_direction default_gesture[] = {
++		[HOVER_CLICK_GESTURE_SINGLE] = HOVER_CLICK_DIRECTION_LEFT,
++		[HOVER_CLICK_GESTURE_DOUBLE] = HOVER_CLICK_DIRECTION_UP,
++		[HOVER_CLICK_GESTURE_DRAG] = HOVER_CLICK_DIRECTION_DOWN,
++		[HOVER_CLICK_GESTURE_SECONDARY] = HOVER_CLICK_DIRECTION_RIGHT,
++	};
++	for (int i = 0; i < HOVER_CLICK_GESTURE_COUNT; i++) {
++		settings->hover_click_gesture[i] =
++			sc && sc->hover_click_gesture[i] >= 0 ?
++			(enum hover_click_direction)sc->hover_click_gesture[i] :
++			default_gesture[i];
++	}
++}
++
++static uint32_t now_msec(void) {
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++// Whether (x, y) lies farther than threshold from the reference point.
++static bool has_moved(double ref_x, double ref_y, double x, double y,
++		int threshold) {
++	double dx = x - ref_x;
++	double dy = y - ref_y;
++	return dx * dx + dy * dy > (double)threshold * threshold;
++}
++
++static void timer_set(struct wl_event_source *timer, int ms) {
++	if (timer) {
++		wl_event_source_timer_update(timer, ms);
++	}
++}
++
++/**
++ * Generated button events take the same path as those of a physical pointer
++ * at the cursor position (focus, bindings, seat operations, clients), but are
++ * never fed back into the aids.
++ */
++static void emit_button(struct sway_pointer_a11y *a11y, uint32_t button,
++		enum wl_pointer_button_state state) {
++	struct sway_cursor *cursor = a11y->seat->cursor;
++	if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
++		cursor->pressed_button_count++;
++	} else if (cursor->pressed_button_count > 0) {
++		cursor->pressed_button_count--;
++	}
++	cursor_handle_activity_from_idle_source(cursor, IDLE_SOURCE_POINTER);
++	dispatch_cursor_button(cursor, NULL, now_msec(), button, state);
++	wlr_seat_pointer_notify_frame(a11y->seat->wlr_seat);
++}
++
++static void emit_click(struct sway_pointer_a11y *a11y, uint32_t button) {
++	emit_button(a11y, button, WL_POINTER_BUTTON_STATE_PRESSED);
++	emit_button(a11y, button, WL_POINTER_BUTTON_STATE_RELEASED);
++}
++
++static void secondary_cancel(struct sway_pointer_a11y *a11y) {
++	timer_set(a11y->secondary_timer, 0);
++	a11y->secondary_pending = false;
++	a11y->secondary_armed = false;
++}
++
++static void secondary_start(struct sway_pointer_a11y *a11y) {
++	struct wlr_cursor *cursor = a11y->seat->cursor->cursor;
++	a11y->secondary_pending = true;
++	a11y->secondary_armed = false;
++	a11y->secondary_x = cursor->x;
++	a11y->secondary_y = cursor->y;
++	a11y->secondary_threshold = a11y->settings.hover_click_threshold;
++	timer_set(a11y->secondary_timer, a11y->settings.secondary_click_delay);
++}
++
++static int handle_secondary_timer(void *data) {
++	struct sway_pointer_a11y *a11y = data;
++	if (a11y->secondary_pending) {
++		a11y->secondary_pending = false;
++		a11y->secondary_armed = true;
++	}
++	return 0;
++}
++
++static void hover_stop(struct sway_pointer_a11y *a11y) {
++	timer_set(a11y->rest_timer, 0);
++	timer_set(a11y->hover_timer, 0);
++	a11y->phase = HOVER_CLICK_IDLE;
++}
++
++static void release_drag(struct sway_pointer_a11y *a11y) {
++	if (!a11y->dragging) {
++		return;
++	}
++	a11y->dragging = false;
++	if (a11y->settings.hover_click_mode == HOVER_CLICK_MODE_WINDOW &&
++			a11y->hover_click_type == HOVER_CLICK_TYPE_DRAG) {
++		a11y->hover_click_type = HOVER_CLICK_TYPE_PRIMARY;
++	}
++	emit_button(a11y, BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
++}
++
++static void start_drag(struct sway_pointer_a11y *a11y) {
++	a11y->dragging = true;
++	emit_button(a11y, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
++}
++
++static void perform_window_click(struct sway_pointer_a11y *a11y) {
++	enum hover_click_type type = a11y->hover_click_type;
++	// Double, secondary and middle clicks are one-shot: the type falls back
++	// to primary before the click goes out, so that anything the click
++	// triggers already sees the new type.
++	switch (type) {
++	case HOVER_CLICK_TYPE_DOUBLE:
++	case HOVER_CLICK_TYPE_SECONDARY:
++	case HOVER_CLICK_TYPE_MIDDLE:
++		a11y->hover_click_type = HOVER_CLICK_TYPE_PRIMARY;
++		break;
++	default:
++		break;
++	}
++
++	switch (type) {
++	case HOVER_CLICK_TYPE_PRIMARY:
++		emit_click(a11y, BTN_LEFT);
++		break;
++	case HOVER_CLICK_TYPE_DOUBLE:
++		emit_click(a11y, BTN_LEFT);
++		emit_click(a11y, BTN_LEFT);
++		break;
++	case HOVER_CLICK_TYPE_SECONDARY:
++		emit_click(a11y, BTN_RIGHT);
++		break;
++	case HOVER_CLICK_TYPE_MIDDLE:
++		emit_click(a11y, BTN_MIDDLE);
++		break;
++	case HOVER_CLICK_TYPE_DRAG:
++		if (a11y->dragging) {
++			release_drag(a11y);
++		} else {
++			start_drag(a11y);
++		}
++		break;
++	case HOVER_CLICK_TYPE_NONE:
++		break;
++	}
++}
++
++static enum hover_click_direction gesture_direction(
++		struct sway_pointer_a11y *a11y) {
++	if (!has_moved(a11y->rest_x, a11y->rest_y, a11y->x, a11y->y,
++			a11y->hover_threshold)) {
++		return HOVER_CLICK_DIRECTION_NONE;
++	}
++	double dx = a11y->x - a11y->rest_x;
++	double dy = a11y->y - a11y->rest_y;
++	if (fabs(dx) > fabs(dy)) {
++		return dx > 0 ? HOVER_CLICK_DIRECTION_RIGHT : HOVER_CLICK_DIRECTION_LEFT;
++	}
++	// Layout coordinates grow downwards.
++	return dy > 0 ? HOVER_CLICK_DIRECTION_DOWN : HOVER_CLICK_DIRECTION_UP;
++}
++
++static void perform_gesture_click(struct sway_pointer_a11y *a11y,
++		enum hover_click_direction direction) {
++	if (direction == HOVER_CLICK_DIRECTION_NONE) {
++		return;
++	}
++	int gesture = 0;
++	while (gesture < HOVER_CLICK_GESTURE_COUNT &&
++			a11y->settings.hover_click_gesture[gesture] != direction) {
++		gesture++;
++	}
++	switch (gesture) {
++	case HOVER_CLICK_GESTURE_SINGLE:
++		emit_click(a11y, BTN_LEFT);
++		break;
++	case HOVER_CLICK_GESTURE_DOUBLE:
++		emit_click(a11y, BTN_LEFT);
++		emit_click(a11y, BTN_LEFT);
++		break;
++	case HOVER_CLICK_GESTURE_DRAG:
++		start_drag(a11y);
++		break;
++	case HOVER_CLICK_GESTURE_SECONDARY:
++		emit_click(a11y, BTN_RIGHT);
++		break;
++	default: // no click type uses this direction
++		break;
++	}
++}
++
++// Put the pointer back on the resting point, as a physical motion would.
++static void restore_rest_position(struct sway_pointer_a11y *a11y) {
++	struct sway_cursor *cursor = a11y->seat->cursor;
++	wlr_cursor_warp_closest(cursor->cursor, NULL, a11y->rest_x, a11y->rest_y);
++	a11y->x = cursor->cursor->x;
++	a11y->y = cursor->cursor->y;
++	cursor_handle_activity_from_idle_source(cursor, IDLE_SOURCE_POINTER);
++	seatop_pointer_motion(a11y->seat, now_msec());
++	wlr_seat_pointer_notify_frame(a11y->seat->wlr_seat);
++}
++
++static int handle_hover_timer(void *data) {
++	struct sway_pointer_a11y *a11y = data;
++	switch (a11y->phase) {
++	case HOVER_CLICK_IDLE:
++		break;
++	case HOVER_CLICK_DELAY:
++		a11y->phase = HOVER_CLICK_IDLE;
++		if (a11y->settings.hover_click_mode == HOVER_CLICK_MODE_GESTURE) {
++			if (a11y->dragging) {
++				release_drag(a11y);
++			} else {
++				a11y->phase = HOVER_CLICK_GESTURE;
++				timer_set(a11y->hover_timer, a11y->hover_delay);
++			}
++		} else {
++			perform_window_click(a11y);
++		}
++		break;
++	case HOVER_CLICK_GESTURE:;
++		enum hover_click_direction direction = gesture_direction(a11y);
++		// One more delay has to pass before the next hover can begin.
++		a11y->phase = HOVER_CLICK_COOLDOWN;
++		timer_set(a11y->hover_timer, a11y->hover_delay);
++		restore_rest_position(a11y);
++		perform_gesture_click(a11y, direction);
++		break;
++	case HOVER_CLICK_COOLDOWN:
++		a11y->phase = HOVER_CLICK_IDLE;
++		break;
++	}
++	return 0;
++}
++
++static bool hover_may_begin(struct sway_pointer_a11y *a11y) {
++	return a11y->settings.hover_click && a11y->phase == HOVER_CLICK_IDLE &&
++		(a11y->dragging || a11y->physical_buttons == 0);
++}
++
++static int handle_rest_timer(void *data) {
++	struct sway_pointer_a11y *a11y = data;
++	if (!hover_may_begin(a11y) || has_moved(a11y->rest_x, a11y->rest_y,
++			a11y->x, a11y->y, a11y->settings.hover_click_threshold)) {
++		return 0;
++	}
++	a11y->phase = HOVER_CLICK_DELAY;
++	a11y->hover_delay = a11y->settings.hover_click_delay;
++	a11y->hover_threshold = a11y->settings.hover_click_threshold;
++	timer_set(a11y->hover_timer, a11y->hover_delay);
++	return 0;
++}
++
++void pointer_a11y_handle_motion(struct sway_pointer_a11y *a11y,
++		double x, double y) {
++	a11y->x = x;
++	a11y->y = y;
++
++	if ((a11y->secondary_pending || a11y->secondary_armed) &&
++			has_moved(a11y->secondary_x, a11y->secondary_y, x, y,
++				a11y->secondary_threshold)) {
++		secondary_cancel(a11y);
++	}
++
++	if (!a11y->settings.hover_click) {
++		return;
++	}
++
++	timer_set(a11y->rest_timer, 0);
++	// During a gesture period and the delay after it, the resting point
++	// stays where it was: the gesture is measured from it, and the pointer
++	// returns to it.
++	if (a11y->phase == HOVER_CLICK_DELAY && has_moved(a11y->rest_x,
++			a11y->rest_y, x, y, a11y->hover_threshold)) {
++		timer_set(a11y->hover_timer, 0);
++		a11y->phase = HOVER_CLICK_IDLE;
++	}
++	if (a11y->phase == HOVER_CLICK_IDLE) {
++		a11y->rest_x = x;
++		a11y->rest_y = y;
++		if (hover_may_begin(a11y)) {
++			timer_set(a11y->rest_timer, POINTER_A11Y_REST_CHECK_MS);
++		}
++	}
++}
++
++void pointer_a11y_handle_button(struct sway_pointer_a11y *a11y,
++		uint32_t button, enum wl_pointer_button_state state) {
++	if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
++		a11y->physical_buttons++;
++		hover_stop(a11y);
++
++		if (a11y->settings.secondary_click) {
++			if (button == BTN_LEFT) {
++				if (!a11y->dragging) {
++					secondary_start(a11y);
++				}
++			} else {
++				// Another button cancels a pending or armed click
++				secondary_cancel(a11y);
++			}
++		}
++		return;
++	}
++
++	if (a11y->physical_buttons > 0) {
++		a11y->physical_buttons--;
++	}
++	if (button == BTN_LEFT) {
++		bool armed = a11y->secondary_armed;
++		secondary_cancel(a11y);
++		if (armed) {
++			emit_click(a11y, BTN_RIGHT);
++		}
++	}
++	// Only letting go of the primary button ends a hover drag.
++	if (button == BTN_LEFT) {
++		release_drag(a11y);
++	}
++}
++
++void pointer_a11y_apply_config(struct sway_pointer_a11y *a11y,
++		const struct seat_config *seat_config) {
++	struct pointer_a11y_settings settings;
++	settings_from_config(&settings, seat_config);
++
++	if (!settings.secondary_click) {
++		secondary_cancel(a11y);
++	}
++	if (!settings.hover_click) {
++		hover_stop(a11y);
++	}
++	a11y->settings = settings;
++
++	// A type set by a command (or by the configuration file on load and
++	// reload) replaces the current one; re-applying an unchanged config does
++	// not undo the changes hover clicks made since.
++	unsigned int serial = seat_config ? seat_config->hover_click_type_serial : 0;
++	if (serial != a11y->hover_click_type_serial) {
++		a11y->hover_click_type_serial = serial;
++		a11y->hover_click_type =
++			seat_config && seat_config->hover_click_type >= 0 ?
++			(enum hover_click_type)seat_config->hover_click_type :
++			HOVER_CLICK_TYPE_PRIMARY;
++	}
++
++	if (!settings.hover_click) {
++		release_drag(a11y);
++	}
++}
++
++void pointer_a11y_init(struct sway_pointer_a11y *a11y, struct sway_seat *seat) {
++	*a11y = (struct sway_pointer_a11y){
++		.seat = seat,
++		.hover_click_type = HOVER_CLICK_TYPE_PRIMARY,
++		.phase = HOVER_CLICK_IDLE,
++	};
++	settings_from_config(&a11y->settings, NULL);
++	a11y->secondary_timer = wl_event_loop_add_timer(server.wl_event_loop,
++		handle_secondary_timer, a11y);
++	a11y->rest_timer = wl_event_loop_add_timer(server.wl_event_loop,
++		handle_rest_timer, a11y);
++	a11y->hover_timer = wl_event_loop_add_timer(server.wl_event_loop,
++		handle_hover_timer, a11y);
++	sway_assert(a11y->secondary_timer && a11y->rest_timer && a11y->hover_timer,
++		"could not create the click assistance timers");
++}
++
++void pointer_a11y_finish(struct sway_pointer_a11y *a11y) {
++	struct wl_event_source **timers[] = {
++		&a11y->secondary_timer, &a11y->rest_timer, &a11y->hover_timer,
++	};
++	for (size_t i = 0; i < sizeof(timers) / sizeof(timers[0]); i++) {
++		if (*timers[i]) {
++			wl_event_source_remove(*timers[i]);
++			*timers[i] = NULL;
++		}
++	}
++}
+diff --git a/sway/input/seat.c b/sway/input/seat.c
+index 7178a11..5cdf468 100644
+--- a/sway/input/seat.c
++++ b/sway/input/seat.c
+@@ -86,6 +86,8 @@ static void handle_seat_destroy(struct wl_listener *listener, void *data) {
+ 		seat_node_destroy(seat_node);
+ 	}
+ 	sway_input_method_relay_finish(&seat->im_relay);
++	mouse_keys_finish(&seat->mouse_keys);
++	pointer_a11y_finish(&seat->pointer_a11y);
+ 	sway_cursor_destroy(seat->cursor);
+ 	wl_list_remove(&seat->new_node.link);
+ 	wl_list_remove(&seat->request_start_drag.link);
+@@ -540,6 +542,9 @@ struct sway_seat *seat_create(const char *seat_name) {
+ 		return NULL;
+ 	}
+ 
++	pointer_a11y_init(&seat->pointer_a11y, seat);
++	mouse_keys_init(&seat->mouse_keys, seat);
++
+ 	seat->destroy.notify = handle_seat_destroy;
+ 	wl_signal_add(&seat->wlr_seat->events.destroy, &seat->destroy);
+ 
+@@ -624,6 +629,10 @@ static void seat_update_capabilities(struct sway_seat *seat) {
+ 			break;
+ 		}
+ 	}
++	// Mouse keys gives the seat a pointer even without a pointer device.
++	if (seat->mouse_keys.settings.enabled) {
++		caps |= WL_SEAT_CAPABILITY_POINTER;
++	}
+ 
+ 	// Hide cursor if seat doesn't have pointer capability.
+ 	// We must call cursor_set_image while the wlr_seat has the capabilities
+@@ -857,6 +866,30 @@ static struct sway_seat_device *seat_get_device(struct sway_seat *seat,
+ 	return NULL;
+ }
+ 
++/**
++ * Mouse keys takes settings from the seat config and from the deprecated input
++ * options of the seat's keyboards, so it is re-applied when either changes.
++ */
++static void seat_apply_mouse_keys(struct sway_seat *seat,
++		const struct seat_config *seat_config) {
++	if (!seat_config) {
++		seat_config = seat_get_config(seat);
++	}
++	if (!seat_config) {
++		seat_config = seat_get_config_by_name("*");
++	}
++	bool was_enabled = seat->mouse_keys.settings.enabled;
++	mouse_keys_apply_config(&seat->mouse_keys, seat_config);
++	if (seat->mouse_keys.settings.enabled != was_enabled) {
++		// The seat may get its pointer before any pointer device (and with
++		// it a cursor theme) has been added.
++		if (!seat->cursor->xcursor_manager) {
++			seat_configure_xcursor(seat);
++		}
++		seat_update_capabilities(seat);
++	}
++}
++
+ void seat_configure_device(struct sway_seat *seat,
+ 		struct sway_input_device *input_device) {
+ 	struct sway_seat_device *seat_device = seat_get_device(seat, input_device);
+@@ -870,6 +903,7 @@ void seat_configure_device(struct sway_seat *seat,
+ 			break;
+ 		case WLR_INPUT_DEVICE_KEYBOARD:
+ 			seat_configure_keyboard(seat, seat_device);
++			seat_apply_mouse_keys(seat, NULL);
+ 			break;
+ 		case WLR_INPUT_DEVICE_SWITCH:
+ 			seat_configure_switch(seat, seat_device);
+@@ -965,7 +999,12 @@ void seat_remove_device(struct sway_seat *seat,
+ 	sway_log(SWAY_DEBUG, "removing device %s from seat %s",
+ 		input_device->identifier, seat->wlr_seat->name);
+ 
++	bool keyboard =
++		input_device->wlr_device->type == WLR_INPUT_DEVICE_KEYBOARD;
+ 	seat_device_destroy(seat_device);
++	if (keyboard) {
++		seat_apply_mouse_keys(seat, NULL);
++	}
+ 
+ 	seat_update_capabilities(seat);
+ }
+@@ -1606,6 +1645,9 @@ void seat_apply_config(struct sway_seat *seat,
+ 	seat->idle_inhibit_sources = seat_config->idle_inhibit_sources;
+ 	seat->idle_wake_sources = seat_config->idle_wake_sources;
+ 
++	pointer_a11y_apply_config(&seat->pointer_a11y, seat_config);
++	seat_apply_mouse_keys(seat, seat_config);
++
+ 	wl_list_for_each(seat_device, &seat->devices, link) {
+ 		seat_configure_device(seat, seat_device->input_device);
+ 		cursor_handle_activity_from_device(seat->cursor,
+diff --git a/sway/ipc-json.c b/sway/ipc-json.c
+index ae9635b..6dfc442 100644
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -1250,6 +1250,42 @@ json_object *ipc_json_describe_seat(struct sway_seat *seat) {
+ 	}
+ 	json_object_object_add(object, "devices", devices);
+ 
++	const struct sway_pointer_a11y *a11y = &seat->pointer_a11y;
++	const struct pointer_a11y_settings *settings = &a11y->settings;
++	json_object_object_add(object, "secondary_click", json_object_new_string(
++		settings->secondary_click ? "enabled" : "disabled"));
++	json_object_object_add(object, "secondary_click_delay",
++		json_object_new_int(settings->secondary_click_delay));
++	json_object_object_add(object, "hover_click", json_object_new_string(
++		settings->hover_click ? "enabled" : "disabled"));
++	json_object_object_add(object, "hover_click_delay",
++		json_object_new_int(settings->hover_click_delay));
++	json_object_object_add(object, "hover_click_threshold",
++		json_object_new_int(settings->hover_click_threshold));
++	json_object_object_add(object, "hover_click_mode", json_object_new_string(
++		hover_click_mode_name(settings->hover_click_mode)));
++	json_object_object_add(object, "hover_click_type", json_object_new_string(
++		hover_click_type_name(a11y->hover_click_type)));
++	json_object *gestures = json_object_new_object();
++	for (int i = 0; i < HOVER_CLICK_GESTURE_COUNT; i++) {
++		json_object_object_add(gestures, hover_click_gesture_name(i),
++			json_object_new_string(hover_click_direction_name(
++				settings->hover_click_gesture[i])));
++	}
++	json_object_object_add(object, "hover_click_gesture", gestures);
++
++	const struct sway_mouse_keys *mouse_keys = &seat->mouse_keys;
++	json_object_object_add(object, "mouse_keys", json_object_new_string(
++		mouse_keys->settings.enabled ? "enabled" : "disabled"));
++	json_object_object_add(object, "mouse_keys_init_delay",
++		json_object_new_int(mouse_keys->settings.init_delay));
++	json_object_object_add(object, "mouse_keys_accel_time",
++		json_object_new_int(mouse_keys->settings.accel_time));
++	json_object_object_add(object, "mouse_keys_max_speed",
++		json_object_new_int(mouse_keys->settings.max_speed));
++	json_object_object_add(object, "mouse_keys_button", json_object_new_string(
++		mouse_keys_button_name(mouse_keys->button)));
++
+ 	return object;
+ }
+ 
+diff --git a/sway/meson.build b/sway/meson.build
+index 20a5995..51af9d8 100644
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -26,6 +26,8 @@ sway_sources = files(
+ 	'input/input-manager.c',
+ 	'input/cursor.c',
+ 	'input/keyboard.c',
++	'input/mouse_keys.c',
++	'input/pointer_a11y.c',
+ 	'input/seat.c',
+ 	'input/seatop_default.c',
+ 	'input/seatop_down.c',
+@@ -95,6 +97,7 @@ sway_sources = files(
+ 	'commands/scratchpad.c',
+ 	'commands/seat.c',
+ 	'commands/seat/attach.c',
++	'commands/seat/click_assist.c',
+ 	'commands/seat/cursor.c',
+ 	'commands/seat/fallback.c',
+ 	'commands/seat/hide_cursor.c',
+@@ -170,6 +173,7 @@ sway_sources = files(
+ 	'commands/input/map_to_output.c',
+ 	'commands/input/map_to_region.c',
+ 	'commands/input/middle_emulation.c',
++	'commands/input/mouse_keys.c',
+ 	'commands/input/natural_scroll.c',
+ 	'commands/input/pointer_accel.c',
+         'commands/input/rotation_angle.c',
+diff --git a/sway/sway-input.5.scd b/sway/sway-input.5.scd
+index bdc3f66..0a675fe 100644
+--- a/sway/sway-input.5.scd
++++ b/sway/sway-input.5.scd
+@@ -127,6 +127,17 @@ grouped (see *keyboard_grouping* below). Mouse keys is configured per seat (see
+ 	after the previous accepted press of the same key. The default is 0, which
+ 	disables bounce keys.
+ 
++*input* <identifier> mouse_keys enabled|disabled++
++*input* <identifier> mouse_keys_init_delay <milliseconds>++
++*input* <identifier> mouse_keys_accel_time <milliseconds>++
++*input* <identifier> mouse_keys_max_speed <pixels per second>
++	Deprecated: use the *seat* commands of the same names. These set mouse
++	keys on the seats of the matching keyboards, for every keyboard of those
++	seats, unless the seat sets the value itself. When keyboards of one seat
++	disagree, the first of them that sets a value decides. A seat whose mouse
++	keys is enabled this way keeps the former default maximum speed of 1000
++	pixels per second, and an acceleration time of 0 counts as 1 millisecond.
++
+ ## TABLET CONFIGURATION
+ 
+ *input* <identifier> tool_mode <tool> <absolute|relative>
+@@ -271,14 +282,14 @@ correct seat.
+ 	Attach an input device to this seat by its input identifier. A special
+ 	value of "\*" will attach all devices to the seat.
+ 
+-*seat* <seat> cursor move|set <x> <y>
++*seat* <name> cursor move|set <x> <y>
+ 	Move specified seat's cursor relative to current position or wrap to
+ 	absolute coordinates (with respect to the global coordinate space).
+ 	Specifying either value as 0 will not update that coordinate.
+ 
+ 	Deprecated: use the virtual-pointer Wayland protocol instead.
+ 
+-*seat* <seat> cursor press|release button[1-9]|<event-name-or-code>
++*seat* <name> cursor press|release button[1-9]|<event-name-or-code>
+ 	Simulate pressing (or releasing) the specified mouse button on the
+ 	specified seat. The button can either be provided as a button event name or
+ 	event code, which can be obtained from *libinput debug-events*, or as an x11
+@@ -307,6 +318,58 @@ correct seat.
+ 	certain types of software (Gimp, Blender etc) that rely on simultaneous
+ 	input from mouse and keyboard.
+ 
++*seat* <name> hover_click enabled|disabled
++	Enables or disables hover click (disabled by default): when the pointer
++	comes to rest, a click is performed after *hover_click_delay*. The pointer
++	counts as resting once it has not moved for 100 milliseconds, and as moved
++	once it is farther than *hover_click_threshold* from where it came to
++	rest. No hover begins while a button of a pointer device is held, unless a
++	hover drag is in progress, and pressing a button cancels a pending hover.
++	Each rest performs at most one action; the pointer has to move and rest
++	again for the next one. Disabling hover click cancels a pending hover and
++	releases the button of a hover drag.
++
++	Clicks generated by hover click and *secondary_click* are handled like
++	clicks of a physical pointer at the cursor position (focus, mouse
++	bindings, title bar and floating drags), but are not seen by the click
++	assistance itself.
++
++*seat* <name> hover_click_delay <milliseconds>
++	Sets how long the pointer has to rest before a hover click, and the length
++	of the gesture period in _gesture_ mode. The default is 1200. Changes apply
++	from the next rest.
++
++*seat* <name> hover_click_gesture single|double|secondary|drag left|right|up|down|none
++	In _gesture_ mode, assigns the click type that moving the pointer in the
++	given direction during the gesture period selects, or _none_ to make the
++	click type unavailable. The defaults are _single_ left, _double_ up, _drag_
++	down and _secondary_ right. The direction is the one in which the pointer
++	moved farthest, horizontally or vertically.
++
++*seat* <name> hover_click_mode window|gesture
++	Sets how hover click picks the click type. In _window_ mode (the default),
++	the current *hover_click_type* is performed when the hover delay elapses.
++	In _gesture_ mode, a gesture period as long as the hover delay begins
++	instead; when it ends, the pointer returns to where it rested and the
++	click type assigned to the direction it moved in (see
++	*hover_click_gesture*) is performed, if it moved farther than
++	*hover_click_threshold*. No new hover begins until one more hover delay has
++	elapsed after a gesture period. While a hover drag is in progress, the
++	next hover releases it instead of starting a gesture period.
++
++*seat* <name> hover_click_threshold <pixels>
++	Sets how far, in logical pixels, the pointer may move before it counts as
++	having moved, for both hover click and *secondary_click*. The default is
++	10. Changes apply from the next press or rest.
++
++*seat* <name> hover_click_type primary|double|secondary|middle|drag|none
++	Sets the click type of _window_ mode (_primary_ by default). _drag_
++	presses the primary button on one hover and releases it on the next, or
++	when the primary button itself is released.
++	After a _double_, _secondary_ or _middle_ click, and after a drag has been
++	released, the type returns to _primary_. *swaymsg -t get_seats* reports
++	the current type.
++
+ *seat* <name> idle_inhibit <sources...>
+ 	Sets the set of input event sources which can prevent the seat from
+ 	becoming idle, as a space separated list of source names. Valid names are
+@@ -323,11 +386,49 @@ correct seat.
+ 	group. The default is _smart_. To restore the behavior of older versions
+ 	of sway, use _none_.
+ 
++*seat* <name> mouse_keys enabled|disabled
++	Enables or disables mouse keys (disabled by default): while Num Lock is
++	off, the numeric keypad of the seat's keyboards drives the seat's pointer,
++	and the keys it uses reach neither key bindings nor clients. The keypad
++	direction keys (1 to 4 and 6 to 9) move the pointer by one pixel at once,
++	then, after *mouse_keys_init_delay*, every 100 milliseconds, accelerating
++	over *mouse_keys_accel_time* up to *mouse_keys_max_speed*; any key press
++	or a keypad key release stops a movement. Keypad 5 clicks the current
++	button, 0 presses it, the decimal key releases it and + double-clicks it;
++	/, \* and - make the primary, middle or secondary button the current one.
++	Enabling mouse keys makes the primary button current; disabling it
++	releases the buttons it holds. While mouse keys is enabled the seat has a
++	pointer even without a pointer device. Its clicks and motion are handled
++	like those of a physical pointer, including by the click assistance.
++
++*seat* <name> mouse_keys_accel_time <milliseconds>
++	Sets how long a movement takes to reach the maximum speed (300 by
++	default).
++
++*seat* <name> mouse_keys_init_delay <milliseconds>
++	Sets the time between the first and the second step of a movement (300 by
++	default).
++
++*seat* <name> mouse_keys_max_speed <pixels per second>
++	Sets the maximum speed of mouse keys movements (10 by default).
++
+ *seat* <name> pointer_constraint enable|disable|escape
+ 	Enables or disables the ability for clients to capture the cursor (enabled
+ 	by default) for the seat. This is primarily useful for video games. The
+ 	"escape" command can be used at runtime to escape from a captured client.
+ 
++*seat* <name> secondary_click enabled|disabled
++	Enables or disables the simulated secondary click (disabled by default):
++	holding the primary button of a pointer device for *secondary_click_delay*
++	without moving the pointer farther than *hover_click_threshold* produces a
++	secondary click when the button is released. Moving the pointer or
++	pressing another button cancels it. No simulated secondary click starts
++	during a hover drag. Disabling it cancels a pending one.
++
++*seat* <name> secondary_click_delay <milliseconds>
++	Sets how long the primary button has to be held for a simulated secondary
++	click. The default is 1200. Changes apply from the next press.
++
+ *seat* <name> shortcuts_inhibitor enable|disable|activate|deactivate|toggle
+ 	Enables or disables the ability of clients to inhibit keyboard
+ 	shortcuts for the seat. This is primarily useful for virtualization and
+diff --git a/sway/sway-ipc.7.scd b/sway/sway-ipc.7.scd
+index 55c8a26..a8e89ae 100644
+--- a/sway/sway-ipc.7.scd
++++ b/sway/sway-ipc.7.scd
+@@ -1384,6 +1384,49 @@ one seat. Each object has the following properties:
+ :  array
+ :  An array of input devices that are attached to the seat. Currently, this
+    is an array of objects that are identical to those returned by _GET\_INPUTS_
++|- secondary_click
++:  string
++:  Whether the simulated secondary click is _enabled_ or _disabled_
++|- secondary_click_delay
++:  integer
++:  The simulated secondary click delay in milliseconds
++|- hover_click
++:  string
++:  Whether hover click is _enabled_ or _disabled_
++|- hover_click_delay
++:  integer
++:  The hover click delay in milliseconds
++|- hover_click_threshold
++:  integer
++:  The motion threshold of click assistance in logical pixels
++|- hover_click_mode
++:  string
++:  The hover click mode: _window_ or _gesture_
++|- hover_click_type
++:  string
++:  The click type the next hover performs in _window_ mode: _primary_,
++   _double_, _secondary_, _middle_, _drag_ or _none_
++|- hover_click_gesture
++:  object
++:  The direction assigned to each gesture click type, keyed by _single_,
++   _double_, _drag_ and _secondary_; each value is _left_, _right_, _up_,
++   _down_ or _none_
++|- mouse_keys
++:  string
++:  Whether mouse keys is _enabled_ or _disabled_
++|- mouse_keys_init_delay
++:  integer
++:  The mouse keys initial delay in milliseconds
++|- mouse_keys_accel_time
++:  integer
++:  The mouse keys acceleration time in milliseconds
++|- mouse_keys_max_speed
++:  integer
++:  The mouse keys maximum speed in pixels per second
++|- mouse_keys_button
++:  string
++:  The button mouse keys currently clicks: _primary_, _middle_ or
++   _secondary_
+ 
+ 
+ *Example Reply:*
+@@ -1482,7 +1525,25 @@ one seat. Each object has the following properties:
+ 					"send_events": "enabled"
+ 				}
+ 			}
+-		]
++		],
++		"secondary_click": "disabled",
++		"secondary_click_delay": 1200,
++		"hover_click": "disabled",
++		"hover_click_delay": 1200,
++		"hover_click_threshold": 10,
++		"hover_click_mode": "window",
++		"hover_click_type": "primary",
++		"hover_click_gesture": {
++			"single": "left",
++			"double": "up",
++			"drag": "down",
++			"secondary": "right"
++		},
++		"mouse_keys": "disabled",
++		"mouse_keys_init_delay": 300,
++		"mouse_keys_accel_time": 300,
++		"mouse_keys_max_speed": 10,
++		"mouse_keys_button": "primary"
+ 	}
+ ]
+ ```
