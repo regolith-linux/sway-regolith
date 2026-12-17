@@ -1,0 +1,47 @@
+Description: Report libinput 1.33's three-finger "no button" tap map
+ libinput 1.33 adds LIBINPUT_CONFIG_TAP_MAP_LRN (1, 2 and 3 finger taps
+ send left, right and no button). sway's IPC switch over the tap button
+ map doesn't handle it, so the build fails under -Werror=switch (swaywm/sway
+ issue 9533). Detect the value like the other newer libinput values and
+ report it as "lrn" in get_inputs; older libinput builds are unchanged.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Bug: https://github.com/swaywm/sway/issues/9533
+Forwarded: no
+Last-Update: 2026-12-17
+---
+--- a/meson.build
++++ b/meson.build
+@@ -121,7 +121,7 @@ conf_data.set10('HAVE_LIBELOGIND', sdbus.found() and sdbus.name() == 'libelogind
+ conf_data.set10('HAVE_BASU', sdbus.found() and sdbus.name() == 'basu')
+ conf_data.set10('HAVE_TRAY', have_tray)
+ conf_data.set10('HAVE_A11Y', have_a11y)
+-foreach sym : ['LIBINPUT_CONFIG_ACCEL_PROFILE_CUSTOM', 'LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_STICKY', 'LIBINPUT_CONFIG_SCROLL_CIRCULAR']
++foreach sym : ['LIBINPUT_CONFIG_ACCEL_PROFILE_CUSTOM', 'LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_STICKY', 'LIBINPUT_CONFIG_SCROLL_CIRCULAR', 'LIBINPUT_CONFIG_TAP_MAP_LRN']
+ 	conf_data.set10('HAVE_' + sym, cc.has_header_symbol('libinput.h', sym, dependencies: libinput))
+ endforeach
+ 
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -947,6 +947,11 @@ static json_object *describe_libinput_device(struct libinput_device *device) {
+ 		case LIBINPUT_CONFIG_TAP_MAP_LMR:
+ 			button_map = "lmr";
+ 			break;
++#if HAVE_LIBINPUT_CONFIG_TAP_MAP_LRN
++		case LIBINPUT_CONFIG_TAP_MAP_LRN:
++			button_map = "lrn";
++			break;
++#endif
+ 		}
+ 		json_object_object_add(object, "tap_button_map",
+ 				json_object_new_string(button_map));
+--- a/sway/sway-ipc.7.scd
++++ b/sway/sway-ipc.7.scd
+@@ -1251,7 +1251,7 @@ following properties will be included for devices that support them:
+ :  Whether tap to click is enabled. It can be _enabled_ or _disabled_
+ |- tap_button_map
+ :  string
+-:  The finger to button mapping in use for tapping. It can be _lmr_ or _lrm_
++:  The finger to button mapping in use for tapping. It can be _lmr_, _lrm_ or (libinput 1.33 or later) _lrn_
+ |- tap_drag
+ :  string
+ :  Whether tap-and-drag is enabled. It can be _enabled_ or _disabled_
