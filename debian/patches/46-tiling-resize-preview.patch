@@ -47,7 +47,7 @@ Last-Update: 2026-12-14
 ---
 --- a/include/sway/commands.h
 +++ b/include/sway/commands.h
-@@ -190,6 +190,7 @@ sway_cmd cmd_swaynag_command;
+@@ -200,6 +200,7 @@
  sway_cmd cmd_swap;
  sway_cmd cmd_tiling_drag;
  sway_cmd cmd_tiling_drag_threshold;
@@ -57,7 +57,7 @@ Last-Update: 2026-12-14
  sway_cmd cmd_titlebar_border_thickness;
 --- a/include/sway/config.h
 +++ b/include/sway/config.h
-@@ -514,6 +514,11 @@ enum mouse_warping_mode {
+@@ -514,6 +514,11 @@
  	WARP_CONTAINER,
  };
  
@@ -69,7 +69,7 @@ Last-Update: 2026-12-14
  enum alignment {
  	ALIGN_LEFT,
  	ALIGN_CENTER,
-@@ -592,6 +597,7 @@ struct sway_config {
+@@ -592,6 +597,7 @@
  	enum tiling_drag_mode tiling_drag;
  	int tiling_drag_threshold;
  	uint32_t tiling_drag_swap_mod;
@@ -79,7 +79,7 @@ Last-Update: 2026-12-14
  	int gaps_inner;
 --- a/include/sway/input/seat.h
 +++ b/include/sway/input/seat.h
-@@ -52,6 +52,8 @@ struct sway_seatop_impl {
+@@ -52,6 +52,8 @@
  			struct sway_tablet_tool *tool, uint32_t time_msec);
  	void (*tablet_tool_tip)(struct sway_seat *seat, struct sway_tablet_tool *tool,
  			uint32_t time_msec, enum wlr_tablet_tool_tip_state state);
@@ -88,7 +88,7 @@ Last-Update: 2026-12-14
  	void (*end)(struct sway_seat *seat);
  	void (*unref)(struct sway_seat *seat, struct sway_container *con);
  	bool allow_set_cursor;
-@@ -309,6 +311,12 @@ void seatop_begin_resize_floating(struct sway_seat *seat,
+@@ -321,6 +323,12 @@
  void seatop_begin_resize_tiling(struct sway_seat *seat,
  		struct sway_container *con, enum wlr_edges edge);
  
@@ -101,7 +101,7 @@ Last-Update: 2026-12-14
  struct sway_container *seat_get_focus_inactive_floating(struct sway_seat *seat,
  		struct sway_workspace *workspace);
  
-@@ -323,6 +331,12 @@ void seatop_button(struct sway_seat *seat, uint32_t time_msec,
+@@ -335,6 +343,12 @@
  
  void seatop_pointer_motion(struct sway_seat *seat, uint32_t time_msec);
  
@@ -116,7 +116,7 @@ Last-Update: 2026-12-14
  
 --- a/sway/commands.c
 +++ b/sway/commands.c
-@@ -89,6 +89,7 @@ static const struct cmd_handler handlers[] = {
+@@ -89,6 +89,7 @@
  	{ "smart_gaps", cmd_smart_gaps },
  	{ "tiling_drag", cmd_tiling_drag },
  	{ "tiling_drag_threshold", cmd_tiling_drag_threshold },
@@ -134,7 +134,7 @@ Last-Update: 2026-12-14
  #include "sway/tree/arrange.h"
  #include "sway/tree/root.h"
  #include "sway/tree/view.h"
-@@ -827,6 +828,10 @@ static struct cmd_results *cmd_resize_set(int argc, char **argv) {
+@@ -835,6 +836,10 @@
  	if ((error = check_resize_target(con))) {
  		return error;
  	}
@@ -145,7 +145,7 @@ Last-Update: 2026-12-14
  	bool width_given = width.amount > 0;
  	bool height_given = height.amount > 0;
  	if (container_is_floating(con)) {
-@@ -905,6 +910,7 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
+@@ -913,6 +918,7 @@
  	if ((error = check_resize_target(con))) {
  		return error;
  	}
@@ -179,7 +179,7 @@ Last-Update: 2026-12-14
 +}
 --- a/sway/config.c
 +++ b/sway/config.c
-@@ -285,6 +285,7 @@ static void config_defaults(struct sway_config *config) {
+@@ -285,6 +285,7 @@
  	config->tiling_drag = TILING_DRAG_MODIFIER_OR_TITLEBAR;
  	config->tiling_drag_threshold = 9;
  	config->tiling_drag_swap_mod = WLR_MODIFIER_SHIFT;
@@ -189,7 +189,7 @@ Last-Update: 2026-12-14
  	config->smart_gaps = SMART_GAPS_OFF;
 --- a/sway/input/keyboard.c
 +++ b/sway/input/keyboard.c
-@@ -601,6 +601,11 @@ void sway_keyboard_handle_key(struct sway_keyboard *keyboard,
+@@ -601,6 +601,11 @@
  		return;
  	}
  
@@ -203,7 +203,7 @@ Last-Update: 2026-12-14
  	struct sway_binding *binding_released = NULL;
 --- a/sway/input/seat.c
 +++ b/sway/input/seat.c
-@@ -1729,6 +1729,13 @@ void seatop_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
+@@ -1729,6 +1729,13 @@
  	}
  }
  
@@ -260,7 +260,7 @@ Last-Update: 2026-12-14
  
  struct seatop_resize_tiling_event {
  	struct sway_container *con;    // leaf container
-@@ -24,6 +52,9 @@ struct seatop_resize_tiling_event {
+@@ -24,6 +52,9 @@
  	double ref_lx, ref_ly;         // cursor's x/y at start of op
  	double h_con_orig_width;       // width of the horizontal ancestor at start
  	double v_con_orig_height;      // height of the vertical ancestor at start
@@ -270,7 +270,7 @@ Last-Update: 2026-12-14
  };
  
  static struct sway_container *container_get_resize_sibling(
-@@ -43,6 +74,14 @@ static struct sway_container *container_get_resize_sibling(
+@@ -43,6 +74,14 @@
  	}
  }
  
@@ -285,7 +285,7 @@ Last-Update: 2026-12-14
  static void handle_button(struct sway_seat *seat, uint32_t time_msec,
  		struct wlr_input_device *device, uint32_t button,
  		enum wl_pointer_button_state state) {
-@@ -52,32 +91,27 @@ static void handle_button(struct sway_seat *seat, uint32_t time_msec,
+@@ -54,20 +93,12 @@
  		if (e->h_con) {
  			container_set_resizing(e->h_con, false);
  			container_set_resizing(e->h_sib, false);
@@ -308,6 +308,7 @@ Last-Update: 2026-12-14
  		}
  		transaction_commit_dirty();
  		seatop_begin_default(seat);
+@@ -78,12 +109,15 @@
  	}
  }
  
@@ -327,7 +328,7 @@ Last-Update: 2026-12-14
  
  	if (e->h_con) {
  		if (e->edge & WLR_EDGE_LEFT) {
-@@ -100,6 +134,11 @@ static void handle_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
+@@ -106,6 +140,11 @@
  	if (amount_y != 0) {
  		container_resize_tiled(e->v_con, e->edge_y, amount_y);
  	}
@@ -339,7 +340,7 @@ Last-Update: 2026-12-14
  	transaction_commit_dirty();
  }
  
-@@ -119,6 +158,302 @@ static const struct sway_seatop_impl seatop_impl = {
+@@ -125,6 +164,302 @@
  	.unref = handle_unref,
  };
  
@@ -642,7 +643,7 @@ Last-Update: 2026-12-14
  void seatop_begin_resize_tiling(struct sway_seat *seat,
  		struct sway_container *con, enum wlr_edges edge) {
  	seatop_end(seat);
-@@ -140,8 +475,6 @@ void seatop_begin_resize_tiling(struct sway_seat *seat,
+@@ -146,8 +481,6 @@
  		e->h_sib = container_get_resize_sibling(e->h_con, e->edge_x);
  
  		if (e->h_con) {
@@ -651,11 +652,10 @@ Last-Update: 2026-12-14
  			e->h_con_orig_width = e->h_con->pending.width;
  		}
  	}
-@@ -150,14 +483,30 @@ void seatop_begin_resize_tiling(struct sway_seat *seat,
- 		e->v_con = container_find_resize_parent(e->con, e->edge_y);
+@@ -157,13 +490,29 @@
  		e->v_sib = container_get_resize_sibling(e->v_con, e->edge_y);
  
-+		if (e->v_con) {
+ 		if (e->v_con) {
 +			e->v_con_orig_height = e->v_con->pending.height;
 +		}
 +	}
@@ -672,7 +672,7 @@ Last-Update: 2026-12-14
 +			container_set_resizing(e->h_con, true);
 +			container_set_resizing(e->h_sib, true);
 +		}
- 		if (e->v_con) {
++		if (e->v_con) {
  			container_set_resizing(e->v_con, true);
  			container_set_resizing(e->v_sib, true);
 -			e->v_con_orig_height = e->v_con->pending.height;
@@ -686,7 +686,7 @@ Last-Update: 2026-12-14
  	transaction_commit_dirty();
 --- a/sway/meson.build
 +++ b/sway/meson.build
-@@ -119,6 +119,7 @@ sway_sources = files(
+@@ -119,6 +119,7 @@
  	'commands/swap.c',
  	'commands/tiling_drag.c',
  	'commands/tiling_drag_threshold.c',
@@ -696,7 +696,7 @@ Last-Update: 2026-12-14
  	'commands/titlebar_border_thickness.c',
 --- a/sway/sway.5.scd
 +++ b/sway/sway.5.scd
-@@ -1054,6 +1054,19 @@ The default colors are:
+@@ -1070,6 +1070,19 @@
  	be held. _none_ disables swapping. The default is _Shift_. This does not
  	change which drag styles are enabled.
  
