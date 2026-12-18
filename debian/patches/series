@@ -37,3 +37,4 @@
 38-resize-share-like-i3.patch
 31-libinput-scroll-circular.patch
 35-mouse-binding-scope-and-workspace-clicks.patch
+58-libinput-tap-map-lrn.patch
