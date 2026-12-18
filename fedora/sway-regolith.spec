@@ -87,5 +87,5 @@ make -f fedora/Makefile check
 %files -f sway-regolith.files
 
 %changelog
-* Mon Dec 14 2026 Joseph Moon <joemoonmeta@meta.com> - 1.11.2-2
+* Wed Dec 16 2026 Joseph Moon <joemoonmeta@meta.com> - 1.11.2-2
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
