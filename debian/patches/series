@@ -38,3 +38,4 @@
 31-libinput-scroll-circular.patch
 35-mouse-binding-scope-and-workspace-clicks.patch
 58-libinput-tap-map-lrn.patch
+41-new-window-placement-like-i3.patch
