@@ -38,3 +38,4 @@
 58-libinput-tap-map-lrn.patch
 57-locate-pointer.patch
 41-new-window-placement-like-i3.patch
+56-popups-below-overlay-layer.patch
