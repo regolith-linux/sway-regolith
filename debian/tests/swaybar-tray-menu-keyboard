@@ -1,0 +1,48 @@
+#!/bin/sh
+# 39-swaybar-tray-menu-keyboard: swaybar's tray menus work from the keyboard.
+# A test tray application offers a menu with a separator, a disabled and a
+# hidden entry and a submenu; a wev window has the focus. A persistent
+# virtual pointer and keyboard (vinput.c) open the menu and drive it.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+
+# vinput: a virtual pointer and keyboard that stay for the whole test
+for proto in wlr-virtual-pointer-unstable-v1 virtual-keyboard-unstable-v1; do
+	wayland-scanner client-header "debian/tests/protocols/$proto.xml" "$WORK/$proto-client-protocol.h"
+	wayland-scanner private-code "debian/tests/protocols/$proto.xml" "$WORK/$proto-protocol.c"
+done
+# shellcheck disable=SC2046
+cc -o "$WORK/vinput" -I"$WORK" debian/tests/vinput.c \
+	"$WORK/wlr-virtual-pointer-unstable-v1-protocol.c" \
+	"$WORK/virtual-keyboard-unstable-v1-protocol.c" \
+	$(pkg-config --cflags --libs wayland-client xkbcommon)
+
+cat > "$WORK/config" <<'EOF'
+output HEADLESS-1 resolution 1280x800
+default_border none
+focus_follows_mouse no
+input type:keyboard {
+    repeat_delay 300
+    repeat_rate 20
+}
+bar {
+    position top
+    font pango:DejaVu Sans 10
+    tray_output *
+    tray_padding 2
+}
+EOF
+start_sway "$WORK/config"
+
+for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+	case "$socket" in *.lock) continue ;; esac
+	export WAYLAND_DISPLAY="${socket##*/}"
+done
+
+if ! python3 debian/tests/swaybar-tray-menu-keyboard.py "$WORK"; then
+	cat "$WORK/sway.log"
+	fail "tray menu keyboard checks failed"
+fi
+echo "PASS: swaybar-tray-menu-keyboard"
