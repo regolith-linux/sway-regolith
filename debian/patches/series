@@ -25,3 +25,4 @@
 31-libinput-scroll-circular.patch
 40-floating-follow-output-resize.patch
 48-floating-x11-size-hints.patch
+33-swaybar-mouse-dispatch-i3bar-parity.patch

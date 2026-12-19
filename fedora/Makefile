@@ -51,6 +51,7 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/31-libinput-scroll-circular.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/40-floating-follow-output-resize.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/48-floating-x11-size-hints.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/33-swaybar-mouse-dispatch-i3bar-parity.patch
 	touch $@
 
 build: .fedora-patched
