@@ -46,3 +46,5 @@
 53-workspace-leaves-global-fullscreen.patch
 44-scratchpad-like-i3.patch
 54-escape-parent-titles.patch
+49-xwayland-keyboard-grab.patch
+50-output-split.patch
