@@ -59,6 +59,7 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/42-command-failures-like-i3.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/59-sticky-floating-output-removal.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/47-xwayland-window-requests.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/38-resize-share-like-i3.patch
 	touch $@
 
 build: .fedora-patched
