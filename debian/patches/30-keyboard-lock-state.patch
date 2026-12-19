@@ -48,7 +48,7 @@ Last-Update: 2026-12-06
  void input_manager_reset_input(struct sway_input_device *input_device);
 --- a/include/sway/input/keyboard.h
 +++ b/include/sway/input/keyboard.h
-@@ -126,6 +126,14 @@ struct sway_keyboard {
+@@ -114,6 +114,14 @@ struct sway_keyboard {
  
  	struct wl_event_source *key_repeat_source;
  	struct sway_binding *repeat_binding;
@@ -63,7 +63,7 @@ Last-Update: 2026-12-06
  };
  
  struct sway_keyboard_group {
-@@ -174,4 +182,20 @@ bool sway_keyboard_a11y_enabled(const st
+@@ -162,4 +170,20 @@ bool sway_keyboard_a11y_enabled(const st
   */
  bool sway_keyboard_a11y_handle_key(struct sway_keyboard *keyboard,
  		struct wlr_keyboard_key_event *event);
@@ -91,7 +91,7 @@ Last-Update: 2026-12-06
  #include <string.h>
  #include <strings.h>
  #include "sway/commands.h"
-@@ -42,21 +43,17 @@ static const struct cmd_handler input_ha
+@@ -38,21 +39,17 @@ static const struct cmd_handler input_ha
  	{ "tap", input_cmd_tap },
  	{ "tap_button_map", input_cmd_tap_button_map },
  	{ "tool_mode", input_cmd_tool_mode },
@@ -115,7 +115,7 @@ Last-Update: 2026-12-06
  struct cmd_results *cmd_input(int argc, char **argv) {
  	struct cmd_results *error = NULL;
  	if ((error = checkarg(argc, "input", EXPECTED_AT_LEAST, 2))) {
-@@ -70,24 +67,16 @@ struct cmd_results *cmd_input(int argc,
+@@ -66,24 +63,16 @@ struct cmd_results *cmd_input(int argc, 
  		return cmd_results_new(CMD_FAILURE, "Couldn't allocate config");
  	}
  
@@ -147,7 +147,7 @@ Last-Update: 2026-12-06
  		char *error = NULL;
  		struct input_config *ic =
  			store_input_config(config->handler_context.input_config, &error);
-@@ -104,6 +93,10 @@ struct cmd_results *cmd_input(int argc,
+@@ -100,6 +89,10 @@ struct cmd_results *cmd_input(int argc, 
  
  		if (!config->reading) {
  			input_manager_apply_input_config(ic);
@@ -619,9 +619,9 @@ Last-Update: 2026-12-06
  	sway_keyboard_disarm_key_repeat(keyboard);
 --- a/sway/ipc-json.c
 +++ b/sway/ipc-json.c
-@@ -1183,6 +1183,12 @@ json_object *ipc_json_describe_input(str
- 		json_object_object_add(object, "mouse_keys_max_speed",
- 			json_object_new_int(a11y.mouse_keys_max_speed));
+@@ -1175,6 +1175,12 @@ json_object *ipc_json_describe_input(str
+ 		json_object_object_add(object, "bounce_keys",
+ 			json_object_new_int(a11y.bounce_keys));
  
 +		uint32_t locks = sway_keyboard_get_locks(keyboard);
 +		json_object_object_add(object, "xkb_num_lock",
@@ -658,10 +658,10 @@ Last-Update: 2026-12-06
  
 --- a/sway/sway-ipc.7.scd
 +++ b/sway/sway-ipc.7.scd
-@@ -1186,6 +1186,14 @@ following properties:
- |- mouse_keys_max_speed
+@@ -1174,6 +1174,14 @@ following properties:
+ |- bounce_keys
  :  integer
- :  (Only keyboards) The mouse keys maximum speed in pixels per second
+ :  (Only keyboards) The bounce keys delay in milliseconds, 0 when disabled
 +|- xkb_num_lock
 +:  boolean
 +:  (Only keyboards) Whether Num Lock is on. For a keyboard in a keyboard
@@ -673,7 +673,7 @@ Last-Update: 2026-12-06
  |- scroll_factor
  :  floating
  :  (Only pointers) Multiplier applied on scroll event values.
-@@ -1903,6 +1911,9 @@ The following change types are currently
+@@ -1891,6 +1899,9 @@ The following change types are currently
  :  (Keyboards only) The keymap for the keyboard has changed
  |- xkb_layout
  :  (Keyboards only) The effective layout in the keymap has changed
