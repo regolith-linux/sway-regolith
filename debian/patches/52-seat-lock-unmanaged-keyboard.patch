@@ -1,0 +1,56 @@
+From: Tudor Brindus <me@tbrindus.ca>
+Date: Thu, 3 Dec 2026 00:54:08 -0500
+Subject: input/seat: take the keyboard from unmanaged X11 windows on lock
+Origin: upstream, https://github.com/swaywm/sway/commit/be97558086d513a11aa9561a7f3370e08ab92b9b
+Bug: https://github.com/swaywm/sway/issues/9431
+Applied-Upstream: commit:be97558086d513a11aa9561a7f3370e08ab92b9b
+Last-Update: 2026-12-07
+
+When the session locks, `seat_unfocus_unless_client` takes input away
+from every client but the lock client. For the keyboard, it only
+checks the focused layer surface and the focused node. An unmanaged
+Xwayland surface, like an override-redirect window that sway focused
+on map, is neither: it has keyboard focus on top of the focused node.
+
+If that node is a view, unfocusing it clears keyboard focus too. If
+it is a workspace, as on an empty workspace, nothing does. The X11
+window keeps the keyboard until the lock client maps its lock
+surface, and gets every key typed in between. If the lock client
+never maps one, that lasts the whole lock.
+
+These checks date back to b7e77949 ("Implement input-inhibit in sway,
+swaylock"), four days before 2b357af7 ("Give keyboard focus to
+unmanaged xwayland surfaces").
+
+`seat_unfocus_unless_client` already clears pointer and touch focus
+by client. Do the same for the keyboard: clear its focus when the
+focused surface belongs to another client.
+
+Backported unchanged from swaywm/sway#9432; only the line numbers
+differ.
+
+Rebased on 2026-12-07 directly onto packaging/v1.11-regolith, so it
+no longer depends on any other open sway-regolith pull request.
+---
+ sway/input/seat.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/sway/input/seat.c b/sway/input/seat.c
+index d7c1c13..a80f3d0 100644
+--- a/sway/input/seat.c
++++ b/sway/input/seat.c
+@@ -1511,6 +1511,14 @@ void seat_unfocus_unless_client(struct sway_seat *seat, struct wl_client *client
+ 					now.tv_nsec / 1000, point->touch_id);
+ 		}
+ 	}
++	// An unmanaged Xwayland surface can have keyboard focus without being
++	// the focused node
++	struct wlr_surface *keyboard_focus =
++		seat->wlr_seat->keyboard_state.focused_surface;
++	if (keyboard_focus &&
++			wl_resource_get_client(keyboard_focus->resource) != client) {
++		seat_set_focus_surface(seat, NULL, false);
++	}
+ }
+ 
+ struct sway_node *seat_get_focus_inactive(struct sway_seat *seat,
