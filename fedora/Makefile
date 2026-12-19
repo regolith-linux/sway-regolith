@@ -42,8 +42,33 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/16-floating-restore-next-to-sibling.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/17-sticky-keeps-focus-on-workspace-switch.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/18-move-direction-ppt.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/23-swaynag-keyboard-control.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/30-keyboard-lock-state.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/27-swaybar-font-height-freeze.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/25-tiling-drag-i3-modes.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/14-output-mirroring.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/24-output-mirroring-manager.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/31-libinput-scroll-circular.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/40-floating-follow-output-resize.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/48-floating-x11-size-hints.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/33-swaybar-mouse-dispatch-i3bar-parity.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/45-click-assist.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/34-primary-output.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/37-workspace-assignments-by-number.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/43-ipc-socket-discovery.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/42-command-failures-like-i3.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/59-sticky-floating-output-removal.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/47-xwayland-window-requests.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/38-resize-share-like-i3.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/35-mouse-binding-scope-and-workspace-clicks.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/58-libinput-tap-map-lrn.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/57-locate-pointer.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/41-new-window-placement-like-i3.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/56-popups-below-overlay-layer.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/46-tiling-resize-preview.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/52-seat-lock-unmanaged-keyboard.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/53-workspace-leaves-global-fullscreen.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/44-scratchpad-like-i3.patch
 	touch $@
 
 build: .fedora-patched
