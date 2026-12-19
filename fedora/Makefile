@@ -50,6 +50,7 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/24-output-mirroring-manager.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/31-libinput-scroll-circular.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/40-floating-follow-output-resize.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/48-floating-x11-size-hints.patch
 	touch $@
 
 build: .fedora-patched
