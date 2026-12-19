@@ -54,6 +54,7 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/33-swaybar-mouse-dispatch-i3bar-parity.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/45-click-assist.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/34-primary-output.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/37-workspace-assignments-by-number.patch
 	touch $@
 
 build: .fedora-patched
