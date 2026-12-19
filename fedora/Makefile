@@ -64,6 +64,7 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/58-libinput-tap-map-lrn.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/57-locate-pointer.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/41-new-window-placement-like-i3.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/56-popups-below-overlay-layer.patch
 	touch $@
 
 build: .fedora-patched
