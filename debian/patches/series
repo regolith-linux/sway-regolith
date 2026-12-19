@@ -35,3 +35,4 @@
 47-xwayland-window-requests.patch
 38-resize-share-like-i3.patch
 35-mouse-binding-scope-and-workspace-clicks.patch
+58-libinput-tap-map-lrn.patch
