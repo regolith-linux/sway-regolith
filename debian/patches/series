@@ -36,3 +36,4 @@
 38-resize-share-like-i3.patch
 35-mouse-binding-scope-and-workspace-clicks.patch
 58-libinput-tap-map-lrn.patch
+57-locate-pointer.patch
