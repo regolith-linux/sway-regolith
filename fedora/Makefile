@@ -67,6 +67,7 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/56-popups-below-overlay-layer.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/46-tiling-resize-preview.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/52-seat-lock-unmanaged-keyboard.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/53-workspace-leaves-global-fullscreen.patch
 	touch $@
 
 build: .fedora-patched

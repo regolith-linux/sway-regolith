@@ -139,3 +139,7 @@ Restrictions: allow-stderr
 Tests: popups-below-overlay
 Depends: sway-regolith, dbus, grim, python3
 Restrictions: allow-stderr
+
+Tests: workspace-global-fullscreen
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
