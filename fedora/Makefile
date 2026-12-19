@@ -53,6 +53,7 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/48-floating-x11-size-hints.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/33-swaybar-mouse-dispatch-i3bar-parity.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/45-click-assist.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/34-primary-output.patch
 	touch $@
 
 build: .fedora-patched
