@@ -29,3 +29,4 @@
 45-click-assist.patch
 34-primary-output.patch
 37-workspace-assignments-by-number.patch
+43-ipc-socket-discovery.patch
