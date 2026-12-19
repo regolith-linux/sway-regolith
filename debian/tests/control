@@ -87,3 +87,63 @@ Restrictions: allow-stderr
 Tests: floating-output-resize
 Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
 Restrictions: allow-stderr
+
+Tests: floating-x11-size-hints
+Depends: sway-regolith, xwayland, python3, python3-xlib, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: click-assist
+Depends: sway-regolith, dbus, python3, wev
+Restrictions: allow-stderr
+
+Tests: primary-output
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: workspace-assignments-by-number
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: ipc-socket-discovery
+Depends: sway-regolith, dbus, xwayland, x11-utils, i3-wm
+Restrictions: allow-stderr
+
+Tests: command-failures
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: sticky-output-removal
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: xwayland-window-requests
+Depends: sway-regolith, xwayland, python3, python3-xlib, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: resize-share-like-i3
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: mouse-bindings-i3
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: locate-pointer
+Depends: sway-regolith, dbus, grim, python3, wtype
+Restrictions: allow-stderr
+
+Tests: new-window-placement
+Depends: sway-regolith, dbus, foot, fonts-dejavu-core, xwayland, python3, python3-xlib
+Restrictions: allow-stderr
+
+Tests: popups-below-overlay
+Depends: sway-regolith, dbus, grim, python3
+Restrictions: allow-stderr
+
+Tests: workspace-global-fullscreen
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core
+Restrictions: allow-stderr
+
+Tests: scratchpad-like-i3
+Depends: sway-regolith, dbus, jq, foot, fonts-dejavu-core, xwayland, python3, python3-xlib
+Restrictions: allow-stderr

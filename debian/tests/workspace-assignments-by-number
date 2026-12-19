@@ -1,0 +1,278 @@
+#!/bin/sh
+# 37-workspace-assignments-by-number: a workspace line written with only a
+# number (workspace 3 output X, workspace 3 gaps inner N) applies to every
+# workspace with that number (3:mail), as in i3 4.25.1, when a workspace is
+# created, on hot-plug, for an output's first and replacement workspaces and
+# on rename. Lines naming a whole workspace keep sway's rules.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+
+CHECKS=0
+FAILED=0
+
+# check NAME GOT WANT: record one check and go on.
+check() {
+	CHECKS=$((CHECKS + 1))
+	if [ "$2" = "$3" ]; then
+		echo "ok   $1: $2"
+	else
+		echo "FAIL $1: got '$2', expected '$3'"
+		FAILED=$((FAILED + 1))
+	fi
+}
+
+# new_session CONFIG_LINES: restart headless sway with fresh state, three
+# 1280x800 outputs side by side and CONFIG_LINES appended to the config.
+new_session() {
+	if [ -n "${EVENTS_PID:-}" ]; then
+		kill "$EVENTS_PID" 2>/dev/null || true
+		wait "$EVENTS_PID" 2>/dev/null || true
+	fi
+	if [ -n "${SWAY_PID:-}" ]; then
+		kill "$SWAY_PID" 2>/dev/null || true
+		wait "$SWAY_PID" 2>/dev/null || true
+	fi
+	SESSION=$((${SESSION:-0} + 1))
+	export XDG_RUNTIME_DIR="$WORK/run-$SESSION"
+	mkdir -m 700 "$XDG_RUNTIME_DIR"
+	export WLR_HEADLESS_OUTPUTS=3
+	unset SWAYSOCK WAYLAND_DISPLAY
+	cat > "$WORK/config" <<-EOF
+	xwayland disable
+	default_border none
+	focus_follows_mouse no
+	mouse_warping none
+	output HEADLESS-1 mode --custom 1280x800 position 0 0
+	output HEADLESS-2 mode --custom 1280x800 position 1280 0
+	output HEADLESS-3 mode --custom 1280x800 position 2560 0
+	$1
+	EOF
+	start_sway "$WORK/config"
+	for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+		case "$socket" in *.lock) continue ;; esac
+		export WAYLAND_DISPLAY="${socket##*/}"
+	done
+	EVENTS="$WORK/events-$SESSION"
+	swaymsg -r -m -t subscribe '["workspace"]' > "$EVENTS" &
+	EVENTS_PID=$!
+	sleep 0.3
+}
+
+cmd() {
+	swaymsg "$1" > /dev/null || fail "command failed: $1"
+}
+
+# open NAME: open a foot window with app_id NAME on the focused workspace.
+open() {
+	foot --app-id "$1" sh -c 'exec sleep 3600' > /dev/null 2>&1 &
+	i=0
+	until swaymsg -t get_tree -r | jq -e --arg n "$1" \
+			'.. | objects | select(.app_id? == $n and .focused)' > /dev/null; do
+		i=$((i + 1))
+		[ "$i" -le 50 ] || fail "window $1 did not appear"
+		sleep 0.2
+	done
+}
+
+workspaces() {
+	swaymsg -t get_workspaces -r | jq -r "$1"
+}
+
+ws_output() {
+	workspaces "[.[] | select(.name == \"$1\") | .output] | first // \"none\""
+}
+
+ws_visible() {
+	workspaces "[.[] | select(.name == \"$1\") | .visible | tostring] | first // \"none\""
+}
+
+# output_ws OUTPUT: the names of the workspaces on OUTPUT, sorted
+output_ws() {
+	workspaces "[.[] | select(.output == \"$1\") | .name] | sort | join(\" \")"
+}
+
+focused() {
+	swaymsg -t get_tree -r | jq -r 'first(.. | objects |
+		select(.focused? == true) | .app_id // ("workspace " + .name))'
+}
+
+# app_ws APP: the workspace holding the window APP
+app_ws() {
+	swaymsg -t get_tree -r | jq -r --arg n "$1" 'first(.. | objects |
+		select(.type? == "workspace") |
+		select(any(.. | objects; .app_id? == $n)) | .name) // "none"'
+}
+
+# inset APP: how far the window APP sits from the left edge of its output
+inset() {
+	swaymsg -t get_tree -r | jq -r --arg n "$1" 'first(.nodes[] | . as $o |
+		.. | objects | select(.app_id? == $n) | .rect.x - $o.rect.x)'
+}
+
+# events NAME: the workspace events about NAME so far, in order
+events() {
+	sleep 0.3
+	jq -r --arg n "$1" 'select(.current.name? == $n) | .change' "$EVENTS" |
+		tr '\n' ' ' | sed 's/ $//'
+}
+
+replug() {
+	cmd "output $1 disable"
+	cmd "output $1 enable"
+}
+
+echo "== creation, gaps, hot-plug, hand moves"
+new_session '
+workspace 3 output HEADLESS-2
+workspace 3 gaps inner 40
+workspace 05 output HEADLESS-3
+workspace 4:mail gaps inner 25
+workspace 4 gaps inner 60
+workspace 4 output HEADLESS-3
+workspace 7:full output HEADLESS-3
+workspace 9 output HEADLESS-2'
+cmd "focus output HEADLESS-1"
+cmd "workspace 1"
+open w1
+cmd "workspace 3:mail"
+check "workspace 3:mail opens on the output of workspace 3" "$(ws_output 3:mail)" HEADLESS-2
+open w3
+check "workspace 3:mail gets the gaps of workspace 3" \
+	"$(($(inset w3) - $(inset w1)))" 40
+cmd "workspace 5:web"
+check "workspace 05 output applies to 5:web" "$(ws_output 5:web)" HEADLESS-3
+open w5
+cmd "workspace 4:mail"
+check "workspace 4 output applies to 4:mail" "$(ws_output 4:mail)" HEADLESS-3
+open w4
+check "the gaps of the 4:mail line win over those of workspace 4" \
+	"$(($(inset w4) - $(inset w1)))" 25
+cmd "[app_id=w1] focus"
+cmd "workspace 13:x"
+check "workspace 3 doesn't apply to 13:x" "$(ws_output 13:x)" HEADLESS-1
+cmd "workspace web3"
+check "workspace 3 doesn't apply to web3" "$(ws_output web3)" HEADLESS-1
+cmd "[app_id=w1] focus"
+open m1
+cmd "move container to workspace 9:chat"
+check "move container to workspace 9:chat creates it on the output of 9" \
+	"$(ws_output 9:chat)" HEADLESS-2
+replug HEADLESS-2
+check "3:mail comes back when its output does" "$(ws_output 3:mail)" HEADLESS-2
+check "9:chat comes back when its output does" "$(ws_output 9:chat)" HEADLESS-2
+cmd "workspace 3:mail"
+cmd "move workspace to output HEADLESS-1"
+check "3:mail can be moved by hand" "$(ws_output 3:mail)" HEADLESS-1
+replug HEADLESS-2
+check "a hand-moved 3:mail goes back to the output of workspace 3" \
+	"$(ws_output 3:mail)" HEADLESS-2
+cmd "workspace 7:full"
+check "workspace 7:full opens on its output" "$(ws_output 7:full)" HEADLESS-3
+open w7
+cmd "move workspace to output HEADLESS-1"
+replug HEADLESS-3
+check "a hand-moved 7:full stays where it was moved (sway rule)" \
+	"$(ws_output 7:full)" HEADLESS-1
+check "5:web comes back to HEADLESS-3" "$(ws_output 5:web)" HEADLESS-3
+check "4:mail comes back to HEADLESS-3" "$(ws_output 4:mail)" HEADLESS-3
+
+echo "== an output's replacement workspace"
+new_session '
+workspace 3 output HEADLESS-2
+workspace 2 output HEADLESS-1
+workspace 4:dev gaps inner 10
+workspace 4 output HEADLESS-2'
+cmd "focus output HEADLESS-1"
+cmd "workspace 3:mail"
+open r3
+check "workspace 3:mail opens on the output of workspace 3" "$(ws_output 3:mail)" HEADLESS-2
+cmd "move workspace to output HEADLESS-1"
+check "HEADLESS-2 gets workspace 4, not a second workspace 3 or 4:dev" \
+	"$(output_ws HEADLESS-2)" 4
+check "only one workspace has the number 3" \
+	"$(workspaces '[.[] | select(.num == 3)] | length')" 1
+
+echo "== the first workspace of an output enabled later"
+new_session '
+output HEADLESS-2 disable
+workspace 1 output HEADLESS-1
+workspace 2 output HEADLESS-1
+workspace 5 output HEADLESS-1
+bindsym Mod4+5 workspace 5:term'
+check "HEADLESS-3 skips 5:term and 2, which are assigned to HEADLESS-1" \
+	"$(output_ws HEADLESS-3)" 3
+cmd "output HEADLESS-2 enable"
+check "HEADLESS-2 skips them too, and 3, which is in use" \
+	"$(output_ws HEADLESS-2)" 4
+
+echo "== rename"
+new_session '
+workspace 5 output HEADLESS-3
+workspace 6 output HEADLESS-2
+workspace 7:full output HEADLESS-3'
+cmd "focus output HEADLESS-1"
+cmd "workspace 20:tmp"
+open r1
+cmd "rename workspace to 5:docs"
+check "renaming to 5:docs moves the workspace to the output of 5" \
+	"$(ws_output 5:docs)" HEADLESS-3
+check "the window goes along" "$(app_ws r1)" 5:docs
+check "the focused window keeps the focus" "$(focused)" r1
+check "the rename is followed by one move event" "$(events 5:docs)" "rename move"
+check "HEADLESS-1 is given a new workspace" \
+	"$(workspaces '[.[] | select(.output == "HEADLESS-1")] | length')" 1
+cmd "focus output HEADLESS-2"
+cmd "workspace 21:side"
+open s1
+cmd "[app_id=r1] focus"
+cmd "rename workspace 21:side to 6:chat"
+check "renaming within the assigned output doesn't move" "$(ws_output 6:chat)" HEADLESS-2
+check "and sends no move event" "$(events 6:chat)" rename
+cmd "rename workspace 6:chat to 5:chat"
+check "a visible workspace renamed to 5:chat moves to HEADLESS-3" \
+	"$(ws_output 5:chat)" HEADLESS-3
+check "where the focus is, so it doesn't show" "$(ws_visible 5:chat)" false
+check "the focus stays on r1" "$(focused)" r1
+cmd "workspace 7:full"
+open f7
+cmd "output HEADLESS-3 disable"
+cmd "rename workspace 7:full to 32:free"
+away=$(ws_output 32:free)
+cmd "output HEADLESS-3 enable"
+check "renamed away from 7:full, it isn't pulled back to HEADLESS-3" \
+	"$(ws_output 32:free)" "$away"
+check "5:docs comes back to HEADLESS-3" "$(ws_output 5:docs)" HEADLESS-3
+cmd "workspace 32:free"
+cmd "output HEADLESS-2 disable"
+away=$(ws_output 32:free)
+cmd "rename workspace to 6:later"
+check "renaming to 6:later while HEADLESS-2 is away doesn't move it" \
+	"$(ws_output 6:later)" "$away"
+cmd "output HEADLESS-2 enable"
+check "6:later moves to HEADLESS-2 once it is back" "$(ws_output 6:later)" HEADLESS-2
+
+echo "== rename shows a visible workspace on its new output"
+new_session '
+workspace 5 output HEADLESS-2'
+cmd "focus output HEADLESS-2"
+cmd "workspace 40:b"
+open st
+cmd "floating enable"
+cmd "sticky enable"
+cmd "focus output HEADLESS-3"
+cmd "workspace 42:c"
+open c1
+cmd "focus output HEADLESS-1"
+cmd "workspace 41:a"
+open a1
+cmd "rename workspace 42:c to 5:c"
+check "5:c moves to HEADLESS-2" "$(ws_output 5:c)" HEADLESS-2
+check "and shows there" "$(ws_visible 5:c)" true
+check "the focus stays on a1" "$(focused)" a1
+check "the sticky window stays on screen" "$(app_ws st)" 5:c
+
+echo "$((CHECKS - FAILED))/$CHECKS checks passed"
+[ "$FAILED" -eq 0 ] || fail "$FAILED of $CHECKS checks failed"
+echo "PASS: workspace-assignments-by-number"
