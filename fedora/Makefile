@@ -56,6 +56,7 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/34-primary-output.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/37-workspace-assignments-by-number.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/43-ipc-socket-discovery.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/42-command-failures-like-i3.patch
 	touch $@
 
 build: .fedora-patched
