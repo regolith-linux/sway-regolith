@@ -34,3 +34,4 @@
 59-sticky-floating-output-removal.patch
 47-xwayland-window-requests.patch
 38-resize-share-like-i3.patch
+35-mouse-binding-scope-and-workspace-clicks.patch
