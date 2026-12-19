@@ -62,6 +62,7 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/31-libinput-scroll-circular.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/58-libinput-tap-map-lrn.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/57-locate-pointer.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/29-xwayland-map-on-late-association.patch
 	touch $@
 
 build: .fedora-patched
