@@ -40,3 +40,4 @@
 41-new-window-placement-like-i3.patch
 56-popups-below-overlay-layer.patch
 46-tiling-resize-preview.patch
+52-seat-lock-unmanaged-keyboard.patch
