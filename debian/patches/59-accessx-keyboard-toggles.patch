@@ -1,0 +1,684 @@
+Description: Add AccessX keyboard toggles and an inactivity timeout
+ Five Shift taps toggle sticky keys, and holding Shift alone for eight
+ seconds toggles slow keys. A configurable idle period clears sticky,
+ slow and bounce keys. Both options are off by default.
+ .
+ These per-keyboard settings give the Wayland session keyboard controls
+ equivalent to the X11 session's AccessX options. Changes are visible
+ through input IPC events and get_inputs.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Forwarded: not-needed
+Last-Update: 2026-12-19
+---
+diff --git a/include/sway/commands.h b/include/sway/commands.h
+index adc99fa..0323183 100644
+--- a/include/sway/commands.h
++++ b/include/sway/commands.h
+@@ -262,6 +262,8 @@ sway_cmd bar_colors_cmd_urgent_workspace;
+ 
+ sway_cmd input_cmd_seat;
+ sway_cmd input_cmd_accel_profile;
++sway_cmd input_cmd_accessx_keyboard_toggles;
++sway_cmd input_cmd_accessx_timeout;
+ sway_cmd input_cmd_bounce_keys;
+ sway_cmd input_cmd_calibration_matrix;
+ sway_cmd input_cmd_click_method;
+diff --git a/include/sway/config.h b/include/sway/config.h
+index ac892fe..fba3320 100644
+--- a/include/sway/config.h
++++ b/include/sway/config.h
+@@ -188,6 +188,8 @@ struct input_config {
+ 	int sticky_keys_two_key_off;
+ 	int slow_keys;
+ 	int bounce_keys;
++	int accessx_keyboard_toggles;
++	int accessx_timeout;
+ 
+ 	// Deprecated mouse keys options, applied to the seats of the matching
+ 	// keyboards (see mouse_keys_apply_config); INT_MIN when unset
+diff --git a/include/sway/input/keyboard.h b/include/sway/input/keyboard.h
+index a50d9dc..a82fe82 100644
+--- a/include/sway/input/keyboard.h
++++ b/include/sway/input/keyboard.h
+@@ -56,6 +56,8 @@ struct sway_keyboard_a11y_config {
+ 	bool sticky_keys_two_key_off;
+ 	int slow_keys; // ms, 0 disables
+ 	int bounce_keys; // ms, 0 disables
++	bool keyboard_toggles;
++	int timeout; // s, 0 disables
+ };
+ 
+ struct sway_key_set {
+@@ -89,6 +91,20 @@ struct sway_keyboard_a11y {
+ 		uint32_t time_msec;
+ 	} bounce_keys[SWAY_KEYBOARD_PRESSED_KEYS_CAP];
+ 	size_t bounce_keys_len;
++
++	// Keyboard toggles: Shift presses counted towards toggling sticky keys,
++	// and the Shift key held to toggle slow keys
++	struct wl_array physical_keys; // uint32_t keycodes, before filtering
++	bool physical_keys_incomplete;
++	int shift_count;
++	uint32_t last_shift_msec;
++	uint32_t toggle_hold_keycode; // 0 when no hold is pending
++	struct wl_event_source *toggle_hold_timer;
++	// The slow keys delay that turning slow keys on restores
++	int last_slow_keys;
++
++	// Accessibility timeout
++	struct wl_event_source *timeout_timer;
+ };
+ 
+ struct sway_keyboard {
+diff --git a/sway/commands/input.c b/sway/commands/input.c
+index 150f110..aeffabc 100644
+--- a/sway/commands/input.c
++++ b/sway/commands/input.c
+@@ -10,6 +10,8 @@
+ // must be in order for the bsearch
+ static const struct cmd_handler input_handlers[] = {
+ 	{ "accel_profile", input_cmd_accel_profile },
++	{ "accessx_keyboard_toggles", input_cmd_accessx_keyboard_toggles },
++	{ "accessx_timeout", input_cmd_accessx_timeout },
+ 	{ "bounce_keys", input_cmd_bounce_keys },
+ 	{ "calibration_matrix", input_cmd_calibration_matrix },
+ 	{ "click_method", input_cmd_click_method },
+diff --git a/sway/commands/input/accessx_keyboard_toggles.c b/sway/commands/input/accessx_keyboard_toggles.c
+new file mode 100644
+index 0000000..9fc9701
+--- /dev/null
++++ b/sway/commands/input/accessx_keyboard_toggles.c
+@@ -0,0 +1,25 @@
++#include <strings.h>
++#include "sway/config.h"
++#include "sway/commands.h"
++
++struct cmd_results *input_cmd_accessx_keyboard_toggles(int argc, char **argv) {
++	struct cmd_results *error = NULL;
++	if ((error = checkarg(argc, "accessx_keyboard_toggles", EXPECTED_EQUAL_TO, 1))) {
++		return error;
++	}
++	struct input_config *ic = config->handler_context.input_config;
++	if (!ic) {
++		return cmd_results_new(CMD_FAILURE, "No input device defined.");
++	}
++
++	if (strcasecmp(argv[0], "enabled") == 0) {
++		ic->accessx_keyboard_toggles = 1;
++	} else if (strcasecmp(argv[0], "disabled") == 0) {
++		ic->accessx_keyboard_toggles = 0;
++	} else {
++		return cmd_results_new(CMD_INVALID,
++			"Expected 'accessx_keyboard_toggles enabled|disabled'");
++	}
++
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
+diff --git a/sway/commands/input/accessx_timeout.c b/sway/commands/input/accessx_timeout.c
+new file mode 100644
+index 0000000..77eb60c
+--- /dev/null
++++ b/sway/commands/input/accessx_timeout.c
+@@ -0,0 +1,26 @@
++#include <limits.h>
++#include <stdlib.h>
++#include "sway/config.h"
++#include "sway/commands.h"
++
++struct cmd_results *input_cmd_accessx_timeout(int argc, char **argv) {
++	struct cmd_results *error = NULL;
++	if ((error = checkarg(argc, "accessx_timeout", EXPECTED_EQUAL_TO, 1))) {
++		return error;
++	}
++	struct input_config *ic = config->handler_context.input_config;
++	if (!ic) {
++		return cmd_results_new(CMD_FAILURE, "No input device defined.");
++	}
++
++	// The timeout is armed in milliseconds
++	char *end;
++	long value = strtol(argv[0], &end, 10);
++	if (end == argv[0] || *end || value < 0 || value > INT_MAX / 1000) {
++		return cmd_results_new(CMD_INVALID,
++			"accessx_timeout expects a non-negative number of seconds");
++	}
++	ic->accessx_timeout = value;
++
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
+diff --git a/sway/config/input.c b/sway/config/input.c
+index b15ebe4..da4484b 100644
+--- a/sway/config/input.c
++++ b/sway/config/input.c
+@@ -47,6 +47,8 @@ struct input_config *new_input_config(const char* identifier) {
+ 	input->sticky_keys_two_key_off = INT_MIN;
+ 	input->slow_keys = INT_MIN;
+ 	input->bounce_keys = INT_MIN;
++	input->accessx_keyboard_toggles = INT_MIN;
++	input->accessx_timeout = INT_MIN;
+ 	input->mouse_keys = INT_MIN;
+ 	input->mouse_keys_init_delay = INT_MIN;
+ 	input->mouse_keys_accel_time = INT_MIN;
+@@ -164,6 +166,12 @@ void merge_input_config(struct input_config *dst, struct input_config *src) {
+ 	if (src->bounce_keys != INT_MIN) {
+ 		dst->bounce_keys = src->bounce_keys;
+ 	}
++	if (src->accessx_keyboard_toggles != INT_MIN) {
++		dst->accessx_keyboard_toggles = src->accessx_keyboard_toggles;
++	}
++	if (src->accessx_timeout != INT_MIN) {
++		dst->accessx_timeout = src->accessx_timeout;
++	}
+ 	if (src->mouse_keys != INT_MIN) {
+ 		dst->mouse_keys = src->mouse_keys;
+ 	}
+diff --git a/sway/input/keyboard_a11y.c b/sway/input/keyboard_a11y.c
+index 7ebb573..0e90522 100644
+--- a/sway/input/keyboard_a11y.c
++++ b/sway/input/keyboard_a11y.c
+@@ -1,5 +1,6 @@
+ #include <limits.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <time.h>
+ #include <wlr/interfaces/wlr_keyboard.h>
+ #include <wlr/types/wlr_keyboard.h>
+@@ -7,11 +8,21 @@
+ #include <xkbcommon/xkbcommon.h>
+ #include <xkbcommon/xkbcommon-names.h>
+ #include "sway/config.h"
++#include "sway/input/input-manager.h"
+ #include "sway/input/keyboard.h"
+ #include "sway/input/seat.h"
++#include "sway/ipc-server.h"
+ #include "sway/server.h"
+ #include "log.h"
+ 
++// Keyboard toggles, as the X server's AccessX keys: pressing and releasing
++// Shift five times toggles sticky keys, holding Shift toggles slow keys
++#define SHIFT_TOGGLE_COUNT 5
++#define SHIFT_COUNT_WINDOW_MSEC 15000
++#define SHIFT_HOLD_MSEC 8000
++// The slow keys delay that the Shift hold turns on when none was set before
++#define DEFAULT_SLOW_KEYS_MSEC 300
++
+ struct sway_slow_key {
+ 	struct sway_keyboard *keyboard;
+ 	struct wlr_keyboard_key_event event;
+@@ -74,6 +85,12 @@ void sway_keyboard_a11y_get_config(const struct input_config *ic,
+ 	if (ic->bounce_keys != INT_MIN) {
+ 		config->bounce_keys = ic->bounce_keys;
+ 	}
++	if (ic->accessx_keyboard_toggles != INT_MIN) {
++		config->keyboard_toggles = ic->accessx_keyboard_toggles;
++	}
++	if (ic->accessx_timeout != INT_MIN) {
++		config->timeout = ic->accessx_timeout;
++	}
+ }
+ 
+ bool sway_keyboard_a11y_enabled(const struct sway_keyboard *keyboard) {
+@@ -83,11 +100,19 @@ bool sway_keyboard_a11y_enabled(const struct sway_keyboard *keyboard) {
+ }
+ 
+ /**
+- * Returns the modifier that sticky keys handles for this key: Shift, Control,
+- * Alt or Super, or 0 for any other key.
++ * Returns true if the keyboard toggles or the accessibility timeout watch the
++ * key events of this keyboard.
+  */
+-static xkb_mod_mask_t sticky_keys_get_modifier(struct sway_keyboard *keyboard,
+-		uint32_t keycode) {
++static bool accessx_enabled(const struct sway_keyboard *keyboard) {
++	const struct sway_keyboard_a11y_config *config = &keyboard->a11y.config;
++	return config->keyboard_toggles || config->timeout > 0;
++}
++
++/**
++ * Gets the keysyms of the first shift level of a key.
++ */
++static int key_get_base_syms(struct sway_keyboard *keyboard, uint32_t keycode,
++		const xkb_keysym_t **keysyms) {
+ 	struct xkb_keymap *keymap = keyboard->wlr->keymap;
+ 	if (!keymap) {
+ 		return 0;
+@@ -98,9 +123,30 @@ static xkb_mod_mask_t sticky_keys_get_modifier(struct sway_keyboard *keyboard,
+ 	if (layout == XKB_LAYOUT_INVALID) {
+ 		return 0;
+ 	}
++	return xkb_keymap_key_get_syms_by_level(keymap, xkb_keycode, layout,
++		0, keysyms);
++}
++
++static bool is_shift_key(struct sway_keyboard *keyboard, uint32_t keycode) {
+ 	const xkb_keysym_t *keysyms;
+-	int len = xkb_keymap_key_get_syms_by_level(keymap, xkb_keycode, layout,
+-		0, &keysyms);
++	int len = key_get_base_syms(keyboard, keycode, &keysyms);
++	for (int i = 0; i < len; ++i) {
++		if (keysyms[i] == XKB_KEY_Shift_L || keysyms[i] == XKB_KEY_Shift_R) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/**
++ * Returns the modifier that sticky keys handles for this key: Shift, Control,
++ * Alt or Super, or 0 for any other key.
++ */
++static xkb_mod_mask_t sticky_keys_get_modifier(struct sway_keyboard *keyboard,
++		uint32_t keycode) {
++	struct xkb_keymap *keymap = keyboard->wlr->keymap;
++	const xkb_keysym_t *keysyms;
++	int len = key_get_base_syms(keyboard, keycode, &keysyms);
+ 	for (int i = 0; i < len; ++i) {
+ 		const char *name = NULL;
+ 		switch (keysyms[i]) {
+@@ -226,6 +272,238 @@ static void sync_modifiers(struct sway_keyboard *keyboard) {
+ 	}
+ }
+ 
++static bool a11y_config_equal(const struct sway_keyboard_a11y_config *a,
++		const struct sway_keyboard_a11y_config *b) {
++	return a->sticky_keys == b->sticky_keys &&
++		a->sticky_keys_two_key_off == b->sticky_keys_two_key_off &&
++		a->slow_keys == b->slow_keys &&
++		a->bounce_keys == b->bounce_keys &&
++		a->keyboard_toggles == b->keyboard_toggles &&
++		a->timeout == b->timeout;
++}
++
++/**
++ * Change the sticky keys, slow keys and bounce keys settings (INT_MIN leaves
++ * one unchanged) for the identifier of a keyboard, as the command
++ * `input <identifier> <option> <value>` would, and send an accessibility input
++ * event for every keyboard whose settings changed.
++ */
++static void a11y_change_settings(struct sway_keyboard *keyboard,
++		int sticky_keys, int slow_keys, int bounce_keys) {
++	struct sway_input_device *device = keyboard->seat_device->input_device;
++
++	struct sway_keyboard_a11y_config current;
++	sway_keyboard_a11y_get_config(input_device_get_config(device), &current);
++	if ((sticky_keys == INT_MIN || sticky_keys == current.sticky_keys) &&
++			(slow_keys == INT_MIN || slow_keys == current.slow_keys) &&
++			(bounce_keys == INT_MIN || bounce_keys == current.bounce_keys)) {
++		return;
++	}
++
++	// The settings of the keyboards the change can apply to, before it
++	size_t len = 0;
++	struct sway_input_device *other;
++	wl_list_for_each(other, &server.input->devices, link) {
++		if (other->wlr_device->type == WLR_INPUT_DEVICE_KEYBOARD &&
++				strcmp(other->identifier, device->identifier) == 0) {
++			len++;
++		}
++	}
++	struct sway_keyboard_a11y_config *before = calloc(len, sizeof(*before));
++	if (!before) {
++		sway_log(SWAY_ERROR, "Failed to allocate accessibility settings");
++		return;
++	}
++	size_t i = 0;
++	wl_list_for_each(other, &server.input->devices, link) {
++		if (other->wlr_device->type == WLR_INPUT_DEVICE_KEYBOARD &&
++				strcmp(other->identifier, device->identifier) == 0) {
++			sway_keyboard_a11y_get_config(input_device_get_config(other),
++				&before[i++]);
++		}
++	}
++
++	struct input_config *ic = new_input_config(device->identifier);
++	if (!ic) {
++		free(before);
++		return;
++	}
++	ic->sticky_keys = sticky_keys;
++	ic->slow_keys = slow_keys;
++	ic->bounce_keys = bounce_keys;
++
++	char *error = NULL;
++	struct input_config *stored = store_input_config(ic, &error);
++	if (!stored) {
++		sway_log(SWAY_ERROR, "Failed to store accessibility settings for %s: %s",
++			device->identifier, error ? error : "(details unavailable)");
++		free_input_config(ic);
++		free(error);
++		free(before);
++		return;
++	}
++	sway_log(SWAY_DEBUG, "Accessibility settings changed for %s",
++		device->identifier);
++	input_manager_apply_input_config(stored);
++
++	// Nothing has added or removed devices in between
++	i = 0;
++	wl_list_for_each(other, &server.input->devices, link) {
++		if (other->wlr_device->type == WLR_INPUT_DEVICE_KEYBOARD &&
++				strcmp(other->identifier, device->identifier) == 0) {
++			struct sway_keyboard_a11y_config after;
++			sway_keyboard_a11y_get_config(input_device_get_config(other),
++				&after);
++			if (!a11y_config_equal(&before[i++], &after)) {
++				ipc_event_input("accessibility", other);
++			}
++		}
++	}
++	free(before);
++}
++
++static void shift_hold_cancel(struct sway_keyboard_a11y *a11y) {
++	if (a11y->toggle_hold_keycode) {
++		a11y->toggle_hold_keycode = 0;
++		wl_event_source_timer_update(a11y->toggle_hold_timer, 0);
++	}
++}
++
++static void shift_hold_start(struct sway_keyboard *keyboard,
++		struct wlr_keyboard_key_event *event) {
++	struct sway_keyboard_a11y *a11y = &keyboard->a11y;
++	if (!a11y->toggle_hold_timer) {
++		return;
++	}
++	a11y->toggle_hold_keycode = event->keycode;
++
++	// Count the hold from the time of the press, unless that time isn't on
++	// our clock
++	int delay = SHIFT_HOLD_MSEC;
++	uint32_t age = get_current_time_msec() - event->time_msec;
++	if (age < (uint32_t)delay) {
++		delay -= age;
++	}
++	wl_event_source_timer_update(a11y->toggle_hold_timer, delay);
++}
++
++static int handle_shift_hold_timer(void *data) {
++	struct sway_keyboard *keyboard = data;
++	struct sway_keyboard_a11y *a11y = &keyboard->a11y;
++	a11y->toggle_hold_keycode = 0;
++
++	// As in X, turning slow keys off turns bounce keys off too
++	if (a11y->config.slow_keys > 0) {
++		a11y_change_settings(keyboard, INT_MIN, 0, 0);
++	} else {
++		int delay = a11y->last_slow_keys > 0 ?
++			a11y->last_slow_keys : DEFAULT_SLOW_KEYS_MSEC;
++		a11y_change_settings(keyboard, INT_MIN, delay, INT_MIN);
++	}
++	return 0;
++}
++
++static int handle_timeout_timer(void *data) {
++	struct sway_keyboard *keyboard = data;
++	// The keyboard toggles and the timeout itself stay as they are
++	a11y_change_settings(keyboard, 0, 0, 0);
++	return 0;
++}
++
++/**
++ * Start the accessibility timeout over, or stop it if it is disabled.
++ */
++static void timeout_restart(struct sway_keyboard_a11y *a11y) {
++	if (a11y->timeout_timer) {
++		wl_event_source_timer_update(a11y->timeout_timer,
++			a11y->config.timeout * 1000);
++	}
++}
++
++/**
++ * Watch a key event as it comes from the keyboard, before bounce keys and
++ * slow keys: any key event restarts the accessibility timeout, and holding
++ * Shift on its own toggles slow keys.
++ */
++static void accessx_handle_key(struct sway_keyboard *keyboard,
++		struct wlr_keyboard_key_event *event) {
++	struct sway_keyboard_a11y *a11y = &keyboard->a11y;
++	if (a11y->config.timeout > 0) {
++		timeout_restart(a11y);
++	}
++
++	// Keep this set even with toggles and filters disabled. Enabling either
++	// while a key is down must not make the next press look unaccompanied.
++	struct wl_array *keys = &a11y->physical_keys;
++	uint32_t *keycode;
++	bool pressed = event->state == WL_KEYBOARD_KEY_STATE_PRESSED;
++	wl_array_for_each(keycode, keys) {
++		if (*keycode == event->keycode) {
++			if (pressed) {
++				return; // This key was already down.
++			}
++			keys->size -= sizeof(*keycode);
++			*keycode = ((uint32_t *)keys->data)[keys->size / sizeof(*keycode)];
++			break;
++		}
++	}
++	if (!pressed) {
++		shift_hold_cancel(a11y);
++		return;
++	}
++
++	bool alone = keys->size == 0;
++	keycode = wl_array_add(keys, sizeof(*keycode));
++	if (!keycode) {
++		a11y->physical_keys_incomplete = true;
++		sway_log(SWAY_ERROR, "Failed to track a physical key press");
++		shift_hold_cancel(a11y);
++		return;
++	}
++	*keycode = event->keycode;
++	if (a11y->config.keyboard_toggles && !a11y->physical_keys_incomplete &&
++			alone && is_shift_key(keyboard, event->keycode)) {
++		shift_hold_start(keyboard, event);
++	} else {
++		shift_hold_cancel(a11y);
++	}
++}
++
++/**
++ * Count the Shift presses towards toggling sticky keys, once a key event has
++ * been delivered: pressing and releasing Shift five times in a row toggles
++ * sticky keys on the fifth release.
++ */
++static void accessx_handle_delivered_key(struct sway_keyboard *keyboard,
++		struct wlr_keyboard_key_event *event) {
++	struct sway_keyboard_a11y *a11y = &keyboard->a11y;
++	if (!a11y->config.keyboard_toggles) {
++		return;
++	}
++	if (!is_shift_key(keyboard, event->keycode)) {
++		a11y->shift_count = 0;
++		return;
++	}
++
++	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
++		uint32_t now = get_current_time_msec();
++		if (a11y->shift_count > 0 &&
++				now - a11y->last_shift_msec <= SHIFT_COUNT_WINDOW_MSEC) {
++			a11y->shift_count++;
++		} else {
++			a11y->shift_count = 1;
++		}
++		a11y->last_shift_msec = now;
++	} else if (a11y->shift_count >= SHIFT_TOGGLE_COUNT) {
++		// The release has been delivered with the old setting, so turning
++		// sticky keys on doesn't latch Shift, and turning them off drops
++		// every latched and locked modifier
++		a11y->shift_count = 0;
++		a11y_change_settings(keyboard, !a11y->config.sticky_keys,
++			INT_MIN, INT_MIN);
++	}
++}
++
+ /**
+  * Deliver a key event that went through bounce keys and slow keys.
+  */
+@@ -254,6 +532,8 @@ static void deliver_key(struct sway_keyboard *keyboard,
+ 		sticky_keys_handle_key(keyboard, event, held);
+ 		sync_modifiers(keyboard);
+ 	}
++
++	accessx_handle_delivered_key(keyboard, event);
+ }
+ 
+ static void slow_key_destroy(struct sway_slow_key *slow_key) {
+@@ -358,10 +638,20 @@ static bool bounce_keys_reject(struct sway_keyboard_a11y *a11y,
+ bool sway_keyboard_a11y_handle_key(struct sway_keyboard *keyboard,
+ 		struct wlr_keyboard_key_event *event) {
+ 	struct sway_keyboard_a11y *a11y = &keyboard->a11y;
+-	if (!sway_keyboard_a11y_enabled(keyboard)) {
++	bool filtered = sway_keyboard_a11y_enabled(keyboard);
++
++	// Track physical presses before any filter or accessibility bypass.
++	accessx_handle_key(keyboard, event);
++	if (!filtered && !accessx_enabled(keyboard)) {
+ 		return false;
+ 	}
+ 
++	if (!filtered) {
++		sway_keyboard_handle_key(keyboard, event);
++		accessx_handle_delivered_key(keyboard, event);
++		return true;
++	}
++
+ 	// Keys are dropped or delivered later, so update the xkb state ourselves
+ 	// when the key is delivered rather than letting wlroots do it now
+ 	struct wlr_keyboard_key_event key = *event;
+@@ -407,7 +697,15 @@ bool sway_keyboard_a11y_handle_key(struct sway_keyboard *keyboard,
+ void sway_keyboard_a11y_init(struct sway_keyboard *keyboard) {
+ 	struct sway_keyboard_a11y *a11y = &keyboard->a11y;
+ 	sway_keyboard_a11y_get_config(NULL, &a11y->config);
++	wl_array_init(&a11y->physical_keys);
+ 	wl_list_init(&a11y->slow_keys);
++	a11y->toggle_hold_timer = wl_event_loop_add_timer(server.wl_event_loop,
++		handle_shift_hold_timer, keyboard);
++	a11y->timeout_timer = wl_event_loop_add_timer(server.wl_event_loop,
++		handle_timeout_timer, keyboard);
++	if (!a11y->toggle_hold_timer || !a11y->timeout_timer) {
++		sway_log(SWAY_ERROR, "Failed to create accessibility timers");
++	}
+ }
+ 
+ void sway_keyboard_a11y_configure(struct sway_keyboard *keyboard,
+@@ -439,12 +737,31 @@ void sway_keyboard_a11y_configure(struct sway_keyboard *keyboard,
+ 		a11y->sticky_locked = 0;
+ 		sync_modifiers(keyboard);
+ 	}
++
++	if (config->slow_keys > 0) {
++		a11y->last_slow_keys = config->slow_keys;
++	}
++	if (config->keyboard_toggles != old.keyboard_toggles) {
++		a11y->shift_count = 0;
++		shift_hold_cancel(a11y);
++	}
++	// The timeout starts when it is set, and when the keyboard appears
++	if (config->timeout != old.timeout) {
++		timeout_restart(a11y);
++	}
+ }
+ 
+ void sway_keyboard_a11y_finish(struct sway_keyboard *keyboard) {
+ 	struct sway_keyboard_a11y *a11y = &keyboard->a11y;
++	wl_array_release(&a11y->physical_keys);
+ 	struct sway_slow_key *slow_key, *tmp;
+ 	wl_list_for_each_safe(slow_key, tmp, &a11y->slow_keys, link) {
+ 		slow_key_destroy(slow_key);
+ 	}
++	if (a11y->toggle_hold_timer) {
++		wl_event_source_remove(a11y->toggle_hold_timer);
++	}
++	if (a11y->timeout_timer) {
++		wl_event_source_remove(a11y->timeout_timer);
++	}
+ }
+diff --git a/sway/ipc-json.c b/sway/ipc-json.c
+index f39d1d0..91439ab 100644
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -1195,6 +1195,10 @@ json_object *ipc_json_describe_input(struct sway_input_device *device) {
+ 			json_object_new_int(a11y.slow_keys));
+ 		json_object_object_add(object, "bounce_keys",
+ 			json_object_new_int(a11y.bounce_keys));
++		json_object_object_add(object, "accessx_keyboard_toggles",
++			json_object_new_boolean(a11y.keyboard_toggles));
++		json_object_object_add(object, "accessx_timeout",
++			json_object_new_int(a11y.timeout));
+ 
+ 		uint32_t locks = sway_keyboard_get_locks(keyboard);
+ 		json_object_object_add(object, "xkb_num_lock",
+diff --git a/sway/meson.build b/sway/meson.build
+index 0a8ea88..0e03eed 100644
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -162,6 +162,8 @@ sway_sources = files(
+ 	'commands/bar/wrap_scroll.c',
+ 
+ 	'commands/input/accel_profile.c',
++	'commands/input/accessx_keyboard_toggles.c',
++	'commands/input/accessx_timeout.c',
+ 	'commands/input/bounce_keys.c',
+ 	'commands/input/calibration_matrix.c',
+ 	'commands/input/click_method.c',
+diff --git a/sway/sway-input.5.scd b/sway/sway-input.5.scd
+index 611d82a..14522b3 100644
+--- a/sway/sway-input.5.scd
++++ b/sway/sway-input.5.scd
+@@ -127,6 +127,28 @@ grouped (see *keyboard_grouping* below). Mouse keys is configured per seat (see
+ 	after the previous accepted press of the same key. The default is 0, which
+ 	disables bounce keys.
+ 
++*input* <identifier> accessx_keyboard_toggles enabled|disabled
++	Enables or disables turning sticky keys and slow keys on and off from the
++	keyboard, the default is disabled. Pressing and releasing Shift five times
++	in a row, with no other key in between and at most 15 seconds between two
++	Shift presses, toggles sticky keys on the fifth release; turning sticky
++	keys off releases all latched and locked modifiers. Holding Shift for 8
++	seconds, with no other key pressed or released, toggles slow keys: turning
++	them on restores the last slow keys delay of the keyboard, or 300
++	milliseconds; turning them off turns bounce keys off too. Only key presses
++	and releases that slow keys and bounce keys accept count as Shift taps.
++
++*input* <identifier> accessx_timeout <seconds>
++	Turns sticky keys, slow keys and bounce keys off once no key of the keyboard
++	has been pressed or released for the given number of seconds, counted from
++	the last key event or from when the option is set. The default is 0, which
++	disables the timeout.
++
++A change made by the keyboard toggles or the timeout applies as *input*
++<identifier> with the identifier of the keyboard would, to every keyboard with
++that identifier, and sends an _input_ IPC event with the change _accessibility_
++for each keyboard whose settings changed.
++
+ *input* <identifier> mouse_keys enabled|disabled++
+ *input* <identifier> mouse_keys_init_delay <milliseconds>++
+ *input* <identifier> mouse_keys_accel_time <milliseconds>++
+diff --git a/sway/sway-ipc.7.scd b/sway/sway-ipc.7.scd
+index 178a9c4..33bc182 100644
+--- a/sway/sway-ipc.7.scd
++++ b/sway/sway-ipc.7.scd
+@@ -1216,6 +1216,13 @@ following properties:
+ |- bounce_keys
+ :  integer
+ :  (Only keyboards) The bounce keys delay in milliseconds, 0 when disabled
++|- accessx_keyboard_toggles
++:  boolean
++:  (Only keyboards) Whether Shift taps and holds toggle sticky keys and slow
++   keys
++|- accessx_timeout
++:  integer
++:  (Only keyboards) The accessibility timeout in seconds, 0 when disabled
+ |- xkb_num_lock
+ :  boolean
+ :  (Only keyboards) Whether Num Lock is on. For a keyboard in a keyboard
+@@ -2013,6 +2020,9 @@ The following change types are currently available:
+ |- xkb_locks
+ :  (Keyboards only) The _xkb\_num\_lock_ or _xkb\_caps\_lock_ state of the
+    keyboard has changed
++|- accessibility
++:  (Keyboards only) The keyboard toggles or the accessibility timeout changed
++   the keyboard's accessibility settings
+ |- libinput_config
+ :  (libinput device only) A libinput config option for the device changed
+ 
