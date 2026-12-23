@@ -21,47 +21,21 @@ unexport PREFIX LIBDIR SYSCONFDIR BUILDDIR INSTALL CP PYTHON MESON_FLAGS
 .PHONY: all build install patch
 all: build
 
-# Debian quilt series (debian/patches/series) applied once; stamp file prevents double application
+# Fedora exclusions from porting/fedora/repos.json "patch_exclude" (names as in debian/patches/series)
+FEDORA_PATCH_EXCLUDE :=
+
+# Debian quilt series (debian/patches/series), read at build time and applied in series order: blank lines and
+# comments skipped, quilt options after the name ignored, FEDORA_PATCH_EXCLUDE left out. Applied once; the stamp
+# file prevents double application. A patch that fails stops the build.
 patch: .fedora-patched
 .fedora-patched:
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/0001-Install-zsh-completions-into-the-correct-directory.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/0002-Modify-default-configuration-for-Debian.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/0004-feat-comment-default-output-setting.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/0005-xdg-shell-fix-reported-WM-capabilities.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/0006-revert_drag_lock_default_to_disabled.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/01-regolith-trawl.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/02-version-fix.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/04-dbus-tray
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/05-remove-config
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/07-keyboard-accessibility.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/08-variable-command-name.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/09-workspace-name-hex-escape.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/10-bind-none-disables-binding.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/11-validate-included-configs.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/12-i3-tree-moves.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/13-a11y-keyboard-monitor.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/15-move-promotion-fractions.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/16-floating-restore-next-to-sibling.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/17-sticky-keeps-focus-on-workspace-switch.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/18-move-direction-ppt.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/30-keyboard-lock-state.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/14-output-mirroring.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/24-output-mirroring-manager.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/23-swaynag-keyboard-control.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/27-swaybar-font-height-freeze.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/25-tiling-drag-i3-modes.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/48-floating-x11-size-hints.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/33-swaybar-mouse-dispatch-i3bar-parity.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/45-click-assist.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/34-primary-output.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/40-floating-follow-output-resize.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/37-workspace-assignments-by-number.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/43-ipc-socket-discovery.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/42-command-failures-like-i3.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/38-resize-share-like-i3.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/31-libinput-scroll-circular.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/58-libinput-tap-map-lrn.patch
-	patch -p1 --forward --no-backup-if-mismatch < debian/patches/57-locate-pointer.patch
+	set -e; \
+	while read -r p opts || [ -n "$$p" ]; do \
+	  case "$$p" in ''|'#'*) continue ;; esac; \
+	  case " $(FEDORA_PATCH_EXCLUDE) " in *" $$p "*) echo "skipping debian/patches/$$p (Fedora exclusion)"; continue ;; esac; \
+	  echo "applying debian/patches/$$p"; \
+	  patch -p1 --forward --no-backup-if-mismatch < "debian/patches/$$p"; \
+	done < debian/patches/series
 	touch $@
 
 build: .fedora-patched
