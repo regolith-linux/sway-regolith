@@ -162,7 +162,7 @@ Last-Update: 2026-12-05
 +
 +	floating_apply_size_hints(hints, &width, &height, vertical);
 +	if (width == old_width && height == old_height) {
-+		return cmd_results_new(CMD_INVALID, "Cannot resize any further");
++		return cmd_results_new(CMD_FAILURE, "Cannot resize any further");
 +	}
 +
 +	int grow_width = width - old_width;
