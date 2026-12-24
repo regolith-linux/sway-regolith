@@ -1,0 +1,54 @@
+#!/bin/sh
+# 60-ipc-request-id: RUN_COMMAND_WITH_ID runs commands like RUN_COMMAND, and
+# the input events they cause carry the request's id. The message itself is
+# checked on a headless sway. The events need a keyboard that sway configures,
+# which the headless backend has none of, so they are checked on sway's X11
+# backend under Xvfb.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+unset DISPLAY WAYLAND_DISPLAY SWAYSOCK
+
+XVFB_PID=""
+request_id_cleanup() {
+	if [ -n "$XVFB_PID" ]; then
+		kill "$XVFB_PID" 2>/dev/null || true
+		wait "$XVFB_PID" 2>/dev/null || true
+	fi
+	cleanup
+}
+trap request_id_cleanup EXIT
+
+printf 'xwayland disable\n' > "$WORK/config"
+start_sway "$WORK/config"
+if ! python3 debian/tests/ipc-request-id.py protocol; then
+	cat "$WORK/sway.log"
+	fail "RUN_COMMAND_WITH_ID checks failed"
+fi
+kill "$SWAY_PID"
+wait "$SWAY_PID" 2>/dev/null || true
+SWAY_PID=""
+rm -f "$XDG_RUNTIME_DIR"/sway-ipc.*.sock
+
+# A display number no other X server of this test run uses.
+display=:$(( $$ % 1000 + 100 ))
+Xvfb "$display" -screen 0 1024x768x24 -nolisten tcp > "$WORK/xvfb.log" 2>&1 &
+XVFB_PID=$!
+i=0
+until [ -e "/tmp/.X11-unix/X${display#:}" ]; do
+	i=$((i + 1))
+	if [ "$i" -gt 50 ] || ! kill -0 "$XVFB_PID" 2>/dev/null; then
+		cat "$WORK/xvfb.log"
+		fail "Xvfb did not start"
+	fi
+	sleep 0.1
+done
+export DISPLAY="$display" WLR_BACKENDS=x11
+unset WLR_LIBINPUT_NO_DEVICES
+start_sway "$WORK/config"
+if ! python3 debian/tests/ipc-request-id.py events; then
+	cat "$WORK/sway.log"
+	fail "request_id event checks failed"
+fi
+echo "PASS: ipc-request-id"
