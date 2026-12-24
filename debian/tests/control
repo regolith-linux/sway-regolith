@@ -151,3 +151,7 @@ Restrictions: allow-stderr
 Tests: xdg-popups-before-map
 Depends: sway-regolith, python3
 Restrictions: allow-stderr
+
+Tests: ipc-request-id
+Depends: sway-regolith, dbus, python3, xvfb
+Restrictions: allow-stderr

@@ -1,0 +1,287 @@
+Description: Let IPC clients mark the input events their commands cause
+ sway's input events don't say what caused them. A client that both sets
+ input options and follows them, such as regolith-inputd mirroring sway's
+ settings to GSettings, can't tell its own changes from the user's, from
+ another client's or from a reload's, and has to guess from timing.
+ .
+ A new message type, RUN_COMMAND_WITH_ID (200), runs commands like
+ RUN_COMMAND on behalf of a request the client names. Its payload is a JSON
+ object with a non-empty string request_id and a string command. Every input
+ event sway sends while it runs the commands carries the request's id in a
+ new request_id property. The reply is RUN_COMMAND's; a payload that isn't
+ such an object gets a single parse_error result and runs nothing.
+ .
+ Events sway sends later from its event loop carry no id: a reload runs from
+ an idle callback, so its device resets have none. sway doesn't reply to a
+ message type it doesn't know, so GET_VERSION now lists "request_id" in a
+ new extensions array, for clients to check before sending the new message.
+ .
+ Clients that don't send RUN_COMMAND_WITH_ID see no change: their messages,
+ replies and events stay as they were, apart from the new GET_VERSION
+ property. sway-ipc(7) describes the message, the event property and the
+ extensions array.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Forwarded: not-needed
+Last-Update: 2026-12-24
+---
+diff --git a/include/ipc.h b/include/ipc.h
+index ff011750..8fe0624e 100644
+--- a/include/ipc.h
++++ b/include/ipc.h
+@@ -23,6 +23,9 @@ enum ipc_command_type {
+ 	IPC_GET_INPUTS = 100,
+ 	IPC_GET_SEATS = 101,
+ 
++	// Regolith command types, numbered apart from i3's and sway's
++	IPC_COMMAND_WITH_ID = 200,
++
+ 	// Events sent from sway to clients. Events have the highest bits set.
+ 	IPC_EVENT_WORKSPACE = ((1<<31) | 0),
+ 	IPC_EVENT_OUTPUT = ((1<<31) | 1),
+diff --git a/sway/ipc-json.c b/sway/ipc-json.c
+index 91439ab6..d681b0be 100644
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -236,6 +236,12 @@ json_object *ipc_json_get_version(void) {
+ 	json_object_object_add(version, "patch", json_object_new_int(patch));
+ 	json_object_object_add(version, "loaded_config_file_name", json_object_new_string(config->current_config_path));
+ 
++	// IPC features clients can't detect otherwise: sway doesn't reply to a
++	// message type it doesn't know
++	json_object *extensions = json_object_new_array();
++	json_object_array_add(extensions, json_object_new_string("request_id"));
++	json_object_object_add(version, "extensions", extensions);
++
+ 	return version;
+ }
+ 
+diff --git a/sway/ipc-server.c b/sway/ipc-server.c
+index e1671b45..528fcb2e 100644
+--- a/sway/ipc-server.c
++++ b/sway/ipc-server.c
+@@ -45,6 +45,11 @@ static struct wl_listener ipc_display_destroy;
+ 
+ static const char ipc_magic[] = {'i', '3', '-', 'i', 'p', 'c'};
+ 
++// The request id of the RUN_COMMAND_WITH_ID message being run, if any. Input
++// events sway sends while it runs carry it, so that a client can tell the
++// events its own commands caused from everyone else's.
++static const char *ipc_request_id = NULL;
++
+ #define IPC_HEADER_SIZE (sizeof(ipc_magic) + 8)
+ 
+ struct ipc_client {
+@@ -611,6 +616,10 @@ void ipc_event_input(const char *change, struct sway_input_device *device) {
+ 	json_object *json = json_object_new_object();
+ 	json_object_object_add(json, "change", json_object_new_string(change));
+ 	json_object_object_add(json, "input", ipc_json_describe_input(device));
++	if (ipc_request_id) {
++		json_object_object_add(json, "request_id",
++			json_object_new_string(ipc_request_id));
++	}
+ 
+ 	const char *json_string = json_object_to_json_string(json);
+ 	ipc_send_event(json_string, IPC_EVENT_INPUT);
+@@ -719,6 +728,40 @@ static void ipc_get_marks_callback(struct sway_container *con, void *data) {
+ 	}
+ }
+ 
++// Run `commands` (`length` bytes, NUL-terminated) as RUN_COMMAND does and
++// reply with their results. Newlines separate commands like semicolons.
++static void ipc_run_command(struct ipc_client *client,
++		enum ipc_command_type payload_type, char *commands, size_t length) {
++	char *line = strtok(commands, "\n");
++	while (line) {
++		size_t line_length = strlen(line);
++		if (line + line_length >= commands + length) {
++			break;
++		}
++		line[line_length] = ';';
++		line = strtok(NULL, "\n");
++	}
++
++	list_t *res_list = execute_command(commands, NULL, NULL);
++	if (modeset_is_pending()) {
++		// IPC expects commands to have taken immediate effect, so we need
++		// to force a modeset after output commands. We do a single modeset
++		// here to avoid modesetting for every output command in sequence.
++		force_modeset();
++	}
++	transaction_commit_dirty();
++	char *json = cmd_results_to_json(res_list);
++	int json_length = strlen(json);
++	ipc_send_reply(client, payload_type, json, (uint32_t)json_length);
++	free(json);
++	while (res_list->length) {
++		struct cmd_results *results = res_list->items[0];
++		free_cmd_results(results);
++		list_del(res_list, 0);
++	}
++	list_free(res_list);
++}
++
+ void ipc_client_handle_command(struct ipc_client *client, uint32_t payload_length,
+ 		enum ipc_command_type payload_type) {
+ 	if (!sway_assert(client != NULL, "client != NULL")) {
+@@ -747,34 +790,40 @@ void ipc_client_handle_command(struct ipc_client *client, uint32_t payload_lengt
+ 	switch (payload_type) {
+ 	case IPC_COMMAND:
+ 	{
+-		char *line = strtok(buf, "\n");
+-		while (line) {
+-			size_t line_length = strlen(line);
+-			if (line + line_length >= buf + payload_length) {
+-				break;
+-			}
+-			line[line_length] = ';';
+-			line = strtok(NULL, "\n");
+-		}
++		ipc_run_command(client, payload_type, buf, payload_length);
++		goto exit_cleanup;
++	}
+ 
+-		list_t *res_list = execute_command(buf, NULL, NULL);
+-		if (modeset_is_pending()) {
+-			// IPC expects commands to have taken immediate effect, so we need
+-			// to force a modeset after output commands. We do a single modeset
+-			// here to avoid modesetting for every output command in sequence.
+-			force_modeset();
++	case IPC_COMMAND_WITH_ID:
++	{
++		// {"request_id": "...", "command": "..."}
++		json_object *request = json_tokener_parse(buf);
++		json_object *request_id = NULL, *command = NULL;
++		if (!request || !json_object_is_type(request, json_type_object) ||
++				!json_object_object_get_ex(request, "request_id", &request_id) ||
++				!json_object_is_type(request_id, json_type_string) ||
++				json_object_get_string_len(request_id) == 0 ||
++				!json_object_object_get_ex(request, "command", &command) ||
++				!json_object_is_type(command, json_type_string)) {
++			json_object_put(request);
++			const char *error = "[{\"success\": false, \"parse_error\": true, "
++				"\"error\": \"Expected an object with a non-empty string "
++				"request_id and a string command\"}]";
++			ipc_send_reply(client, payload_type, error, (uint32_t)strlen(error));
++			goto exit_cleanup;
+ 		}
+-		transaction_commit_dirty();
+-		char *json = cmd_results_to_json(res_list);
+-		int length = strlen(json);
+-		ipc_send_reply(client, payload_type, json, (uint32_t)length);
+-		free(json);
+-		while (res_list->length) {
+-			struct cmd_results *results = res_list->items[0];
+-			free_cmd_results(results);
+-			list_del(res_list, 0);
++		char *commands = strdup(json_object_get_string(command));
++		if (!commands) {
++			json_object_put(request);
++			sway_log_errno(SWAY_INFO, "Unable to allocate IPC command");
++			ipc_client_disconnect(client);
++			goto exit_cleanup;
+ 		}
+-		list_free(res_list);
++		ipc_request_id = json_object_get_string(request_id);
++		ipc_run_command(client, payload_type, commands, strlen(commands));
++		ipc_request_id = NULL;
++		free(commands);
++		json_object_put(request);
+ 		goto exit_cleanup;
+ 	}
+ 
+diff --git a/sway/sway-ipc.7.scd b/sway/sway-ipc.7.scd
+index 33bc182a..89fea61f 100644
+--- a/sway/sway-ipc.7.scd
++++ b/sway/sway-ipc.7.scd
+@@ -124,6 +124,9 @@ supported. *For all replies, any properties not listed are subject to removal.*
+ |- 101
+ :  GET_SEATS
+ :  Get the list of seats
++|- 200
++:  RUN_COMMAND_WITH_ID
++:  Runs sway commands and marks the input events they cause with a request id
+ 
+ ## 0. RUN_COMMAND
+ 
+@@ -1066,6 +1069,11 @@ An object containing the following properties:
+ |- loaded_config_file_name
+ :  string
+ :  The path to the loaded config file
++|- extensions
++:  array
++:  The IPC extensions this sway supports. _request\_id_ means that it
++   understands RUN_COMMAND_WITH_ID. sway sends no reply to a message type it
++   does not know, so check for an extension before using it
+ 
+ 
+ *Example Reply:*
+@@ -1075,7 +1083,10 @@ An object containing the following properties:
+ 	"major": 1,
+ 	"minor": 0,
+ 	"patch": 0,
+-	"loaded_config_file_name": "/home/redsoxfan/.config/sway/config"
++	"loaded_config_file_name": "/home/redsoxfan/.config/sway/config",
++	"extensions": [
++		"request_id"
++	]
+ }
+ ```
+ 
+@@ -1604,6 +1615,46 @@ one seat. Each object has the following properties:
+ ]
+ ```
+ 
++## 200. RUN_COMMAND_WITH_ID
++
++*MESSAGE*++
++Runs sway commands like RUN_COMMAND, on behalf of a request that the client
++names. The payload is an object with the following properties:
++
++[- *PROPERTY*
++:- *DATA TYPE*
++:- *DESCRIPTION*
++|- request_id
++:  string
++:[ A non-empty id the client chooses for this request
++|- command
++:  string
++:  The commands to run, as in the payload of RUN_COMMAND
++
++Every INPUT event that sway sends while it runs the commands has the property
++_request\_id_ with the id of the request. A client can thus tell the changes
++its own commands made from changes made by the user, by other clients or by a
++reload. Events that the commands cause later, from sway's event loop, carry no
++request id: the device resets of a _reload_, for example, are sent after the
++reply. Only events caused by a RUN_COMMAND_WITH_ID carry a request id, so
++clients that never send one see no change.
++
++Check the _extensions_ of GET_VERSION for _request\_id_ before sending this
++message: a sway without it does not reply.
++
++*Example Message:*
++```
++{
++	"request_id": "regolith-inputd-1234-7",
++	"command": "input type:touchpad tap enabled"
++}
++```
++
++*REPLY*++
++The same as for RUN_COMMAND. If the payload is not such an object, the reply
++is a single object with _success_ false and _parse\_error_ true, and nothing
++is run.
++
+ # EVENTS
+ 
+ Events are a way for client to get notified of changes to sway. A client can
+@@ -2005,6 +2056,10 @@ object with the following properties:
+ |- input
+ :  object
+ :  An object representing the input that is identical the ones GET_INPUTS gives
++|- request_id
++:  string
++:  Only for events sent while sway runs a RUN_COMMAND_WITH_ID message: the id
++   of that request
+ 
+ The following change types are currently available:
+ [- *TYPE*
