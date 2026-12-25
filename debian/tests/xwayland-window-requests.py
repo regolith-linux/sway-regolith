@@ -20,6 +20,8 @@ from Xlib import X, Xatom, display
 from Xlib.protocol import event
 
 failures = []
+MAP_ATTEMPTS = 3
+MAP_DEADLINE = 5.0
 
 
 def check(name, observed, expected):
@@ -124,6 +126,28 @@ class Sway:
         return list(p.value) if p is not None else None
 
     def window(self, cls, x, y, w, h, hints=None, leader=None, delete=False, mapped=True):
+        if not mapped:
+            return self.create(cls, x, y, w, h, hints, leader, delete)
+        # With wlroots 0.19 and Xwayland 24, a new X11 window is sometimes
+        # never mapped by the compositor: when Xwayland's first commit is
+        # handled before the surface is associated, no further commit comes
+        # (floating-x11-size-hints works around the same race). That is not
+        # what this test checks, so a window sway does not show in its tree
+        # is replaced by a new one.
+        for attempt in range(MAP_ATTEMPTS):
+            win = self.create(cls, x, y, w, h, hints, leader, delete)
+            win.map()
+            self.d.sync()
+            if until(lambda: self.node(win) is not None, True, MAP_DEADLINE):
+                time.sleep(0.3)
+                return win
+            print(f'note: sway did not manage a {cls} window, creating it again',
+                  flush=True)
+            win.destroy()
+            self.d.sync()
+        self.fail_start(f'sway did not manage the X11 window {cls}')
+
+    def create(self, cls, x, y, w, h, hints, leader, delete):
         # A background makes Xwayland commit a buffer, which sway needs to
         # map the window
         win = self.root.create_window(x, y, w, h, 0, X.CopyFromParent, X.InputOutput,
@@ -142,11 +166,6 @@ class Sway:
         if delete:
             win.change_property(self.atom('WM_PROTOCOLS'), Xatom.ATOM, 32,
                                 [self.atom('WM_DELETE_WINDOW')])
-        if mapped:
-            win.map()
-            self.d.sync()
-            until(lambda: self.node(win) is not None, True, 10)
-            time.sleep(0.3)
         return win
 
     def node(self, win):
