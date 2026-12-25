@@ -1,0 +1,286 @@
+Description: Add font_scale, which multiplies the title and bar font sizes
+ In the X11 session, GNOME's Large Text (org.gnome.desktop.interface
+ text-scaling-factor) enlarges i3's window titles and bar, because
+ gsd-xsettings publishes Xft.dpi as 96 times the factor and i3 and i3bar draw
+ their pango fonts at that resolution. sway draws its title and bar fonts at a
+ fixed resolution, so they kept their configured sizes.
+ .
+ The new command font_scale <factor> multiplies the size of the title font
+ and of every bar font. The configured fonts are kept: the title font is
+ parsed again with the scaled size, and get_bar_config (and so swaybar) gets
+ each bar font with the scaled size. Only the size changes; families, styles
+ and px sizes stay, and a font without a size is scaled from pango's 12
+ points. Title bars are rebuilt and every bar gets a barconfig_update, so the
+ change shows at once. The value survives a reload, so a settings daemon sets
+ it once at start and again on each change; at 1 nothing changes.
+ Values outside 0.1 to 10 are refused.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-24
+---
+--- a/include/sway/commands.h
++++ b/include/sway/commands.h
+@@ -148,6 +148,7 @@ sway_cmd cmd_focus_follows_mouse;
+ sway_cmd cmd_focus_on_window_activation;
+ sway_cmd cmd_focus_wrapping;
+ sway_cmd cmd_font;
++sway_cmd cmd_font_scale;
+ sway_cmd cmd_for_window;
+ sway_cmd cmd_force_display_urgency_hint;
+ sway_cmd cmd_force_focus_wrapping;
+--- a/include/sway/config.h
++++ b/include/sway/config.h
+@@ -571,6 +571,9 @@ struct sway_config {
+ 	PangoFontDescription *font_description; // Used internally for rendering and validating.
+ 	int font_height;
+ 	int font_baseline;
++	// Multiplies the size of the title font and of every bar font. Kept
++	// across reloads.
++	double font_scale;
+ 	bool pango_markup;
+ 	int titlebar_border_thickness;
+ 	int titlebar_h_padding;
+@@ -808,6 +811,25 @@ void free_workspace_config(struct workspace_config *wsc);
+  */
+ void config_update_font_height(void);
+ 
++/**
++ * Multiplies the size of the font description by config->font_scale. A
++ * description without a size gets the scaled default of 12 points.
++ */
++void config_scale_font_description(PangoFontDescription *description);
++
++/**
++ * Parses config->font again, applies config->font_scale to it and updates
++ * config->font_height.
++ */
++void config_update_font(void);
++
++/**
++ * Returns the font description to report for a bar font: the font itself with
++ * a scale of 1, otherwise the font with its size multiplied by
++ * config->font_scale. The caller frees the result.
++ */
++char *config_scaled_font(const char *font);
++
+ /**
+  * Convert bindsym into bindcode using the first configured layout.
+  * Return false in case the conversion is unsuccessful.
+--- a/sway/commands.c
++++ b/sway/commands.c
+@@ -67,6 +67,7 @@ static const struct cmd_handler handlers[] = {
+ 	{ "focus_on_window_activation", cmd_focus_on_window_activation },
+ 	{ "focus_wrapping", cmd_focus_wrapping },
+ 	{ "font", cmd_font },
++	{ "font_scale", cmd_font_scale },
+ 	{ "for_window", cmd_for_window },
+ 	{ "force_display_urgency_hint", cmd_force_display_urgency_hint },
+ 	{ "force_focus_wrapping", cmd_force_focus_wrapping },
+--- a/sway/commands/font.c
++++ b/sway/commands/font.c
+@@ -42,6 +42,7 @@ struct cmd_results *cmd_font(int argc, char **argv) {
+ 		pango_font_description_free(config->font_description);
+ 	}
+ 
++	config_scale_font_description(font_description);
+ 	config->font_description = font_description;
+ 	config_update_font_height();
+ 
+--- /dev/null
++++ b/sway/commands/font_scale.c
+@@ -0,0 +1,57 @@
++#include <math.h>
++#include <stdlib.h>
++#include "sway/commands.h"
++#include "sway/config.h"
++#include "sway/ipc-server.h"
++#include "sway/tree/arrange.h"
++#include "sway/tree/container.h"
++#include "sway/tree/root.h"
++#include "log.h"
++
++// A limit that keeps a mistyped value from laying out titles hundreds of
++// lines high; GNOME's text scaling factor goes from 0.5 to 3.
++#define FONT_SCALE_MIN 0.1
++#define FONT_SCALE_MAX 10.0
++
++static void title_bar_update_iterator(struct sway_container *con, void *data) {
++	container_update_title_bar(con);
++}
++
++struct cmd_results *cmd_font_scale(int argc, char **argv) {
++	struct cmd_results *error = NULL;
++	if ((error = checkarg(argc, "font_scale", EXPECTED_EQUAL_TO, 1))) {
++		return error;
++	}
++
++	// sway never calls setlocale(), so strtod reads a full stop as the
++	// decimal point whatever the user's locale
++	char *end;
++	double scale = strtod(argv[0], &end);
++	if (end == argv[0] || *end != '\0' || !isfinite(scale)
++			|| scale < FONT_SCALE_MIN || scale > FONT_SCALE_MAX) {
++		return cmd_results_new(CMD_INVALID,
++				"Expected a scale between %g and %g, got '%s'",
++				FONT_SCALE_MIN, FONT_SCALE_MAX, argv[0]);
++	}
++
++	if (scale == config->font_scale) {
++		return cmd_results_new(CMD_SUCCESS, NULL);
++	}
++	config->font_scale = scale;
++	sway_log(SWAY_DEBUG, "Scaling the title and bar fonts by %g", scale);
++
++	if (config->reading) {
++		// The fonts are scaled when the configuration is loaded
++		return cmd_results_new(CMD_SUCCESS, NULL);
++	}
++
++	config_update_font();
++	root_for_each_container(title_bar_update_iterator, NULL);
++	arrange_root();
++
++	for (int i = 0; i < config->bars->length; ++i) {
++		ipc_event_barconfig_update(config->bars->items[i]);
++	}
++
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
+--- a/sway/config.c
++++ b/sway/config.c
+@@ -3,6 +3,7 @@
+ #include <stdio.h>
+ #include <stdbool.h>
+ #include <stdlib.h>
++#include <math.h>
+ #include <unistd.h>
+ #include <libgen.h>
+ #include <wordexp.h>
+@@ -255,6 +256,7 @@ static void config_defaults(struct sway_config *config) {
+ 	config->default_orientation = L_NONE;
+ 	if (!(config->font = strdup("monospace 10"))) goto cleanup;
+ 	config->font_description = pango_font_description_from_string(config->font);
++	config->font_scale = 1.0;
+ 	config->urgent_timeout = 500;
+ 	config->focus_on_window_activation = FOWA_URGENT;
+ 	config->popup_during_fullscreen = POPUP_SMART;
+@@ -504,6 +506,10 @@ bool load_main_config(const char *file, bool is_active, bool validating) {
+ 				old_config->primary_selection ? "enabled" : "disabled");
+ 		config->primary_selection = old_config->primary_selection;
+ 
++		// font_scale is set at run time, usually by a settings daemon, and
++		// stays until it is set again
++		config->font_scale = old_config->font_scale;
++
+ 		if (!config->validating) {
+ 			if (old_config->swaybg_client != NULL) {
+ 				wl_client_destroy(old_config->swaybg_client);
+@@ -536,8 +542,9 @@ bool load_main_config(const char *file, bool is_active, bool validating) {
+ 		return success;
+ 	}
+ 
+-	// Only really necessary if not explicitly `font` is set in the config.
+-	config_update_font_height();
++	// Only really necessary if not explicitly `font` is set in the config,
++	// or if font_scale is set before it.
++	config_update_font();
+ 
+ 	if (!validating) {
+ 		input_manager_verify_fallback_seat();
+@@ -997,6 +1004,52 @@ void config_update_font_height(void) {
+ 	}
+ }
+ 
++void config_scale_font_description(PangoFontDescription *description) {
++	if (config->font_scale == 1.0) {
++		return;
++	}
++	gint size = pango_font_description_get_size(description);
++	bool absolute = pango_font_description_get_size_is_absolute(description);
++	if (size == 0) {
++		// pango's size for a description without one
++		size = 12 * PANGO_SCALE;
++		absolute = false;
++	}
++	double scaled = round(size * config->font_scale);
++	if (scaled < 1) {
++		scaled = 1;
++	}
++	if (absolute) {
++		pango_font_description_set_absolute_size(description, scaled);
++	} else {
++		pango_font_description_set_size(description, (gint)scaled);
++	}
++}
++
++void config_update_font(void) {
++	PangoFontDescription *description =
++		pango_font_description_from_string(config->font);
++	config_scale_font_description(description);
++	if (config->font_description != NULL) {
++		pango_font_description_free(config->font_description);
++	}
++	config->font_description = description;
++	config_update_font_height();
++}
++
++char *config_scaled_font(const char *font) {
++	if (config->font_scale == 1.0) {
++		return strdup(font);
++	}
++	PangoFontDescription *description = pango_font_description_from_string(font);
++	config_scale_font_description(description);
++	char *scaled = pango_font_description_to_string(description);
++	pango_font_description_free(description);
++	char *copy = strdup(scaled);
++	g_free(scaled);
++	return copy;
++}
++
+ static void translate_binding_list(list_t *bindings, list_t *bindsyms,
+ 		list_t *bindcodes) {
+ 	for (int i = 0; i < bindings->length; ++i) {
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -1367,8 +1367,9 @@ json_object *ipc_json_describe_bar_config(struct bar_config *bar) {
+ 			json_object_new_string(bar->position));
+ 	json_object_object_add(json, "status_command", bar->status_command ?
+ 			json_object_new_string(bar->status_command) : NULL);
+-	json_object_object_add(json, "font",
+-			json_object_new_string((bar->font) ? bar->font : config->font));
++	char *font = config_scaled_font(bar->font ? bar->font : config->font);
++	json_object_object_add(json, "font", json_object_new_string(font));
++	free(font);
+ 
+ 	json_object *gaps = json_object_new_object();
+ 	json_object_object_add(gaps, "top",
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -68,6 +68,7 @@ sway_sources = files(
+ 	'commands/focus_on_window_activation.c',
+ 	'commands/focus_wrapping.c',
+ 	'commands/font.c',
++	'commands/font_scale.c',
+ 	'commands/for_window.c',
+ 	'commands/force_display_urgency_hint.c',
+ 	'commands/force_focus_wrapping.c',
+--- a/sway/sway.5.scd
++++ b/sway/sway.5.scd
+@@ -980,6 +980,17 @@ The default colors are:
+ 	information on pango font descriptions, see
+ 	https://docs.gtk.org/Pango/type_func.FontDescription.from_string.html#description
+ 
++*font_scale* <factor>
++	Multiplies the size of the title bar font (see *font*) and of every bar
++	font (see *font* in *sway-bar*(5)) by _factor_, a number from 0.1 to 10.
++	The fonts as configured are not changed: _get_bar_config_ reports a bar's
++	font with the scaled size, and setting _font_scale_ back to 1 restores the
++	configured sizes. A font without a size is scaled from 12 points. Only the
++	size changes; family, style, weight and pixel sizes (_px_) are kept. The
++	value stays when the configuration is reloaded. It is meant for a settings
++	daemon that follows a desktop text scaling setting, such as GNOME's Large
++	Text. Default is _1_.
++
+ *force_display_urgency_hint* <timeout> [ms]
+ 	If an application on another workspace sets an urgency hint, switching to this
+ 	workspace may lead to immediate focus of the application, which also means the
