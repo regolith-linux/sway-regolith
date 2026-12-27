@@ -72,6 +72,7 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/54-escape-parent-titles.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/55-xdg-popups-before-toplevel-maps.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/60-accessx-keyboard-toggles.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/49-xwayland-keyboard-grab.patch
 	touch $@
 
 build: .fedora-patched

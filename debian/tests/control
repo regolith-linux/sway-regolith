@@ -151,3 +151,7 @@ Restrictions: allow-stderr
 Tests: xdg-popups-before-map
 Depends: sway-regolith, python3
 Restrictions: allow-stderr
+
+Tests: xwayland-keyboard-grab
+Depends: sway-regolith, xvfb, xwayland, python3, python3-xlib, wev, wayland-utils
+Restrictions: allow-stderr
