@@ -61,6 +61,14 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/47-xwayland-window-requests.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/38-resize-share-like-i3.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/35-mouse-binding-scope-and-workspace-clicks.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/58-libinput-tap-map-lrn.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/57-locate-pointer.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/41-new-window-placement-like-i3.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/56-popups-below-overlay-layer.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/46-tiling-resize-preview.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/52-seat-lock-unmanaged-keyboard.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/53-workspace-leaves-global-fullscreen.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/44-scratchpad-like-i3.patch
 	touch $@
 
 build: .fedora-patched

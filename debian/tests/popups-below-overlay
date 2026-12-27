@@ -1,0 +1,26 @@
+#!/bin/sh
+# 56-popups-below-overlay-layer: a window's popup stays below an overlay
+# layer surface (launcher, prompt) whichever mapped first and above its
+# window, the overlay surface's own popup stays above it, and a layer change
+# of the overlay surface restacks it and its popup. Checked in grim captures.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+
+cat > "$WORK/config" <<-EOF
+xwayland disable
+output HEADLESS-1 resolution 1280x720 position 0 0
+default_border none
+EOF
+start_sway "$WORK/config"
+for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+	case "$socket" in *.lock) continue ;; esac
+	export WAYLAND_DISPLAY="${socket##*/}"
+done
+
+if ! python3 debian/tests/popups-below-overlay.py "$WORK"; then
+	tail -n 20 "$WORK/sway.log"
+	fail "popup stacking checks failed"
+fi
+echo "PASS: popups-below-overlay"
