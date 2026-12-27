@@ -47,3 +47,4 @@
 55-xdg-popups-before-toplevel-maps.patch
 60-accessx-keyboard-toggles.patch
 49-xwayland-keyboard-grab.patch
+61-font-scale.patch

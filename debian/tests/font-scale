@@ -1,0 +1,154 @@
+#!/bin/sh
+# 61-font-scale: font_scale multiplies the title and bar font sizes, keeps the
+# configured fonts, survives a reload, and redraws the bars and title bars.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+
+bar_font() {
+	swaymsg -t get_bar_config "$1" | python3 -c 'import json, sys; print(json.load(sys.stdin)["font"])'
+}
+
+# Height of the title bar of the first window
+title_height() {
+	swaymsg -t get_tree | python3 -c '
+import json, sys
+def walk(n):
+    if n.get("pid"):
+        print(n["deco_rect"]["height"]); sys.exit()
+    for c in n["nodes"] + n["floating_nodes"]:
+        walk(c)
+walk(json.load(sys.stdin))'
+}
+
+# Rows of bar-0's background (#202020) at the top of the output
+bar_rows() {
+	grim -t ppm -g "0,0 1000x100" "$WORK/shot.ppm"
+	python3 - "$WORK/shot.ppm" <<-'EOF'
+	import sys
+	data = open(sys.argv[1], 'rb').read()
+	magic, size, maxval, px = data.split(b'\n', 3)
+	width, height = map(int, size.split())
+	rows = 0
+	while rows < height and px[(rows * width + 500) * 3:(rows * width + 500) * 3 + 3] == b'\x20\x20\x20':
+	    rows += 1
+	print(rows)
+	EOF
+}
+
+expect() { # expect LABEL ACTUAL EXPECTED
+	[ "$2" = "$3" ] || fail "$1: got '$2', expected '$3'"
+	echo "ok: $1: $2"
+}
+
+cat > "$WORK/config" <<EOF
+xwayland disable
+output HEADLESS-1 resolution 1000x600 position 0 0
+font pango:DejaVu Sans 10
+workspace_layout tabbed
+bar {
+	id bar-0
+	position top
+	font pango:DejaVu Sans Mono 12
+	colors {
+		background #202020
+	}
+	status_command echo status
+}
+bar {
+	id bar-1
+	position bottom
+	font DejaVu Sans, DejaVu Serif Bold 11px
+}
+bar {
+	id bar-2
+	position bottom
+}
+EOF
+start_sway "$WORK/config"
+for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+	case "$socket" in *.lock) continue ;; esac
+	export WAYLAND_DISPLAY="${socket##*/}"
+done
+swaymsg exec foot > /dev/null
+i=0
+until [ -n "$(title_height)" ]; do
+	i=$((i + 1))
+	[ "$i" -lt 50 ] || fail "no window appeared"
+	sleep 0.2
+done
+sleep 1
+
+swaymsg -t subscribe -m '["barconfig_update"]' > "$WORK/events" &
+SUB_PID=$!
+sleep 0.5
+
+# At 1 the fonts are reported as configured
+expect "bar-0 at start" "$(bar_font bar-0)" "DejaVu Sans Mono 12"
+expect "bar-1 at start" "$(bar_font bar-1)" "DejaVu Sans, DejaVu Serif Bold 11px"
+expect "bar-2 at start" "$(bar_font bar-2)" "DejaVu Sans 10"
+title_10=$(title_height)
+rows_12=$(bar_rows)
+
+swaymsg font_scale 1.25 > /dev/null
+sleep 1
+expect "bar-0 at 1.25" "$(bar_font bar-0)" "DejaVu Sans Mono 15"
+expect "bar-1 at 1.25" "$(bar_font bar-1)" "DejaVu Sans,DejaVu Serif Bold 13.75px"
+expect "bar-2 at 1.25" "$(bar_font bar-2)" "DejaVu Sans 12.5"
+title_scaled=$(title_height)
+rows_scaled=$(bar_rows)
+[ "$(grep -c '"id": "bar-' "$WORK/events" || true)" -ge 3 ] ||
+	fail "font_scale did not send barconfig_update for each bar"
+[ "$title_scaled" -gt "$title_10" ] || fail "the title bar did not grow ($title_10 -> $title_scaled)"
+[ "$rows_scaled" -gt "$rows_12" ] || fail "swaybar did not grow ($rows_12 -> $rows_scaled rows)"
+echo "ok: title bar $title_10 -> $title_scaled px, bar-0 $rows_12 -> $rows_scaled rows"
+
+# The scaled title is the same as the scaled font set directly
+swaymsg font_scale 1 > /dev/null
+swaymsg font pango:DejaVu Sans 12.5 > /dev/null
+sleep 0.5
+expect "title bar like DejaVu Sans 12.5" "$(title_height)" "$title_scaled"
+swaymsg font pango:DejaVu Sans 10 > /dev/null
+sleep 0.5
+expect "title bar back at 1" "$(title_height)" "$title_10"
+
+# A font set at run time is scaled too
+swaymsg font_scale 1.25 > /dev/null
+swaymsg font pango:DejaVu Sans 10 > /dev/null
+sleep 0.5
+expect "title bar after a run-time font" "$(title_height)" "$title_scaled"
+
+# A reload keeps the scale
+swaymsg reload > /dev/null
+sleep 1.5
+expect "bar-0 after reload" "$(bar_font bar-0)" "DejaVu Sans Mono 15"
+expect "title bar after reload" "$(title_height)" "$title_scaled"
+expect "bar-0 rows after reload" "$(bar_rows)" "$rows_scaled"
+
+# Invalid values are refused and change nothing
+for bad in 0 0.05 11 abc 1.5x nan inf; do
+	if swaymsg font_scale "$bad" > /dev/null 2>&1; then
+		fail "font_scale $bad was accepted"
+	fi
+done
+expect "bar-0 after invalid values" "$(bar_font bar-0)" "DejaVu Sans Mono 15"
+
+# Back to 1: the configured fonts, verbatim
+swaymsg font_scale 1 > /dev/null
+sleep 1
+expect "bar-0 back at 1" "$(bar_font bar-0)" "DejaVu Sans Mono 12"
+expect "bar-1 back at 1" "$(bar_font bar-1)" "DejaVu Sans, DejaVu Serif Bold 11px"
+expect "title bar back at 1" "$(title_height)" "$title_10"
+expect "bar-0 rows back at 1" "$(bar_rows)" "$rows_12"
+
+kill "$SUB_PID" 2>/dev/null || true
+wait "$SUB_PID" 2>/dev/null || true
+
+# font_scale in the configuration, before the font it applies to
+sed -i '1i font_scale 1.5' "$WORK/config"
+swaymsg reload > /dev/null
+sleep 1.5
+expect "bar-0 with font_scale in the config" "$(bar_font bar-0)" "DejaVu Sans Mono 18"
+expect "bar-2 with font_scale in the config" "$(bar_font bar-2)" "DejaVu Sans 15"
+echo "OK"
