@@ -1,0 +1,789 @@
+Description: Hide windows that ask to be minimized in the scratchpad
+ Adds the minimize_to_scratchpad option, off by default. When it is on, a
+ window that asks to be minimized (through xdg-shell, a taskbar using
+ foreign-toplevel-management, or an X11 iconify request) is hidden in the
+ scratchpad as by move scratchpad and marked minimized.
+ .
+ It is restored to the workspace, container and position it was hidden
+ from when it asks to be unminimized, when a taskbar activates it, or when
+ an activation request may focus it. If its container is gone, it is tiled
+ on that workspace; if the workspace is gone, it is created again. The
+ minimized state is shown in IPC and to clients.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Forwarded: not-needed
+Last-Update: 2026-12-22
+---
+--- a/include/sway/commands.h
++++ b/include/sway/commands.h
+@@ -165,6 +165,7 @@ sway_cmd cmd_layout;
+ sway_cmd cmd_log_colors;
+ sway_cmd cmd_mark;
+ sway_cmd cmd_max_render_time;
++sway_cmd cmd_minimize_to_scratchpad;
+ sway_cmd cmd_mode;
+ sway_cmd cmd_mouse_warping;
+ sway_cmd cmd_move;
+--- a/include/sway/config.h
++++ b/include/sway/config.h
+@@ -601,6 +601,7 @@ struct sway_config {
+ 	int titlebar_v_padding;
+ 	size_t urgent_timeout;
+ 	enum sway_fowa focus_on_window_activation;
++	bool minimize_to_scratchpad;
+ 	enum sway_popup_during_fullscreen popup_during_fullscreen;
+ 	enum xwayland_mode xwayland;
+ 
+--- a/include/sway/tree/container.h
++++ b/include/sway/tree/container.h
+@@ -65,6 +65,21 @@ struct sway_container_state {
+ 	double content_width, content_height;
+ };
+ 
++/**
++ * Where a minimized container was. Containers and workspaces are referred to
++ * by node id, so one that has gone away since is simply not found.
++ */
++struct sway_minimized_place {
++	char *workspace; // name
++	char *output; // name of the output the workspace was on
++	bool floating;
++	// Tiled: the parent container (or workspace) and the siblings around it
++	size_t parent_id;
++	size_t prev_id, next_id; // 0 if none
++	// Floating: the geometry, in layout coordinates
++	double x, y, width, height;
++};
++
+ struct sway_container {
+ 	struct sway_node node;
+ 	struct sway_view *view;
+@@ -157,6 +172,14 @@ struct sway_container {
+ 	// Unused for non-scratchpad windows.
+ 	bool scratchpad_fresh;
+ 
++	// Indicates that the container is hidden in the scratchpad because its
++	// window asked to be minimized, see root_scratchpad_minimize().
++	bool minimized;
++
++	// Where a minimized container goes back to when it is restored.
++	// Unused while minimized is false.
++	struct sway_minimized_place minimized_place;
++
+ 	// Stores last output size and position for adjusting coordinates of
+ 	// scratchpad windows.
+ 	// Unused for non-scratchpad windows.
+--- a/include/sway/tree/root.h
++++ b/include/sway/tree/root.h
+@@ -12,6 +12,8 @@
+ 
+ extern struct sway_root *root;
+ 
++struct sway_seat;
++
+ struct sway_root {
+ 	struct sway_node node;
+ 	struct wlr_output_layout *output_layout;
+@@ -126,6 +128,25 @@ void root_scratchpad_show(struct sway_container *con);
+  */
+ void root_scratchpad_hide(struct sway_container *con);
+ 
++/**
++ * Hide a container in the scratchpad as `move scratchpad` does and mark it
++ * minimized, remembering where it was.
++ */
++void root_scratchpad_minimize(struct sway_container *con);
++
++/**
++ * Put a minimized container back where it was and focus it.
++ * The seat parameter can safely be NULL.
++ */
++void root_scratchpad_restore(struct sway_container *con,
++		struct sway_seat *seat);
++
++/**
++ * The workspace a minimized container was minimized from, if a workspace with
++ * that name exists.
++ */
++struct sway_workspace *root_minimized_workspace(struct sway_container *con);
++
+ void root_for_each_workspace(void (*f)(struct sway_workspace *ws, void *data),
+ 		void *data);
+ 
+--- a/include/sway/tree/view.h
++++ b/include/sway/tree/view.h
+@@ -68,6 +68,7 @@ struct sway_view_impl {
+ 	void (*set_activated)(struct sway_view *view, bool activated);
+ 	void (*set_tiled)(struct sway_view *view, bool tiled);
+ 	void (*set_fullscreen)(struct sway_view *view, bool fullscreen);
++	void (*set_minimized)(struct sway_view *view, bool minimized);
+ 	void (*set_sticky)(struct sway_view *view, bool sticky);
+ 	void (*set_frame_extents)(struct sway_view *view,
+ 			int left, int right, int top, int bottom);
+@@ -119,6 +120,7 @@ struct sway_view {
+ 	struct wlr_foreign_toplevel_handle_v1 *foreign_toplevel;
+ 	struct wl_listener foreign_activate_request;
+ 	struct wl_listener foreign_fullscreen_request;
++	struct wl_listener foreign_minimize_request;
+ 	struct wl_listener foreign_close_request;
+ 	struct wl_listener foreign_destroy;
+ 
+@@ -155,6 +157,7 @@ struct sway_xdg_shell_view {
+ 	struct wl_listener request_move;
+ 	struct wl_listener request_resize;
+ 	struct wl_listener request_maximize;
++	struct wl_listener request_minimize;
+ 	struct wl_listener request_fullscreen;
+ 	struct wl_listener set_title;
+ 	struct wl_listener set_app_id;
+@@ -306,6 +309,20 @@ void view_request_activate(struct sway_view *view, struct sway_seat *seat);
+  */
+ void view_request_urgent(struct sway_view *view);
+ 
++/**
++ * Tell the client and the foreign toplevel clients whether the view is
++ * minimized.
++ */
++void view_set_minimized(struct sway_view *view, bool minimized);
++
++/**
++ * Called when the view, or a client on its behalf, asks for the view to be
++ * minimized or restored. With minimize_to_scratchpad on, a minimized view is
++ * hidden in the scratchpad and restored to where it was.
++ * Returns false if the request was left alone.
++ */
++bool view_request_minimize(struct sway_view *view, bool minimized);
++
+ /**
+  * If possible, instructs the client to change their decoration mode.
+  */
+--- a/sway/commands.c
++++ b/sway/commands.c
+@@ -75,6 +75,7 @@ static const struct cmd_handler handlers[] = {
+ 	{ "gaps", cmd_gaps },
+ 	{ "hide_edge_borders", cmd_hide_edge_borders },
+ 	{ "input", cmd_input },
++	{ "minimize_to_scratchpad", cmd_minimize_to_scratchpad },
+ 	{ "mode", cmd_mode },
+ 	{ "mouse_warping", cmd_mouse_warping },
+ 	{ "new_float", cmd_new_float },
+new file mode 100644
+--- /dev/null
++++ b/sway/commands/minimize_to_scratchpad.c
+@@ -0,0 +1,66 @@
++#include <stdbool.h>
++#include <strings.h>
++#include "sway/commands.h"
++#include "sway/config.h"
++
++static const char *const enable_words[] = {
++	"1", "yes", "on", "true", "enable", "enabled", "active",
++};
++
++static const char *const disable_words[] = {
++	"0", "no", "off", "false", "disable", "disabled", "inactive",
++};
++
++static bool word_in(const char *word, const char *const *words, size_t len) {
++	for (size_t i = 0; i < len; ++i) {
++		if (strcasecmp(word, words[i]) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/**
++ * The words parse_boolean() knows, but anything else is an error instead of
++ * false.
++ */
++static bool parse_boolean_strict(const char *word, bool current, bool *value) {
++	if (word_in(word, enable_words,
++			sizeof(enable_words) / sizeof(enable_words[0]))) {
++		*value = true;
++	} else if (word_in(word, disable_words,
++			sizeof(disable_words) / sizeof(disable_words[0]))) {
++		*value = false;
++	} else if (strcasecmp(word, "toggle") == 0) {
++		*value = !current;
++	} else {
++		return false;
++	}
++	return true;
++}
++
++struct cmd_results *cmd_minimize_to_scratchpad(int argc, char **argv) {
++	struct cmd_results *error = NULL;
++	if ((error = checkarg(argc, "minimize_to_scratchpad",
++					EXPECTED_EQUAL_TO, 1))) {
++		return error;
++	}
++
++	// A global setting: a window picked by criteria or a for_window rule has
++	// no setting of its own to change
++	if (config->handler_context.node_overridden) {
++		return cmd_results_new(CMD_FAILURE,
++				"minimize_to_scratchpad is a global setting and can't be "
++				"used with criteria");
++	}
++
++	bool enabled;
++	if (!parse_boolean_strict(argv[0], config->minimize_to_scratchpad,
++				&enabled)) {
++		return cmd_results_new(CMD_INVALID,
++				"Expected 'minimize_to_scratchpad yes|no|toggle'");
++	}
++	config->minimize_to_scratchpad = enabled;
++
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
+--- a/sway/config.c
++++ b/sway/config.c
+@@ -259,6 +259,7 @@ static void config_defaults(struct sway_config *config) {
+ 	config->font_scale = 1.0;
+ 	config->urgent_timeout = 500;
+ 	config->focus_on_window_activation = FOWA_URGENT;
++	config->minimize_to_scratchpad = false;
+ 	config->popup_during_fullscreen = POPUP_SMART;
+ 	config->xwayland = XWAYLAND_MODE_LAZY;
+ 
+--- a/sway/desktop/xdg_shell.c
++++ b/sway/desktop/xdg_shell.c
+@@ -6,6 +6,7 @@
+ #include <wlr/types/wlr_xdg_shell.h>
+ #include <wlr/util/edges.h>
+ #include "log.h"
++#include "sway/config.h"
+ #include "sway/decoration.h"
+ #include "sway/scene_descriptor.h"
+ #include "sway/desktop/transaction.h"
+@@ -426,8 +427,12 @@ static void handle_commit(struct wl_listener *listener, void *data) {
+ 		}
+ 		// XXX: https://github.com/swaywm/sway/issues/2176
+ 		wlr_xdg_surface_schedule_configure(xdg_surface);
++		uint32_t wm_capabilities = WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN;
++		if (config->minimize_to_scratchpad) {
++			wm_capabilities |= WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE;
++		}
+ 		wlr_xdg_toplevel_set_wm_capabilities(view->wlr_xdg_toplevel,
+-			WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN);
++			wm_capabilities);
+ 		// TODO: wlr_xdg_toplevel_set_bounds()
+ 		return;
+ 	}
+@@ -540,6 +545,14 @@ static void handle_request_maximize(struct wl_listener *listener, void *data) {
+ 	wlr_xdg_surface_schedule_configure(toplevel->base);
+ }
+ 
++static void handle_request_minimize(struct wl_listener *listener, void *data) {
++	struct sway_xdg_shell_view *xdg_shell_view =
++		wl_container_of(listener, xdg_shell_view, request_minimize);
++	// xdg-shell has no request to unminimize: the window comes back when it
++	// is activated
++	view_request_minimize(&xdg_shell_view->view, true);
++}
++
+ static void handle_request_fullscreen(struct wl_listener *listener, void *data) {
+ 	struct sway_xdg_shell_view *xdg_shell_view =
+ 		wl_container_of(listener, xdg_shell_view, request_fullscreen);
+@@ -612,6 +625,7 @@ static void handle_unmap(struct wl_listener *listener, void *data) {
+ 	view_unmap(view);
+ 
+ 	wl_list_remove(&xdg_shell_view->request_maximize.link);
++	wl_list_remove(&xdg_shell_view->request_minimize.link);
+ 	wl_list_remove(&xdg_shell_view->request_fullscreen.link);
+ 	wl_list_remove(&xdg_shell_view->request_move.link);
+ 	wl_list_remove(&xdg_shell_view->request_resize.link);
+@@ -663,6 +677,10 @@ static void handle_map(struct wl_listener *listener, void *data) {
+ 	wl_signal_add(&toplevel->events.request_maximize,
+ 			&xdg_shell_view->request_maximize);
+ 
++	xdg_shell_view->request_minimize.notify = handle_request_minimize;
++	wl_signal_add(&toplevel->events.request_minimize,
++			&xdg_shell_view->request_minimize);
++
+ 	xdg_shell_view->request_fullscreen.notify = handle_request_fullscreen;
+ 	wl_signal_add(&toplevel->events.request_fullscreen,
+ 			&xdg_shell_view->request_fullscreen);
+--- a/sway/desktop/xwayland.c
++++ b/sway/desktop/xwayland.c
+@@ -304,6 +304,13 @@ static void set_activated(struct sway_view *view, bool activated) {
+ 	wlr_xwayland_surface_activate(surface, activated);
+ }
+ 
++static void set_minimized(struct sway_view *view, bool minimized) {
++	if (xwayland_view_from_view(view) == NULL) {
++		return;
++	}
++	wlr_xwayland_surface_set_minimized(view->wlr_xwayland_surface, minimized);
++}
++
+ static void set_tiled(struct sway_view *view, bool tiled) {
+ 	if (xwayland_view_from_view(view) == NULL) {
+ 		return;
+@@ -520,6 +527,7 @@ static const struct sway_view_impl view_impl = {
+ 	.set_activated = set_activated,
+ 	.set_tiled = set_tiled,
+ 	.set_fullscreen = set_fullscreen,
++	.set_minimized = set_minimized,
+ 	.set_sticky = set_sticky,
+ 	.set_frame_extents = set_frame_extents,
+ 	.place_initial_floating = place_initial_floating,
+@@ -892,6 +900,10 @@ static void handle_request_minimize(struct wl_listener *listener, void *data) {
+ 	}
+ 
+ 	struct wlr_xwayland_minimize_event *e = data;
++	if (view_request_minimize(view, e->minimize)) {
++		return;
++	}
++
+ 	struct sway_seat *seat = input_manager_current_seat();
+ 	bool focused = seat_get_focus(seat) == &view->container->node;
+ 	wlr_xwayland_surface_set_minimized(xsurface, !focused && e->minimize);
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -609,6 +609,9 @@ static void ipc_json_describe_view(struct sway_container *c, json_object *object
+ 	bool visible = view_is_visible(c->view);
+ 	json_object_object_add(object, "visible", json_object_new_boolean(visible));
+ 
++	json_object_object_add(object, "minimized",
++			json_object_new_boolean(c->minimized));
++
+ 	bool has_titlebar = c->title_bar.tree->node.enabled;
+ 	struct wlr_box window_box = {
+ 		c->pending.content_x - c->pending.x,
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -81,6 +81,7 @@ sway_sources = files(
+ 	'commands/kill.c',
+ 	'commands/mark.c',
+ 	'commands/max_render_time.c',
++	'commands/minimize_to_scratchpad.c',
+ 	'commands/opacity.c',
+ 	'commands/include.c',
+ 	'commands/input.c',
+--- a/sway/sway-ipc.7.scd
++++ b/sway/sway-ipc.7.scd
+@@ -459,6 +459,10 @@ node and will have the following properties:
+ |- visible
+ :  boolean
+ :  (Only windows) Whether the node is visible
++|- minimized
++:  boolean
++:  (Only windows) Whether the window asked to be minimized and is hidden in
++   the scratchpad for it, see *minimize_to_scratchpad* in *sway*(5)
+ |- shell
+ :  string
+ :  (Only windows) The shell of the window, such as _xdg\_shell_ or _xwayland_
+--- a/sway/sway.5.scd
++++ b/sway/sway.5.scd
+@@ -960,6 +960,10 @@ The default colors are:
+ 	become focused only if it is already visible, otherwise the urgent state
+ 	will be set. Default is _urgent_.
+ 
++	A window hidden by *minimize_to_scratchpad* counts as being on the
++	workspace it was minimized from: when it would be focused, it is restored
++	instead.
++
+ *focus_wrapping* yes|no|force|workspace
+ 	This option determines what to do when attempting to focus over the edge
+ 	of a container. If set to _no_, the focused container will retain focus,
+@@ -1062,6 +1066,18 @@ The default colors are:
+ 	add _identifier_ to the list of current marks for that window. If _--toggle_
+ 	is specified mark will remove _identifier_ if it is already marked.
+ 
++*minimize_to_scratchpad* yes|no|toggle
++	If enabled, a window that asks to be minimized (through xdg-shell, a
++	taskbar using wlr-foreign-toplevel-management, or an X11 iconify request)
++	is hidden in the scratchpad as by *move scratchpad* and marked minimized.
++	It is restored to the workspace, container and position it was hidden
++	from when it asks to be unminimized, when a taskbar activates it, or when
++	an activation request may focus it (see *focus_on_window_activation*). If
++	its container is gone, it is tiled on that workspace as by *move container
++	to workspace*; if the workspace is gone, it is created again. Showing the
++	window with *scratchpad show* ends its minimized state. This is a global
++	setting. Default is _no_.
++
+ *mode* <mode>
+ 	Switches to the specified mode. The default mode is _default_.
+ 
+--- a/sway/tree/container.c
++++ b/sway/tree/container.c
+@@ -514,6 +514,8 @@ void container_destroy(struct sway_container *con) {
+ 	free(con->formatted_title);
+ 	free(con->title_format);
+ 	free(con->sticky_home.output_name);
++	free(con->minimized_place.workspace);
++	free(con->minimized_place.output);
+ 	list_free(con->pending.children);
+ 	list_free(con->current.children);
+ 
+--- a/sway/tree/root.c
++++ b/sway/tree/root.c
+@@ -2,6 +2,7 @@
+ #include <stdbool.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ #include <wlr/types/wlr_output_layout.h>
+ #include <wlr/types/wlr_scene.h>
+ #include <wlr/util/transform.h>
+@@ -319,10 +320,34 @@ void root_scratchpad_add_container(struct sway_container *con, struct sway_works
+ 	ipc_event_window(con, "move");
+ }
+ 
++static void minimized_place_finish(struct sway_minimized_place *place) {
++	free(place->workspace);
++	free(place->output);
++	*place = (struct sway_minimized_place){0};
++}
++
++/**
++ * End the minimized state of a container that is shown or leaves the
++ * scratchpad some other way than root_scratchpad_restore(), forgetting where
++ * it was minimized from.
++ */
++static void scratchpad_forget_minimized(struct sway_container *con) {
++	if (!con->minimized) {
++		return;
++	}
++	con->minimized = false;
++	minimized_place_finish(&con->minimized_place);
++	// A window that goes away has nobody left to tell
++	if (con->view && !con->node.destroying) {
++		view_set_minimized(con->view, false);
++	}
++}
++
+ void root_scratchpad_remove_container(struct sway_container *con) {
+ 	if (!sway_assert(con->scratchpad, "Container is not in scratchpad")) {
+ 		return;
+ 	}
++	scratchpad_forget_minimized(con);
+ 	con->scratchpad = false;
+ 	int index = list_find(root->scratchpad, con);
+ 	if (index != -1) {
+@@ -396,6 +421,8 @@ void root_scratchpad_show(struct sway_container *con) {
+ 			con = con->pending.parent;
+ 		}
+ 	}
++	// Shown like any scratchpad window, it is no longer minimized
++	scratchpad_forget_minimized(con);
+ 	workspace_add_floating(new_ws, con);
+ 
+ 	if (new_ws->output) {
+@@ -451,6 +478,187 @@ void root_scratchpad_hide(struct sway_container *con) {
+ 	ipc_event_window(con, "move");
+ }
+ 
++void root_scratchpad_minimize(struct sway_container *con) {
++	if (!sway_assert(!con->scratchpad && con->pending.workspace,
++				"Expected a container on a workspace")) {
++		return;
++	}
++	// Leave fullscreen first, so that a floating window's own geometry is
++	// what gets remembered
++	if (con->pending.fullscreen_mode != FULLSCREEN_NONE) {
++		container_fullscreen_disable(con);
++	}
++
++	struct sway_workspace *ws = con->pending.workspace;
++	struct sway_minimized_place *place = &con->minimized_place;
++	minimized_place_finish(place);
++	place->workspace = strdup(ws->name);
++	if (ws->output) {
++		place->output = strdup(ws->output->wlr_output->name);
++	}
++	place->floating = container_is_floating(con);
++	if (place->floating) {
++		place->x = con->pending.x;
++		place->y = con->pending.y;
++		place->width = con->pending.width;
++		place->height = con->pending.height;
++	} else {
++		struct sway_container *parent = con->pending.parent;
++		place->parent_id = parent ? parent->node.id : ws->node.id;
++		list_t *siblings = container_get_siblings(con);
++		int index = list_find(siblings, con);
++		if (index > 0) {
++			struct sway_container *prev = siblings->items[index - 1];
++			place->prev_id = prev->node.id;
++		}
++		if (index != -1 && index + 1 < siblings->length) {
++			struct sway_container *next = siblings->items[index + 1];
++			place->next_id = next->node.id;
++		}
++	}
++
++	root_scratchpad_add_container(con, NULL);
++	con->minimized = true;
++	if (con->view) {
++		view_set_minimized(con->view, true);
++	}
++}
++
++static bool find_container_by_id(struct sway_container *con, void *data) {
++	return con->node.id == *(size_t *)data;
++}
++
++static bool find_workspace_by_id(struct sway_workspace *ws, void *data) {
++	return ws->node.id == *(size_t *)data;
++}
++
++static bool find_workspace_by_name(struct sway_workspace *ws, void *data) {
++	return strcasecmp(ws->name, data) == 0;
++}
++
++struct sway_workspace *root_minimized_workspace(struct sway_container *con) {
++	if (!con->minimized || !con->minimized_place.workspace) {
++		return NULL;
++	}
++	return root_find_workspace(find_workspace_by_name,
++			con->minimized_place.workspace);
++}
++
++static struct sway_container *find_child_by_id(list_t *children, size_t id) {
++	for (int i = 0; id && i < children->length; ++i) {
++		struct sway_container *child = children->items[i];
++		if (child->node.id == id) {
++			return child;
++		}
++	}
++	return NULL;
++}
++
++/**
++ * Move a tiled container that went back into its old parent (or workspace)
++ * next to the siblings it had there: after the one that was before it, else
++ * ahead of the one that was after it, else last.
++ */
++static void minimized_place_among_siblings(struct sway_container *con,
++		struct sway_minimized_place *place, struct sway_container *parent,
++		struct sway_workspace *ws) {
++	list_t *siblings = parent ? parent->pending.children : ws->tiling;
++	struct sway_container *anchor = find_child_by_id(siblings, place->prev_id);
++	bool after = true;
++	if (!anchor) {
++		anchor = find_child_by_id(siblings, place->next_id);
++		after = false;
++	}
++	if (!anchor) {
++		after = true;
++		for (int i = siblings->length - 1; i >= 0 && !anchor; --i) {
++			if (siblings->items[i] != con) {
++				anchor = siblings->items[i];
++			}
++		}
++	}
++	if (anchor) {
++		container_add_sibling(anchor, con, after);
++	} else if (parent && con->pending.parent != parent) {
++		container_add_child(parent, con);
++	}
++}
++
++void root_scratchpad_restore(struct sway_container *con,
++		struct sway_seat *seat) {
++	if (!sway_assert(con->minimized && container_is_scratchpad_hidden(con),
++				"Expected a minimized container")) {
++		return;
++	}
++	if (!seat) {
++		seat = input_manager_current_seat();
++	}
++	struct sway_minimized_place *place = &con->minimized_place;
++
++	// The old parent counts while it is still on a workspace
++	struct sway_container *parent = NULL;
++	struct sway_workspace *ws = NULL;
++	if (!place->floating) {
++		parent = root_find_container(find_container_by_id, &place->parent_id);
++		if (parent && parent->pending.workspace) {
++			ws = parent->pending.workspace;
++		} else {
++			parent = NULL;
++			ws = root_find_workspace(find_workspace_by_id, &place->parent_id);
++		}
++	}
++	bool in_old_parent = ws != NULL;
++	if (!ws) {
++		ws = root_find_workspace(find_workspace_by_name, place->workspace);
++	}
++	if (!ws) {
++		struct sway_output *output =
++			place->output ? output_by_name_or_id(place->output) : NULL;
++		if (!output) {
++			struct sway_workspace *focus = seat_get_focused_workspace(seat);
++			output = focus ? focus->output : NULL;
++		}
++		if (!output) {
++			sway_log(SWAY_DEBUG, "No output to restore a minimized window on");
++			return;
++		}
++		ws = workspace_create(output, place->workspace);
++		if (!ws) {
++			return;
++		}
++	}
++
++	// Taking it out of the scratchpad ends the minimized state, so keep the
++	// place until it has been used
++	struct sway_minimized_place restore = *place;
++	*place = (struct sway_minimized_place){0};
++	con->minimized = false;
++	if (con->view) {
++		view_set_minimized(con->view, false);
++	}
++
++	root_scratchpad_remove_container(con);
++	workspace_add_floating(ws, con);
++	if (restore.floating) {
++		container_floating_translate(con, restore.x - con->pending.x,
++				restore.y - con->pending.y);
++		con->pending.width = restore.width;
++		con->pending.height = restore.height;
++	} else {
++		// Tiled as `move container to workspace` tiles it, then moved back
++		// among its old siblings if its parent is still there
++		container_set_floating(con, false);
++		if (in_old_parent) {
++			minimized_place_among_siblings(con, &restore, parent, ws);
++		}
++	}
++	minimized_place_finish(&restore);
++
++	arrange_workspace(ws);
++	seat_set_focus_container(seat, con);
++	container_raise_floating(con);
++}
++
+ void root_for_each_workspace(void (*f)(struct sway_workspace *ws, void *data),
+ 		void *data) {
+ 	for (int i = 0; i < root->outputs->length; ++i) {
+--- a/sway/tree/view.c
++++ b/sway/tree/view.c
+@@ -430,7 +430,12 @@ void view_set_activated(struct sway_view *view, bool activated) {
+ }
+ 
+ void view_request_activate(struct sway_view *view, struct sway_seat *seat) {
+-	struct sway_workspace *ws = view->container->pending.workspace;
++	struct sway_container *con = view->container;
++	struct sway_workspace *ws = con->pending.workspace;
++	// A minimized view counts as being on the workspace it was minimized from
++	if (con->minimized) {
++		ws = root_minimized_workspace(con);
++	}
+ 	if (!seat) {
+ 		seat = input_manager_current_seat();
+ 	}
+@@ -438,8 +443,12 @@ void view_request_activate(struct sway_view *view, struct sway_seat *seat) {
+ 	switch (config->focus_on_window_activation) {
+ 	case FOWA_SMART:
+ 		if (ws && workspace_is_visible(ws)) {
+-			seat_set_focus_container(seat, view->container);
+-			container_raise_floating(view->container);
++			if (con->minimized) {
++				root_scratchpad_restore(con, seat);
++			} else {
++				seat_set_focus_container(seat, con);
++				container_raise_floating(con);
++			}
+ 		} else {
+ 			view_set_urgent(view, true);
+ 		}
+@@ -448,7 +457,9 @@ void view_request_activate(struct sway_view *view, struct sway_seat *seat) {
+ 		view_set_urgent(view, true);
+ 		break;
+ 	case FOWA_FOCUS:
+-		if (container_is_scratchpad_hidden_or_child(view->container)) {
++		if (con->minimized) {
++			root_scratchpad_restore(con, seat);
++		} else if (container_is_scratchpad_hidden_or_child(view->container)) {
+ 			root_scratchpad_show(view->container);
+ 		} else {
+ 			seat_set_focus_container(seat, view->container);
+@@ -461,6 +472,41 @@ void view_request_activate(struct sway_view *view, struct sway_seat *seat) {
+ 	transaction_commit_dirty();
+ }
+ 
++void view_set_minimized(struct sway_view *view, bool minimized) {
++	if (view->impl->set_minimized) {
++		view->impl->set_minimized(view, minimized);
++	}
++	if (view->foreign_toplevel) {
++		wlr_foreign_toplevel_handle_v1_set_minimized(
++				view->foreign_toplevel, minimized);
++	}
++}
++
++bool view_request_minimize(struct sway_view *view, bool minimized) {
++	struct sway_container *con = view->container;
++	if (!config->minimize_to_scratchpad || !con) {
++		return false;
++	}
++	if (!minimized) {
++		if (!con->minimized) {
++			return false;
++		}
++		root_scratchpad_restore(con, NULL);
++		transaction_commit_dirty();
++		return true;
++	}
++	// Only a window shown in the tree on its own: one already in the
++	// scratchpad, or in a floating split container, is left alone
++	if (con->scratchpad || !con->pending.workspace ||
++			(container_is_floating_or_child(con) &&
++			 !container_is_floating(con))) {
++		return false;
++	}
++	root_scratchpad_minimize(con);
++	transaction_commit_dirty();
++	return true;
++}
++
+ void view_request_urgent(struct sway_view *view) {
+ 	if (config->focus_on_window_activation != FOWA_NONE) {
+ 		view_set_urgent(view, true);
+@@ -851,7 +897,9 @@ static void handle_foreign_activate_request(
+ 	struct sway_seat *seat;
+ 	wl_list_for_each(seat, &server.input->seats, link) {
+ 		if (seat->wlr_seat == event->seat) {
+-			if (container_is_scratchpad_hidden_or_child(view->container)) {
++			if (view->container->minimized) {
++				root_scratchpad_restore(view->container, seat);
++			} else if (container_is_scratchpad_hidden_or_child(view->container)) {
+ 				root_scratchpad_show(view->container);
+ 			}
+ 			seat_set_focus_container(seat, view->container);
+@@ -903,6 +951,14 @@ static void handle_foreign_fullscreen_request(
+ 	transaction_commit_dirty();
+ }
+ 
++static void handle_foreign_minimize_request(
++		struct wl_listener *listener, void *data) {
++	struct sway_view *view = wl_container_of(
++			listener, view, foreign_minimize_request);
++	struct wlr_foreign_toplevel_handle_v1_minimized_event *event = data;
++	view_request_minimize(view, event->minimized);
++}
++
+ static void handle_foreign_close_request(
+ 		struct wl_listener *listener, void *data) {
+ 	struct sway_view *view = wl_container_of(
+@@ -917,6 +973,7 @@ static void handle_foreign_destroy(
+ 
+ 	wl_list_remove(&view->foreign_activate_request.link);
+ 	wl_list_remove(&view->foreign_fullscreen_request.link);
++	wl_list_remove(&view->foreign_minimize_request.link);
+ 	wl_list_remove(&view->foreign_close_request.link);
+ 	wl_list_remove(&view->foreign_destroy.link);
+ }
+@@ -1011,6 +1068,9 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+ 	view->foreign_fullscreen_request.notify = handle_foreign_fullscreen_request;
+ 	wl_signal_add(&view->foreign_toplevel->events.request_fullscreen,
+ 			&view->foreign_fullscreen_request);
++	view->foreign_minimize_request.notify = handle_foreign_minimize_request;
++	wl_signal_add(&view->foreign_toplevel->events.request_minimize,
++			&view->foreign_minimize_request);
+ 	view->foreign_close_request.notify = handle_foreign_close_request;
+ 	wl_signal_add(&view->foreign_toplevel->events.request_close,
+ 			&view->foreign_close_request);
