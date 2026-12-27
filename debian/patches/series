@@ -51,3 +51,4 @@
 49-xwayland-keyboard-grab.patch
 61-font-scale.patch
 50-output-split.patch
+60-minimize-to-scratchpad.patch
