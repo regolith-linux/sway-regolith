@@ -69,6 +69,12 @@ patch: .fedora-patched
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/52-seat-lock-unmanaged-keyboard.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/53-workspace-leaves-global-fullscreen.patch
 	patch -p1 --forward --no-backup-if-mismatch < debian/patches/44-scratchpad-like-i3.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/54-escape-parent-titles.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/55-xdg-popups-before-toplevel-maps.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/60-accessx-keyboard-toggles.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/49-xwayland-keyboard-grab.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/61-font-scale.patch
+	patch -p1 --forward --no-backup-if-mismatch < debian/patches/50-output-split.patch
 	touch $@
 
 build: .fedora-patched
