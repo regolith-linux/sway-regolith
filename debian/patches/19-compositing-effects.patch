@@ -101,7 +101,7 @@ diff --git a/common/util.c b/common/util.c
 diff --git a/include/sway/commands.h b/include/sway/commands.h
 --- a/include/sway/commands.h
 +++ b/include/sway/commands.h
-@@ -78,6 +78,13 @@ struct cmd_results *config_commands_command(char *exec);
+@@ -88,6 +88,13 @@ struct cmd_results *config_commands_command(char *exec);
   * Allocates a cmd_results object.
   */
  struct cmd_results *cmd_results_new(enum cmd_status status, const char *error, ...) _SWAY_ATTRIB_PRINTF(2, 3);
@@ -115,7 +115,7 @@ diff --git a/include/sway/commands.h b/include/sway/commands.h
  /**
   * Frees a cmd_results object.
   */
-@@ -123,8 +130,12 @@ sway_cmd cmd_client_background;
+@@ -133,8 +140,12 @@ sway_cmd cmd_client_background;
  sway_cmd cmd_commands;
  sway_cmd cmd_create_output;
  sway_cmd cmd_default_border;
@@ -128,7 +128,7 @@ diff --git a/include/sway/commands.h b/include/sway/commands.h
  sway_cmd cmd_exec;
  sway_cmd cmd_exec_always;
  sway_cmd cmd_exit;
-@@ -176,6 +187,12 @@ sway_cmd cmd_set;
+@@ -187,6 +198,12 @@ sway_cmd cmd_set;
  sway_cmd cmd_set_from_resource;
  // Releases the trawl proxy that set_from_resource shares within a config load.
  void set_from_resource_end_config_load(void);
@@ -144,7 +144,7 @@ diff --git a/include/sway/commands.h b/include/sway/commands.h
 diff --git a/include/sway/config.h b/include/sway/config.h
 --- a/include/sway/config.h
 +++ b/include/sway/config.h
-@@ -592,6 +592,22 @@ struct sway_config {
+@@ -661,6 +661,22 @@ struct sway_config {
  
  	bool has_focused_tab_title;
  
@@ -255,7 +255,7 @@ diff --git a/include/sway/tree/container.h b/include/sway/tree/container.h
  	struct wl_listener output_enter;
  	struct wl_listener output_leave;
  	struct wl_listener output_handler_destroy;
-@@ -144,6 +170,10 @@ struct sway_container {
+@@ -164,6 +190,10 @@ struct sway_container {
  
  	float alpha;
  
@@ -266,7 +266,7 @@ diff --git a/include/sway/tree/container.h b/include/sway/tree/container.h
  	list_t *marks; // char *
  
  	struct {
-@@ -278,6 +308,12 @@ struct sway_container *container_toplevel_ancestor(
+@@ -367,6 +397,12 @@ struct sway_container *container_toplevel_ancestor(
   */
  bool container_is_floating_or_child(struct sway_container *container);
  
@@ -334,7 +334,7 @@ diff --git a/sway/commands.c b/sway/commands.c
  	{ "exec", cmd_exec },
  	{ "exec_always", cmd_exec_always },
  	{ "floating_maximum_size", cmd_floating_maximum_size },
-@@ -84,6 +87,12 @@ static const struct cmd_handler handlers[] = {
+@@ -85,6 +88,12 @@ static const struct cmd_handler handlers[] = {
  	{ "seat", cmd_seat },
  	{ "set", cmd_set },
  	{ "set_from_resource", cmd_set_from_resource },
@@ -347,7 +347,7 @@ diff --git a/sway/commands.c b/sway/commands.c
  	{ "show_marks", cmd_show_marks },
  	{ "smart_borders", cmd_smart_borders },
  	{ "smart_gaps", cmd_smart_gaps },
-@@ -116,6 +125,7 @@ static const struct cmd_handler command_handlers[] = {
+@@ -118,6 +127,7 @@ static const struct cmd_handler command_handlers[] = {
  	{ "allow_tearing", cmd_allow_tearing },
  	{ "border", cmd_border },
  	{ "create_output", cmd_create_output },
@@ -720,7 +720,7 @@ new file mode 100644
 diff --git a/sway/config.c b/sway/config.c
 --- a/sway/config.c
 +++ b/sway/config.c
-@@ -344,6 +344,20 @@ static void config_defaults(struct sway_config *config) {
+@@ -349,6 +349,20 @@ static void config_defaults(struct sway_config *config) {
  
  	color_to_rgba(config->border_colors.background, 0xFFFFFFFF);
  
@@ -1253,7 +1253,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  #include "sway/desktop/idle_inhibit_v1.h"
  #include "sway/desktop/transaction.h"
  #include "sway/input/cursor.h"
-@@ -272,6 +273,7 @@ static void arrange_title_bar(struct sway_container *con,
+@@ -273,6 +274,7 @@ static void arrange_title_bar(struct sway_container *con,
  static void disable_container(struct sway_container *con) {
  	if (con->view) {
  		wlr_scene_node_reparent(&con->view->scene_tree->node, con->content_tree);
@@ -1261,7 +1261,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  	} else {
  		for (int i = 0; i < con->current.children->length; i++) {
  			struct sway_container *child = con->current.children->items[i];
-@@ -284,11 +286,12 @@ static void disable_container(struct sway_container *con) {
+@@ -285,11 +287,12 @@ static void disable_container(struct sway_container *con) {
  }
  
  static void arrange_container(struct sway_container *con,
@@ -1276,7 +1276,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  	int title_bar_height = container_titlebar_height();
  
  	if (layout == L_TABBED) {
-@@ -315,7 +318,8 @@ static void arrange_children(enum sway_container_layout layout, list_t *children
+@@ -316,7 +319,8 @@ static void arrange_children(enum sway_container_layout layout, list_t *children
  
  			int net_height = height - title_bar_height;
  			if (activated && width > 0 && net_height > 0) {
@@ -1286,7 +1286,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  			} else {
  				disable_container(child);
  			}
-@@ -345,7 +349,8 @@ static void arrange_children(enum sway_container_layout layout, list_t *children
+@@ -346,7 +350,8 @@ static void arrange_children(enum sway_container_layout layout, list_t *children
  
  			int net_height = height - title_height;
  			if (activated && width > 0 && net_height > 0) {
@@ -1296,7 +1296,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  			} else {
  				disable_container(child);
  			}
-@@ -362,7 +367,7 @@ static void arrange_children(enum sway_container_layout layout, list_t *children
+@@ -363,7 +368,7 @@ static void arrange_children(enum sway_container_layout layout, list_t *children
  			wlr_scene_node_set_position(&child->scene_tree->node, 0, off);
  			wlr_scene_node_reparent(&child->scene_tree->node, content);
  			if (width > 0 && cheight > 0) {
@@ -1305,7 +1305,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  				off += cheight + gaps;
  			} else {
  				disable_container(child);
-@@ -378,7 +383,7 @@ static void arrange_children(enum sway_container_layout layout, list_t *children
+@@ -379,7 +384,7 @@ static void arrange_children(enum sway_container_layout layout, list_t *children
  			wlr_scene_node_set_position(&child->scene_tree->node, off, 0);
  			wlr_scene_node_reparent(&child->scene_tree->node, content);
  			if (cwidth > 0 && height > 0) {
@@ -1314,7 +1314,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  				off += cwidth + gaps;
  			} else {
  				disable_container(child);
-@@ -389,8 +394,13 @@ static void arrange_children(enum sway_container_layout layout, list_t *children
+@@ -390,8 +395,13 @@ static void arrange_children(enum sway_container_layout layout, list_t *children
  	}
  }
  
@@ -1329,7 +1329,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  	// this container might have previously been in the scratchpad,
  	// make sure it's enabled for viewing
  	wlr_scene_node_set_enabled(&con->scene_tree->node, true);
-@@ -456,6 +466,19 @@ static void arrange_container(struct sway_container *con,
+@@ -457,6 +467,19 @@ static void arrange_container(struct sway_container *con,
  		wlr_scene_node_reparent(&con->view->scene_tree->node, con->content_tree);
  		wlr_scene_node_set_position(&con->view->scene_tree->node,
  			border_left, border_top);
@@ -1349,7 +1349,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  	} else {
  		// make sure to disable the title bar if the parent is not managing it
  		if (title_bar) {
-@@ -464,7 +487,7 @@ static void arrange_container(struct sway_container *con,
+@@ -465,7 +488,7 @@ static void arrange_container(struct sway_container *con,
  
  		arrange_children(con->current.layout, con->current.children,
  			con->current.focused_inactive_child, con->content_tree,
@@ -1358,7 +1358,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  	}
  }
  
-@@ -495,9 +518,16 @@ static void arrange_fullscreen(struct wlr_scene_tree *tree,
+@@ -496,9 +519,16 @@ static void arrange_fullscreen(struct wlr_scene_tree *tree,
  
  		// if we only care about the view, disable any decorations
  		wlr_scene_node_set_enabled(&fs->scene_tree->node, false);
@@ -1376,7 +1376,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  	}
  
  	wlr_scene_node_reparent(fs_node, tree);
-@@ -537,7 +567,7 @@ static void arrange_workspace_floating(struct sway_workspace *ws) {
+@@ -538,7 +568,7 @@ static void arrange_workspace_floating(struct sway_workspace *ws) {
  		wlr_scene_node_set_enabled(&floater->border.tree->node, true);
  
  		arrange_container(floater, floater->current.width, floater->current.height,
@@ -1385,7 +1385,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  	}
  }
  
-@@ -545,7 +575,7 @@ static void arrange_workspace_tiling(struct sway_workspace *ws,
+@@ -546,7 +576,7 @@ static void arrange_workspace_tiling(struct sway_workspace *ws,
  		int width, int height) {
  	arrange_children(ws->current.layout, ws->current.tiling,
  		ws->current.focused_inactive_child, ws->layers.tiling,
@@ -1394,7 +1394,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  }
  
  static void disable_workspace(struct sway_workspace *ws) {
-@@ -573,8 +603,11 @@ static void arrange_output(struct sway_output *output, int width, int height) {
+@@ -574,8 +604,11 @@ static void arrange_output(struct sway_output *output, int width, int height) {
  
  		bool activated = output->current.active_workspace == child && output->wlr_output->enabled;
  
@@ -1406,7 +1406,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  
  		for (int i = 0; i < child->current.floating->length; i++) {
  			struct sway_container *floater = child->current.floating->items[i];
-@@ -584,6 +617,7 @@ static void arrange_output(struct sway_output *output, int width, int height) {
+@@ -585,6 +618,7 @@ static void arrange_output(struct sway_output *output, int width, int height) {
  
  		if (activated) {
  			struct sway_container *fs = child->current.fullscreen;
@@ -1414,7 +1414,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  			wlr_scene_node_set_enabled(&child->layers.tiling->node, !fs);
  			wlr_scene_node_set_enabled(&child->layers.fullscreen->node, fs);
  
-@@ -612,6 +646,7 @@ static void arrange_output(struct sway_output *output, int width, int height) {
+@@ -613,6 +647,7 @@ static void arrange_output(struct sway_output *output, int width, int height) {
  				arrange_workspace_floating(child);
  			}
  		} else {
@@ -1422,7 +1422,7 @@ diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
  			wlr_scene_node_set_enabled(&child->layers.tiling->node, false);
  			wlr_scene_node_set_enabled(&child->layers.fullscreen->node, false);
  
-@@ -658,6 +693,7 @@ static void arrange_root(struct sway_root *root) {
+@@ -659,6 +694,7 @@ static void arrange_root(struct sway_root *root) {
  		}
  
  		wlr_scene_node_set_enabled(&con->scene_tree->node, false);
@@ -1441,7 +1441,7 @@ diff --git a/sway/meson.build b/sway/meson.build
  	'desktop/idle_inhibit_v1.c',
  	'desktop/layer_shell.c',
  	'desktop/output.c',
-@@ -53,6 +54,8 @@ sway_sources = files(
+@@ -58,6 +59,8 @@ sway_sources = files(
  	'commands/default_border.c',
  	'commands/default_floating_border.c',
  	'commands/default_orientation.c',
@@ -1450,7 +1450,7 @@ diff --git a/sway/meson.build b/sway/meson.build
  	'commands/exit.c',
  	'commands/exec.c',
  	'commands/exec_always.c',
-@@ -105,6 +108,10 @@ sway_sources = files(
+@@ -113,6 +116,10 @@ sway_sources = files(
  	'commands/seat/xcursor_theme.c',
  	'commands/set.c',
  	'commands/set_from_resource.c',
@@ -1464,7 +1464,7 @@ diff --git a/sway/meson.build b/sway/meson.build
 diff --git a/sway/sway.5.scd b/sway/sway.5.scd
 --- a/sway/sway.5.scd
 +++ b/sway/sway.5.scd
-@@ -708,11 +708,39 @@ The default colors are:
+@@ -878,11 +878,39 @@ The default colors are:
  	Set default border style for new tiled windows. Config reload won't affect
  	existing windows, only newly created ones after the reload.
  
@@ -1504,7 +1504,7 @@ diff --git a/sway/sway.5.scd b/sway/sway.5.scd
  *exec* <shell command>
  	Executes _shell command_ with sh.
  
-@@ -877,6 +905,42 @@ The default colors are:
+@@ -1105,6 +1133,42 @@ The default colors are:
  	sense for the variable to be replaced at run time since some arguments do
  	need to be known at config time.
  
@@ -1550,7 +1550,7 @@ diff --git a/sway/sway.5.scd b/sway/sway.5.scd
 diff --git a/sway/tree/container.c b/sway/tree/container.c
 --- a/sway/tree/container.c
 +++ b/sway/tree/container.c
-@@ -9,6 +9,7 @@
+@@ -10,6 +10,7 @@
  #include <wlr/types/wlr_subcompositor.h>
  #include "linux-dmabuf-unstable-v1-protocol.h"
  #include "sway/config.h"
@@ -1558,7 +1558,7 @@ diff --git a/sway/tree/container.c b/sway/tree/container.c
  #include "sway/desktop/transaction.h"
  #include "sway/input/input-manager.h"
  #include "sway/input/seat.h"
-@@ -104,6 +105,7 @@ struct sway_container *container_create(struct sway_view *view) {
+@@ -105,6 +106,7 @@ struct sway_container *container_create(struct sway_view *view) {
  	//     - buffer used for output enter/leave events for foreign_toplevel
  	bool failed = false;
  	c->scene_tree = alloc_scene_tree(root->staging, &failed);
@@ -1566,7 +1566,7 @@ diff --git a/sway/tree/container.c b/sway/tree/container.c
  
  	c->title_bar.tree = alloc_scene_tree(c->scene_tree, &failed);
  	c->title_bar.border = alloc_scene_tree(c->title_bar.tree, &failed);
-@@ -148,6 +150,11 @@ struct sway_container *container_create(struct sway_view *view) {
+@@ -149,6 +151,11 @@ struct sway_container *container_create(struct sway_view *view) {
  					&c->output_handler_destroy);
  			c->output_handler->point_accepts_input = handle_point_accepts_input;
  		}
@@ -1578,7 +1578,7 @@ diff --git a/sway/tree/container.c b/sway/tree/container.c
  	}
  
  	if (!failed && !scene_descriptor_assign(&c->scene_tree->node,
-@@ -156,6 +163,7 @@ struct sway_container *container_create(struct sway_view *view) {
+@@ -157,6 +164,7 @@ struct sway_container *container_create(struct sway_view *view) {
  	}
  
  	if (failed) {
@@ -1586,7 +1586,7 @@ diff --git a/sway/tree/container.c b/sway/tree/container.c
  		wlr_scene_node_destroy(&c->scene_tree->node);
  		free(c);
  		return NULL;
-@@ -169,6 +177,7 @@ struct sway_container *container_create(struct sway_view *view) {
+@@ -170,6 +178,7 @@ struct sway_container *container_create(struct sway_view *view) {
  	c->pending.layout = L_NONE;
  	c->view = view;
  	c->alpha = 1.0f;
@@ -1594,7 +1594,7 @@ diff --git a/sway/tree/container.c b/sway/tree/container.c
  	c->marks = create_list();
  
  	wl_signal_init(&c->events.destroy);
-@@ -210,6 +219,10 @@ static bool container_is_current_parent_focused(struct sway_container *con) {
+@@ -211,6 +220,10 @@ static bool container_is_current_parent_focused(struct sway_container *con) {
  	return false;
  }
  
@@ -1605,7 +1605,7 @@ diff --git a/sway/tree/container.c b/sway/tree/container.c
  static struct border_colors *container_get_current_colors(
  		struct sway_container *con) {
  	struct border_colors *colors;
-@@ -307,6 +320,8 @@ void container_update(struct sway_container *con) {
+@@ -308,6 +321,8 @@ void container_update(struct sway_container *con) {
  		sway_text_node_set_color(con->title_bar.marks_text, colors->text);
  		sway_text_node_set_background(con->title_bar.marks_text, colors->background);
  	}
@@ -1614,7 +1614,7 @@ diff --git a/sway/tree/container.c b/sway/tree/container.c
  }
  
  void container_update_itself_and_parents(struct sway_container *con) {
-@@ -517,6 +532,12 @@ void container_destroy(struct sway_container *con) {
+@@ -519,6 +534,12 @@ void container_destroy(struct sway_container *con) {
  
  	list_free_items_and_destroy(con->marks);
  
@@ -1630,7 +1630,7 @@ diff --git a/sway/tree/container.c b/sway/tree/container.c
 diff --git a/sway/tree/view.c b/sway/tree/view.c
 --- a/sway/tree/view.c
 +++ b/sway/tree/view.c
-@@ -1156,6 +1156,7 @@ void view_set_urgent(struct sway_view *view, bool enable) {
+@@ -1356,6 +1356,7 @@ void view_set_urgent(struct sway_view *view, bool enable) {
  			wl_event_source_remove(view->urgent_timer);
  			view->urgent_timer = NULL;
  		}
@@ -1638,7 +1638,7 @@ diff --git a/sway/tree/view.c b/sway/tree/view.c
  	}
  
  	ipc_event_window(view->container, "urgent");
-@@ -1209,6 +1210,11 @@ void view_save_buffer(struct sway_view *view) {
+@@ -1409,6 +1410,11 @@ void view_save_buffer(struct sway_view *view) {
  		return;
  	}
  
@@ -1653,7 +1653,7 @@ diff --git a/sway/tree/view.c b/sway/tree/view.c
 diff --git a/sway/tree/workspace.c b/sway/tree/workspace.c
 --- a/sway/tree/workspace.c
 +++ b/sway/tree/workspace.c
-@@ -73,10 +73,12 @@ struct sway_workspace *workspace_create(struct sway_output *output,
+@@ -198,10 +198,12 @@ struct sway_workspace *workspace_create(struct sway_output *output,
  	node_init(&ws->node, N_WORKSPACE, ws);
  
  	bool failed = false;
@@ -1666,7 +1666,7 @@ diff --git a/sway/tree/workspace.c b/sway/tree/workspace.c
  		wlr_scene_node_destroy(&ws->layers.tiling->node);
  		wlr_scene_node_destroy(&ws->layers.fullscreen->node);
  		free(ws);
-@@ -143,8 +145,10 @@ void workspace_destroy(struct sway_workspace *workspace) {
+@@ -262,8 +264,10 @@ void workspace_destroy(struct sway_workspace *workspace) {
  		return;
  	}
  
