@@ -50,6 +50,7 @@ check:
 	sh debian/tests/bind-none.sh $(BUILDDIR)/sway/sway
 	sh debian/tests/validate-includes.sh $(BUILDDIR)/sway/sway
 	sh debian/tests/click-assist-config.sh $(BUILDDIR)/sway/sway
+	sh debian/tests/exec-quoting-config.sh $(BUILDDIR)/sway/sway
 
 .PHONY: install-stage
 install-stage:
