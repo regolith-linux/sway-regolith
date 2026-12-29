@@ -47,6 +47,8 @@ BuildRequires:  tree
 Requires:       mesa-dri-drivers
 Requires:       swaybg
 Requires:       libtrawldb
+# 0.20.3 fixes outputs that stay dark after being powered off on GPUs without gamma support (wlroots #4123)
+Requires:       wlroots%{?_isa} >= 0.20.3
 Recommends:     polkit
 Recommends:     wmenu
 Suggests:       sway-wallpapers
