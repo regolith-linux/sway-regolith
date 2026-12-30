@@ -1,3 +1,84 @@
+sway-regolith (1.11.2-3) resolute; urgency=medium
+
+  [ Joseph Moon ]
+  * fedora: add generated Makefile with DESTDIR-aware install targets
+  * fedora: add generated RPM spec and COPR build entry point
+  * fedora: build with -Dwerror=false
+  * fix: build against libinput 1.32 (circular scroll method)
+  * fedora: build with werror again (libinput 1.32 handled by patch 25)
+  * fedora: renumber the libinput 1.32 backport to patch 31
+  * fedora: regenerate packaging for the upstream changes merged above
+  * fedora: build with Packit (PR checks, unstable on push, testing on release)
+
+  [ rego-port-bot ]
+  * feat: add output mirroring
+  * fix: keep output mirroring consistent for display configuration tools
+  * feat: make Num Lock and Caps Lock work like i3 in sway
+  * fix: keep sticky floating windows in place when a monitor goes away
+  * fix: place and focus new windows like i3
+  * fix: keep swaybar drawing after a font change with a bar height set
+  * feat: let swaynag be operated from the keyboard with --keyboard-focus
+  * feat: make scratchpad show, move and refit behave like i3
+  * feat: drag tiled windows like i3 (tiling_drag modes, insert, swap_modifier)
+  * feat: add a primary output and primary/nonprimary output names, like i3
+  * fix: route swaybar clicks and wheel steps like i3bar
+  * feat(workspaces): apply workspace assignments by number like i3
+  * feat: add click assist and per-seat mouse keys, like GNOME
+  * feat: add an i3-style preview for mouse resizes of tiled windows
+  * fix: take the keyboard from unmanaged X11 windows when the session locks
+  * fix: let the workspace command leave global fullscreen, like i3
+  * fix: escape app_id and class in tabbed and stacked titles
+  * feat: size floating X11 windows from their size hints, like i3
+  * fix: keep floating windows on an output that changes mode or scale
+  * fix: let a command that can't be carried out fail without ending the list, like i3
+  * fix: keep window popups below overlay layer surfaces
+  * feat: find the sway serving WAYLAND_DISPLAY or DISPLAY without SWAYSOCK
+  * fix: keep the user's size for resized scratchpad windows
+  * fix: keep next, prev and back_and_forth in assign working as before
+  * fix(debian): apply the scratchpad patch after patch 42
+  * feat(resize): share tiled resize space with all siblings like i3
+  * feat: honour X11 window move, resize, close and sticky requests like i3
+  * fix: make mouse bindings and clicks between windows behave like i3
+  * fix(debian): refresh 44-scratchpad-like-i3 for 47-xwayland-window-requests and 38-resize-share-like-i3
+  * fix(debian): refresh 46-tiling-resize-preview for 35-mouse-binding-scope-and-workspace-clicks
+  * feat: show where the pointer is when Ctrl is tapped, like GNOME's Locate Pointer
+  * feat: add font_scale, which multiplies the title and bar font sizes
+  * feat: split one output into several outputs, like i3 with RandR monitors
+  * fix: give the parts of a split output a workspace again
+  * fedora: apply debian/patches/series at build time
+  * fedora: build packaging/v1.11-regolith only for Fedora 44
+
+  [ Carlos Fernandez ]
+  * fedora: regenerate packaging from debian/ at upstream packaging/v1.11-regolith 58061e17
+  * fedora: regenerate packaging from debian/ at upstream packaging/v1.11-regolith 5411b5df
+  * fedora: regenerate packaging from debian/ at upstream packaging/v1.11-regolith ba22efe1
+  * fedora: don't recommend foot
+  * fedora: regenerate packaging with the updated generator
+  * fedora: regenerate packaging from debian/ at upstream packaging/v1.11-regolith d552e933
+  * fix(debian): refresh patch 42 on top of patch 48
+  * fix(debian): refresh 46-tiling-resize-preview for 38-resize-share-like-i3
+  * fix(debian): refresh 41-new-window-placement-like-i3 for 43-ipc-socket-discovery
+  * fix(debian): refresh 47-xwayland-window-requests for 43-ipc-socket-discovery
+  * fix(debian): refresh 47-xwayland-window-requests for 31-sticky-floating-output-removal
+  * fix(debian): refresh 41-new-window-placement-like-i3 for 47-xwayland-window-requests
+  * fix: build against libinput 1.33 (tap button map lrn)
+  * test(trawl-restart): set the new value with --merge, now that trawld restores after a restart
+
+  [ Ken Gilmer ]
+  * Refresh 37-workspace-assignments-by-number on top of 34-primary-output
+  * 37-workspace-assignments-by-number: define find_output itself
+
+  [ joemoongit ]
+  * fedora: regenerate packaging for the upstream patches merged above (43, 38)
+
+  [ Carlos Fernandez Sanz ]
+  * fix: answer popups opened before their window maps or while it is hidden (#101)
+  * feat: add AccessX keyboard toggles and idle timeout (#123)
+  * feat: honour X11 keyboard grabs from Xwayland, like i3 (#97)
+  * fix: read exec and exec_always quoting like i3 (#62)
+
+ -- Regolith Linux <regolith.linux@gmail.com>  Wed, 30 Dec 2026 08:39:55 -0800
+
 sway-regolith (1.11.2-2) resolute; urgency=medium
 
   [ rego-port-bot ]
