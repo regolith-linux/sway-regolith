@@ -1,0 +1,67 @@
+Description: Keep floating windows on an output that changes mode or scale
+ Floating windows were only repositioned when their workspace's origin
+ moved. When an output changes mode or scale without moving, its
+ workspaces shrink in place and the floating windows keep their old
+ coordinates, which can be outside every output. A later output change
+ carries that position along: with the laptop panel to the right of a
+ 5120x1440 monitor, the panel switching to scale 2 and then the lid
+ being closed leaves a floating window from the panel at x=8546, out of
+ reach. Starting a single-instance app such as the settings dialog again
+ then only focuses the off-screen window.
+ .
+ Floating windows now also keep their relative position when the
+ workspace is resized, as i3 does in output_change_mode(). The previous
+ area is taken without gaps, as the new one is, which also stops
+ floating windows from drifting a few pixels each time a top bar is
+ shown and hidden with gaps.
+ .
+ Sway 1.12 still has the same code: arrange_workspace() and
+ floating_fix_coordinates() are unchanged from 1.11 to 1.12 and on sway
+ master (c3203452), so this is the 1.11 patch carried to the 1.12
+ package for Ubuntu 26.10 and Fedora 45. It applies without offsets.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Forwarded: no
+Applied-Upstream: no
+Last-Update: 2026-12-07
+---
+--- a/sway/tree/arrange.c
++++ b/sway/tree/arrange.c
+@@ -275,24 +275,28 @@ void arrange_workspace(struct sway_workspace *workspace) {
+ 			area->width, area->height, area->x, area->y);
+ 
+ 	bool first_arrange = workspace->width == 0 && workspace->height == 0;
+-	struct wlr_box prev_box;
+-	workspace_get_box(workspace, &prev_box);
++	// The area the workspace had before, without gaps
++	struct wlr_box prev_box = {
++		.x = workspace->x - workspace->current_gaps.left,
++		.y = workspace->y - workspace->current_gaps.top,
++		.width = workspace->width + workspace->current_gaps.left +
++			workspace->current_gaps.right,
++		.height = workspace->height + workspace->current_gaps.top +
++			workspace->current_gaps.bottom,
++	};
+ 
+-	double prev_x = workspace->x - workspace->current_gaps.left;
+-	double prev_y = workspace->y - workspace->current_gaps.top;
+ 	workspace->width = area->width;
+ 	workspace->height = area->height;
+ 	workspace->x = output->lx + area->x;
+ 	workspace->y = output->ly + area->y;
+ 
+-	// Adjust any floating containers
+-	double diff_x = workspace->x - prev_x;
+-	double diff_y = workspace->y - prev_y;
+-	if (!first_arrange && (diff_x != 0 || diff_y != 0)) {
++	// Adjust any floating containers if the workspace moved or was resized,
++	// e.g. because the output changed position, mode or scale
++	struct wlr_box workspace_box;
++	workspace_get_box(workspace, &workspace_box);
++	if (!first_arrange && !wlr_box_equal(&prev_box, &workspace_box)) {
+ 		for (int i = 0; i < workspace->floating->length; ++i) {
+ 			struct sway_container *floater = workspace->floating->items[i];
+-			struct wlr_box workspace_box;
+-			workspace_get_box(workspace, &workspace_box);
+ 			floating_fix_coordinates(floater, &prev_box, &workspace_box);
+ 			// Set transformation for scratchpad windows.
+ 			if (floater->scratchpad) {

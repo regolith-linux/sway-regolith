@@ -1,0 +1,19 @@
+#!/bin/sh
+# 55-xdg-popups-before-toplevel-maps: a popup created before its window's
+# first buffer, after the window unmapped, or under such a popup is
+# configured right away and placed once the window maps, also for a client
+# that waits for the popup before it maps the window (GTK 4); a popup opened
+# while the window is hidden in the scratchpad gets popup_done
+# (swaywm/sway#9416).
+set -eu
+. debian/tests/lib-headless.sh
+setup_runtime
+
+if ! python3 debian/tests/xdg-popups-before-map.py "$WORK"; then
+	for log in "$WORK"/s*/sway.log; do
+		echo "== $log"
+		tail -n 20 "$log"
+	done
+	fail "xdg popup checks failed"
+fi
+echo "PASS: xdg-popups-before-map"

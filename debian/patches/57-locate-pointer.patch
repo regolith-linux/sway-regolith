@@ -1,0 +1,837 @@
+Description: Locate Pointer: tap the locate key alone to show where the pointer is
+ GNOME offers Locate Pointer in its accessibility settings, and the
+ Regolith X11 session has the same gesture: press and release Ctrl on its
+ own and rings spread out from the pointer. In the sway session the option
+ did nothing, so a pointer lost on a large or multi-monitor desktop had to
+ be found by shaking the mouse.
+ .
+ Two new seat settings, in the config file and at run time with swaymsg,
+ written like the click assist ones:
+ .
+   locate_pointer enabled|disabled          (disabled)
+   locate_pointer_key <keysym>               (Control_L)
+ .
+ With the setting enabled, pressing and releasing the locate key with
+ nothing in between (no other key, pointer button, scroll or touch) shows
+ two white rings that widen from the cursor hotspot and fade out within
+ 0.8 s, about 90 px across at most. Using the key as a modifier (Ctrl+c,
+ Ctrl+click, Ctrl+scroll) shows nothing, key repeat and hold time make no
+ difference, and pointer motion in between is harmless. The key is matched
+ as a keysym in the keyboard's active layout. Keys from virtual keyboards
+ attached to the seat count like any other.
+ .
+ The rings are drawn in the seat's scene layer, above every window and
+ layer surface including the overlay layer. They take no input, each
+ output clips its share (a pointer on an output border rings on both
+ sides), and they are drawn at the scale of the outputs they cover.
+ Locate pointer only watches input: key bindings (bindsym --release
+ Control_L included) and clients get exactly the events they would get
+ without it. A tap wakes a cursor that hide_cursor blanked, as pointer
+ motion does. While the session is locked (ext-session-lock) taps do
+ nothing, a tap that a lock interrupts is void, and rings that are showing
+ end when the lock begins. Disabling the setting, a config reload, output
+ removal and seat destruction end the rings cleanly.
+ .
+ get_seats reports locate_pointer (enabled or disabled) and
+ locate_pointer_key (the keysym name) for every seat.
+ .
+ Carried to sway 1.12 (Ubuntu 26.10, Fedora 45) unchanged; only the
+ context is refreshed.
+Author: rego-port-bot <339843353+rego-port-bot@users.noreply.github.com>
+Forwarded: not-needed
+Last-Update: 2026-12-19
+---
+--- a/include/sway/commands.h
++++ b/include/sway/commands.h
+@@ -340,6 +340,8 @@ sway_cmd seat_cmd_hover_click_type;
+ sway_cmd seat_cmd_idle_inhibit;
+ sway_cmd seat_cmd_idle_wake;
+ sway_cmd seat_cmd_keyboard_grouping;
++sway_cmd seat_cmd_locate_pointer;
++sway_cmd seat_cmd_locate_pointer_key;
+ sway_cmd seat_cmd_mouse_keys;
+ sway_cmd seat_cmd_mouse_keys_accel_time;
+ sway_cmd seat_cmd_mouse_keys_init_delay;
+--- a/include/sway/config.h
++++ b/include/sway/config.h
+@@ -285,6 +285,10 @@ struct seat_config {
+ 	int mouse_keys_init_delay;
+ 	int mouse_keys_accel_time;
+ 	int mouse_keys_max_speed;
++
++	// Locate pointer
++	int locate_pointer; // 0 disabled, 1 enabled, -1 not set
++	xkb_keysym_t locate_pointer_key; // XKB_KEY_NoSymbol when not set
+ };
+ 
+ enum scale_filter_mode {
+--- /dev/null
++++ b/include/sway/input/locate_pointer.h
+@@ -0,0 +1,80 @@
++#ifndef _SWAY_INPUT_LOCATE_POINTER_H
++#define _SWAY_INPUT_LOCATE_POINTER_H
++#include <stdbool.h>
++#include <stdint.h>
++#include <time.h>
++#include <wayland-server-core.h>
++#include <wayland-server-protocol.h>
++#include <xkbcommon/xkbcommon.h>
++
++/**
++ * Locate pointer: pressing and releasing the locate key on its own (no other
++ * key, button, scroll or touch in between) shows rings spreading out from the
++ * cursor, like GNOME's Locate Pointer accessibility option. The feature only
++ * observes input; it never consumes or alters an event.
++ */
++
++#define LOCATE_POINTER_DEFAULT_KEY XKB_KEY_Control_L
++
++struct sway_seat;
++struct sway_keyboard;
++struct wlr_scene_buffer;
++
++struct locate_pointer_settings {
++	bool enabled;
++	xkb_keysym_t key;
++};
++
++struct sway_locate_pointer {
++	struct sway_seat *seat;
++
++	// The locate key currently held down (keycode + 1, 0 when none), and
++	// whether its press still makes a tap when it is released.
++	uint32_t held_key;
++	bool armed;
++
++	// The ripple; NULL while none is shown.
++	struct wlr_scene_buffer *ripple;
++	struct wl_event_source *timer;
++	double x, y; // centre, layout coordinates
++	int box_x, box_y; // top-left of the ripple buffer, layout coordinates
++	struct timespec start;
++};
++
++void locate_pointer_init(struct sway_locate_pointer *locate,
++	struct sway_seat *seat);
++
++void locate_pointer_finish(struct sway_locate_pointer *locate);
++
++/**
++ * The seat's effective settings: its own seat config, else `seat *`, else
++ * the defaults.
++ */
++void locate_pointer_get_settings(struct sway_seat *seat,
++	struct locate_pointer_settings *settings);
++
++/**
++ * Re-check the settings after a seat config change: a disabled seat drops a
++ * pending tap and ends any ripple.
++ */
++void locate_pointer_apply_config(struct sway_locate_pointer *locate);
++
++/**
++ * Observe a key event delivered to the seat by an ungrouped keyboard or a
++ * keyboard group.
++ */
++void locate_pointer_handle_key(struct sway_locate_pointer *locate,
++	struct sway_keyboard *keyboard, uint32_t keycode,
++	enum wl_keyboard_key_state state);
++
++/**
++ * A pointer button, scroll, touch or tablet tool event voids a pending tap.
++ */
++void locate_pointer_void_tap(struct sway_locate_pointer *locate);
++
++/**
++ * A session lock voids every pending tap and ends every ripple.
++ */
++void locate_pointer_handle_session_lock(void);
++
++#endif
+--- a/include/sway/input/seat.h
++++ b/include/sway/input/seat.h
+@@ -9,6 +9,7 @@
+ #include <wlr/util/edges.h>
+ #include "sway/config.h"
+ #include "sway/input/input-manager.h"
++#include "sway/input/locate_pointer.h"
+ #include "sway/input/mouse_keys.h"
+ #include "sway/input/pointer_a11y.h"
+ #include "sway/input/tablet.h"
+@@ -118,6 +119,7 @@ struct sway_seat {
+ 
+ 	struct sway_pointer_a11y pointer_a11y;
+ 	struct sway_mouse_keys mouse_keys;
++	struct sway_locate_pointer locate_pointer;
+ 
+ 	list_t *deferred_bindings; // struct sway_binding
+ 
+--- a/sway/commands/seat.c
++++ b/sway/commands/seat.c
+@@ -27,6 +27,8 @@ static const struct cmd_handler seat_han
+ 	{ "idle_inhibit", seat_cmd_idle_inhibit },
+ 	{ "idle_wake", seat_cmd_idle_wake },
+ 	{ "keyboard_grouping", seat_cmd_keyboard_grouping },
++	{ "locate_pointer", seat_cmd_locate_pointer },
++	{ "locate_pointer_key", seat_cmd_locate_pointer_key },
+ 	{ "mouse_keys", seat_cmd_mouse_keys },
+ 	{ "mouse_keys_accel_time", seat_cmd_mouse_keys_accel_time },
+ 	{ "mouse_keys_init_delay", seat_cmd_mouse_keys_init_delay },
+--- /dev/null
++++ b/sway/commands/seat/locate_pointer.c
+@@ -0,0 +1,52 @@
++#include <string.h>
++#include <xkbcommon/xkbcommon.h>
++#include "sway/commands.h"
++#include "sway/config.h"
++
++static struct cmd_results *check_args(const char *name, int argc) {
++	struct cmd_results *error = NULL;
++	if ((error = checkarg(argc, name, EXPECTED_EQUAL_TO, 1))) {
++		return error;
++	}
++	if (!config->handler_context.seat_config) {
++		return cmd_results_new(CMD_FAILURE, "No seat defined");
++	}
++	return NULL;
++}
++
++struct cmd_results *seat_cmd_locate_pointer(int argc, char **argv) {
++	struct cmd_results *error = check_args("locate_pointer", argc);
++	if (error) {
++		return error;
++	}
++	int state;
++	if (strcmp(argv[0], "enabled") == 0) {
++		state = 1;
++	} else if (strcmp(argv[0], "disabled") == 0) {
++		state = 0;
++	} else {
++		return cmd_results_new(CMD_INVALID,
++			"Expected 'locate_pointer enabled|disabled'");
++	}
++	config->handler_context.seat_config->locate_pointer = state;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *seat_cmd_locate_pointer_key(int argc, char **argv) {
++	struct cmd_results *error = check_args("locate_pointer_key", argc);
++	if (error) {
++		return error;
++	}
++	// An exact keysym name wins; otherwise accept it in any case, as bindsym
++	// does.
++	xkb_keysym_t keysym = xkb_keysym_from_name(argv[0], XKB_KEYSYM_NO_FLAGS);
++	if (keysym == XKB_KEY_NoSymbol) {
++		keysym = xkb_keysym_from_name(argv[0], XKB_KEYSYM_CASE_INSENSITIVE);
++	}
++	if (keysym == XKB_KEY_NoSymbol) {
++		return cmd_results_new(CMD_INVALID,
++			"Unknown keysym '%s' for locate_pointer_key", argv[0]);
++	}
++	config->handler_context.seat_config->locate_pointer_key = keysym;
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
+--- a/sway/config/seat.c
++++ b/sway/config/seat.c
+@@ -52,6 +52,9 @@ struct seat_config *new_seat_config(cons
+ 	seat->mouse_keys_accel_time = -1;
+ 	seat->mouse_keys_max_speed = -1;
+ 
++	seat->locate_pointer = -1;
++	seat->locate_pointer_key = XKB_KEY_NoSymbol;
++
+ 	return seat;
+ }
+ 
+@@ -247,6 +250,14 @@ void merge_seat_config(struct seat_confi
+ 	if (source->mouse_keys_max_speed != -1) {
+ 		dest->mouse_keys_max_speed = source->mouse_keys_max_speed;
+ 	}
++
++	if (source->locate_pointer != -1) {
++		dest->locate_pointer = source->locate_pointer;
++	}
++
++	if (source->locate_pointer_key != XKB_KEY_NoSymbol) {
++		dest->locate_pointer_key = source->locate_pointer_key;
++	}
+ }
+ 
+ struct seat_config *copy_seat_config(struct seat_config *seat) {
+--- a/sway/input/cursor.c
++++ b/sway/input/cursor.c
+@@ -362,6 +362,7 @@ void dispatch_cursor_button(struct sway_
+ 		time_msec = get_current_time_in_msec();
+ 	}
+ 
++	locate_pointer_void_tap(&cursor->seat->locate_pointer);
+ 	seatop_button(cursor->seat, time_msec, device, button, state);
+ }
+ 
+@@ -388,6 +389,7 @@ static void handle_pointer_button(struct
+ 
+ void dispatch_cursor_axis(struct sway_cursor *cursor,
+ 		struct wlr_pointer_axis_event *event) {
++	locate_pointer_void_tap(&cursor->seat->locate_pointer);
+ 	seatop_pointer_axis(cursor->seat, event);
+ }
+ 
+@@ -407,6 +409,7 @@ static void handle_touch_down(struct wl_
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, touch_down);
+ 	struct wlr_touch_down_event *event = data;
+ 	cursor_handle_activity_from_device(cursor, &event->touch->base);
++	locate_pointer_void_tap(&cursor->seat->locate_pointer);
+ 	cursor_hide(cursor);
+ 
+ 	struct sway_seat *seat = cursor->seat;
+@@ -426,6 +429,7 @@ static void handle_touch_up(struct wl_li
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, touch_up);
+ 	struct wlr_touch_up_event *event = data;
+ 	cursor_handle_activity_from_device(cursor, &event->touch->base);
++	locate_pointer_void_tap(&cursor->seat->locate_pointer);
+ 
+ 	struct sway_seat *seat = cursor->seat;
+ 
+@@ -444,6 +448,7 @@ static void handle_touch_cancel(struct w
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, touch_cancel);
+ 	struct wlr_touch_cancel_event *event = data;
+ 	cursor_handle_activity_from_device(cursor, &event->touch->base);
++	locate_pointer_void_tap(&cursor->seat->locate_pointer);
+ 
+ 	struct sway_seat *seat = cursor->seat;
+ 
+@@ -463,6 +468,7 @@ static void handle_touch_motion(struct w
+ 		wl_container_of(listener, cursor, touch_motion);
+ 	struct wlr_touch_motion_event *event = data;
+ 	cursor_handle_activity_from_device(cursor, &event->touch->base);
++	locate_pointer_void_tap(&cursor->seat->locate_pointer);
+ 
+ 	struct sway_seat *seat = cursor->seat;
+ 
+@@ -650,6 +656,7 @@ static void handle_tool_tip(struct wl_li
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, tool_tip);
+ 	struct wlr_tablet_tool_tip_event *event = data;
+ 	cursor_handle_activity_from_device(cursor, &event->tablet->base);
++	locate_pointer_void_tap(&cursor->seat->locate_pointer);
+ 
+ 	struct sway_tablet_tool *sway_tool = event->tool->data;
+ 	if (!sway_tool) {
+@@ -737,6 +744,7 @@ static void handle_tool_button(struct wl
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, tool_button);
+ 	struct wlr_tablet_tool_button_event *event = data;
+ 	cursor_handle_activity_from_device(cursor, &event->tablet->base);
++	locate_pointer_void_tap(&cursor->seat->locate_pointer);
+ 
+ 	struct sway_tablet_tool *sway_tool = event->tool->data;
+ 	if (!sway_tool) {
+--- a/sway/input/keyboard.c
++++ b/sway/input/keyboard.c
+@@ -570,6 +570,13 @@ void sway_keyboard_handle_key(struct swa
+ 	bool exact_identifier = keyboard->wlr->group != NULL;
+ 	seat_idle_notify_activity(seat, IDLE_SOURCE_KEYBOARD);
+ 
++	// Member keyboards of a group pass their keys on to the group's keyboard,
++	// which locate pointer watches instead.
++	if (keyboard->wlr->group == NULL) {
++		locate_pointer_handle_key(&seat->locate_pointer, keyboard,
++			event->keycode, event->state);
++	}
++
+ #if HAVE_A11Y
+ 	// A key grabbed by a screen reader reaches neither the focused client
+ 	// nor any binding, including device-specific ones.
+--- /dev/null
++++ b/sway/input/locate_pointer.c
+@@ -0,0 +1,365 @@
++#include <cairo.h>
++#include <drm_fourcc.h>
++#include <math.h>
++#include <stdlib.h>
++#include <wlr/interfaces/wlr_buffer.h>
++#include <wlr/types/wlr_buffer.h>
++#include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_keyboard.h>
++#include <wlr/types/wlr_scene.h>
++#include <wlr/util/box.h>
++#include "log.h"
++#include "sway/config.h"
++#include "sway/input/cursor.h"
++#include "sway/input/input-manager.h"
++#include "sway/input/keyboard.h"
++#include "sway/input/locate_pointer.h"
++#include "sway/input/seat.h"
++#include "sway/output.h"
++#include "sway/server.h"
++#include "sway/tree/root.h"
++
++// The ripple: two concentric white rings that widen with a quartic ease-out
++// over the whole show and fade out over its last 300 ms. All lengths are
++// logical pixels; the outer ring's edge stays under 90 px from the hotspot.
++#define RIPPLE_DURATION_MS 800
++#define RIPPLE_FADE_START_MS 500
++#define RIPPLE_FRAME_MS 16
++#define RIPPLE_START_RADIUS 24.0
++#define RIPPLE_END_RADIUS 84.0
++#define RIPPLE_OUTER_WIDTH 6.0
++#define RIPPLE_INNER_FACTOR 0.6
++#define RIPPLE_INNER_WIDTH 4.0
++// Half the side of the square buffer the rings are drawn in; it holds the
++// outer ring at its widest, line width and antialiasing included.
++#define RIPPLE_EXTENT 96
++#define RIPPLE_FULL_TURN (2 * 3.14159265358979323846)
++
++struct ripple_buffer {
++	struct wlr_buffer base;
++	cairo_surface_t *surface;
++};
++
++static void ripple_buffer_destroy(struct wlr_buffer *wlr_buffer) {
++	struct ripple_buffer *buffer = wl_container_of(wlr_buffer, buffer, base);
++	cairo_surface_destroy(buffer->surface);
++	free(buffer);
++}
++
++static bool ripple_buffer_begin_data_ptr_access(struct wlr_buffer *wlr_buffer,
++		uint32_t flags, void **data, uint32_t *format, size_t *stride) {
++	struct ripple_buffer *buffer = wl_container_of(wlr_buffer, buffer, base);
++	*data = cairo_image_surface_get_data(buffer->surface);
++	*stride = cairo_image_surface_get_stride(buffer->surface);
++	*format = DRM_FORMAT_ARGB8888;
++	return true;
++}
++
++static void ripple_buffer_end_data_ptr_access(struct wlr_buffer *wlr_buffer) {
++	// Nothing to do
++}
++
++static const struct wlr_buffer_impl ripple_buffer_impl = {
++	.destroy = ripple_buffer_destroy,
++	.begin_data_ptr_access = ripple_buffer_begin_data_ptr_access,
++	.end_data_ptr_access = ripple_buffer_end_data_ptr_access,
++};
++
++void locate_pointer_get_settings(struct sway_seat *seat,
++		struct locate_pointer_settings *settings) {
++	struct seat_config *sc = seat_get_config(seat);
++	if (!sc) {
++		sc = seat_get_config_by_name("*");
++	}
++	settings->enabled = sc && sc->locate_pointer == 1;
++	settings->key = sc && sc->locate_pointer_key != XKB_KEY_NoSymbol ?
++		sc->locate_pointer_key : LOCATE_POINTER_DEFAULT_KEY;
++}
++
++static int64_t elapsed_msec(const struct timespec *since) {
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return (int64_t)(now.tv_sec - since->tv_sec) * 1000 +
++		(now.tv_nsec - since->tv_nsec) / 1000000;
++}
++
++static bool ripple_accepts_input(struct wlr_scene_buffer *buffer,
++		double *sx, double *sy) {
++	return false;
++}
++
++static void ripple_end(struct sway_locate_pointer *locate) {
++	if (locate->ripple) {
++		wlr_scene_node_destroy(&locate->ripple->node);
++		locate->ripple = NULL;
++	}
++	if (locate->timer) {
++		wl_event_source_timer_update(locate->timer, 0);
++	}
++}
++
++/**
++ * The scale to draw at: the largest one among the outputs the ripple covers,
++ * so that it stays sharp everywhere.
++ */
++static float ripple_scale(struct sway_locate_pointer *locate) {
++	struct wlr_box ripple_box = {
++		.x = locate->box_x,
++		.y = locate->box_y,
++		.width = 2 * RIPPLE_EXTENT + 2,
++		.height = 2 * RIPPLE_EXTENT + 2,
++	};
++	float scale = 1.0f;
++	for (int i = 0; i < root->outputs->length; i++) {
++		struct sway_output *output = root->outputs->items[i];
++		struct wlr_box output_box, intersection;
++		output_get_box(output, &output_box);
++		if (wlr_box_intersection(&intersection, &ripple_box, &output_box) &&
++				output->wlr_output->scale > scale) {
++			scale = output->wlr_output->scale;
++		}
++	}
++	return scale;
++}
++
++static void ripple_render(struct sway_locate_pointer *locate,
++		int64_t elapsed) {
++	int size = 2 * RIPPLE_EXTENT + 2;
++	float scale = ripple_scale(locate);
++	int buffer_size = (int)ceil(size * scale);
++
++	cairo_surface_t *surface = cairo_image_surface_create(
++		CAIRO_FORMAT_ARGB32, buffer_size, buffer_size);
++	if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
++		sway_log(SWAY_ERROR, "locate pointer: cairo_image_surface_create failed");
++		cairo_surface_destroy(surface);
++		return;
++	}
++	struct ripple_buffer *buffer = calloc(1, sizeof(*buffer));
++	if (!buffer) {
++		sway_log(SWAY_ERROR, "locate pointer: buffer allocation failed");
++		cairo_surface_destroy(surface);
++		return;
++	}
++
++	double progress = (double)elapsed / RIPPLE_DURATION_MS;
++	if (progress > 1.0) {
++		progress = 1.0;
++	}
++	double remaining = 1.0 - progress;
++	double grow = 1.0 - remaining * remaining * remaining * remaining;
++	double alpha = 1.0;
++	if (elapsed > RIPPLE_FADE_START_MS) {
++		alpha = 1.0 - (double)(elapsed - RIPPLE_FADE_START_MS) /
++			(RIPPLE_DURATION_MS - RIPPLE_FADE_START_MS);
++		if (alpha < 0.0) {
++			alpha = 0.0;
++		}
++	}
++	double outer = RIPPLE_START_RADIUS +
++		(RIPPLE_END_RADIUS - RIPPLE_START_RADIUS) * grow;
++	double inner = outer * RIPPLE_INNER_FACTOR;
++	double cx = locate->x - locate->box_x;
++	double cy = locate->y - locate->box_y;
++
++	cairo_t *cairo = cairo_create(surface);
++	cairo_scale(cairo, scale, scale);
++	cairo_set_antialias(cairo, CAIRO_ANTIALIAS_BEST);
++	cairo_set_source_rgba(cairo, 1.0, 1.0, 1.0, alpha);
++	cairo_set_line_width(cairo, RIPPLE_OUTER_WIDTH);
++	cairo_new_sub_path(cairo);
++	cairo_arc(cairo, cx, cy, outer, 0, RIPPLE_FULL_TURN);
++	cairo_stroke(cairo);
++	cairo_set_line_width(cairo, RIPPLE_INNER_WIDTH);
++	cairo_new_sub_path(cairo);
++	cairo_arc(cairo, cx, cy, inner, 0, RIPPLE_FULL_TURN);
++	cairo_stroke(cairo);
++	cairo_destroy(cairo);
++	cairo_surface_flush(surface);
++
++	wlr_buffer_init(&buffer->base, &ripple_buffer_impl,
++		buffer_size, buffer_size);
++	buffer->surface = surface;
++	wlr_scene_buffer_set_buffer(locate->ripple, &buffer->base);
++	wlr_scene_buffer_set_dest_size(locate->ripple, size, size);
++	wlr_buffer_drop(&buffer->base);
++}
++
++static int handle_ripple_timer(void *data) {
++	struct sway_locate_pointer *locate = data;
++	if (!locate->ripple) {
++		return 0;
++	}
++
++	struct locate_pointer_settings settings;
++	locate_pointer_get_settings(locate->seat, &settings);
++	int64_t elapsed = elapsed_msec(&locate->start);
++	if (!settings.enabled || server.session_lock.lock ||
++			elapsed >= RIPPLE_DURATION_MS) {
++		ripple_end(locate);
++		return 0;
++	}
++
++	ripple_render(locate, elapsed);
++	wl_event_source_timer_update(locate->timer, RIPPLE_FRAME_MS);
++	return 0;
++}
++
++static void ripple_start(struct sway_locate_pointer *locate) {
++	struct sway_cursor *cursor = locate->seat->cursor;
++	locate->x = cursor->cursor->x;
++	locate->y = cursor->cursor->y;
++	locate->box_x = (int)floor(locate->x) - RIPPLE_EXTENT;
++	locate->box_y = (int)floor(locate->y) - RIPPLE_EXTENT;
++
++	// Like pointer motion, the tap brings back a cursor hide_cursor blanked.
++	cursor_handle_activity_from_idle_source(cursor, IDLE_SOURCE_POINTER);
++
++	if (!locate->ripple) {
++		locate->ripple = wlr_scene_buffer_create(locate->seat->scene_tree, NULL);
++		if (!locate->ripple) {
++			sway_log(SWAY_ERROR, "locate pointer: cannot create the ripple");
++			return;
++		}
++		locate->ripple->point_accepts_input = ripple_accepts_input;
++	}
++	wlr_scene_node_raise_to_top(&locate->ripple->node);
++	wlr_scene_node_set_position(&locate->ripple->node,
++		locate->box_x, locate->box_y);
++
++	clock_gettime(CLOCK_MONOTONIC, &locate->start);
++	ripple_render(locate, 0);
++	wl_event_source_timer_update(locate->timer, RIPPLE_FRAME_MS);
++}
++
++static bool keys_down_besides(struct wlr_keyboard *wlr, uint32_t keycode) {
++	for (size_t i = 0; i < wlr->num_keycodes; i++) {
++		if (wlr->keycodes[i] != keycode) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/**
++ * Whether a key other than keycode is down on any keyboard of the seat.
++ */
++static bool other_key_down(struct sway_seat *seat,
++		struct sway_keyboard *keyboard, uint32_t keycode) {
++	if (keys_down_besides(keyboard->wlr, keycode)) {
++		return true;
++	}
++	struct sway_seat_device *seat_device;
++	wl_list_for_each(seat_device, &seat->devices, link) {
++		if (seat_device->keyboard &&
++				keys_down_besides(seat_device->keyboard->wlr, keycode)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/**
++ * Whether the key yields the keysym under the keyboard's active layout, with
++ * or without the modifiers currently in effect.
++ */
++static bool key_yields(struct sway_keyboard *keyboard, uint32_t keycode,
++		xkb_keysym_t keysym) {
++	struct wlr_keyboard *wlr = keyboard->wlr;
++	if (!wlr->xkb_state || !wlr->keymap) {
++		return false;
++	}
++	xkb_keycode_t xkb_keycode = keycode + 8;
++	const xkb_keysym_t *syms;
++	int n = xkb_state_key_get_syms(wlr->xkb_state, xkb_keycode, &syms);
++	for (int i = 0; i < n; i++) {
++		if (syms[i] == keysym) {
++			return true;
++		}
++	}
++	xkb_layout_index_t layout =
++		xkb_state_key_get_layout(wlr->xkb_state, xkb_keycode);
++	n = xkb_keymap_key_get_syms_by_level(wlr->keymap, xkb_keycode, layout, 0,
++		&syms);
++	for (int i = 0; i < n; i++) {
++		if (syms[i] == keysym) {
++			return true;
++		}
++	}
++	return false;
++}
++
++void locate_pointer_handle_key(struct sway_locate_pointer *locate,
++		struct sway_keyboard *keyboard, uint32_t keycode,
++		enum wl_keyboard_key_state state) {
++	struct locate_pointer_settings settings;
++	locate_pointer_get_settings(locate->seat, &settings);
++
++	if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
++		if (locate->held_key == keycode + 1) {
++			// A repeat of the held locate key neither starts nor voids a tap
++			return;
++		}
++		if (locate->held_key == 0 &&
++				key_yields(keyboard, keycode, settings.key)) {
++			locate->held_key = keycode + 1;
++			locate->armed = settings.enabled && !server.session_lock.lock &&
++				!other_key_down(locate->seat, keyboard, keycode);
++		} else {
++			locate->armed = false;
++		}
++		return;
++	}
++
++	if (locate->held_key != keycode + 1) {
++		locate->armed = false;
++		return;
++	}
++	bool tap = locate->armed;
++	locate->held_key = 0;
++	locate->armed = false;
++	if (tap && settings.enabled && !server.session_lock.lock) {
++		ripple_start(locate);
++	}
++}
++
++void locate_pointer_void_tap(struct sway_locate_pointer *locate) {
++	locate->armed = false;
++}
++
++void locate_pointer_apply_config(struct sway_locate_pointer *locate) {
++	struct locate_pointer_settings settings;
++	locate_pointer_get_settings(locate->seat, &settings);
++	if (!settings.enabled) {
++		locate->armed = false;
++		ripple_end(locate);
++	}
++}
++
++void locate_pointer_handle_session_lock(void) {
++	struct sway_seat *seat;
++	wl_list_for_each(seat, &server.input->seats, link) {
++		seat->locate_pointer.armed = false;
++		ripple_end(&seat->locate_pointer);
++	}
++}
++
++void locate_pointer_init(struct sway_locate_pointer *locate,
++		struct sway_seat *seat) {
++	*locate = (struct sway_locate_pointer){
++		.seat = seat,
++	};
++	locate->timer = wl_event_loop_add_timer(server.wl_event_loop,
++		handle_ripple_timer, locate);
++}
++
++void locate_pointer_finish(struct sway_locate_pointer *locate) {
++	if (locate->ripple) {
++		wlr_scene_node_destroy(&locate->ripple->node);
++		locate->ripple = NULL;
++	}
++	if (locate->timer) {
++		wl_event_source_remove(locate->timer);
++		locate->timer = NULL;
++	}
++}
+--- a/sway/input/seat.c
++++ b/sway/input/seat.c
+@@ -88,6 +88,7 @@ static void handle_seat_destroy(struct w
+ 	sway_input_method_relay_finish(&seat->im_relay);
+ 	mouse_keys_finish(&seat->mouse_keys);
+ 	pointer_a11y_finish(&seat->pointer_a11y);
++	locate_pointer_finish(&seat->locate_pointer);
+ 	sway_cursor_destroy(seat->cursor);
+ 	wl_list_remove(&seat->new_node.link);
+ 	wl_list_remove(&seat->request_start_drag.link);
+@@ -544,6 +545,7 @@ struct sway_seat *seat_create(const char
+ 
+ 	pointer_a11y_init(&seat->pointer_a11y, seat);
+ 	mouse_keys_init(&seat->mouse_keys, seat);
++	locate_pointer_init(&seat->locate_pointer, seat);
+ 
+ 	seat->destroy.notify = handle_seat_destroy;
+ 	wl_signal_add(&seat->wlr_seat->events.destroy, &seat->destroy);
+@@ -1640,6 +1642,7 @@ void seat_apply_config(struct sway_seat 
+ 
+ 	pointer_a11y_apply_config(&seat->pointer_a11y, seat_config);
+ 	seat_apply_mouse_keys(seat, seat_config);
++	locate_pointer_apply_config(&seat->locate_pointer);
+ 
+ 	wl_list_for_each(seat_device, &seat->devices, link) {
+ 		seat_configure_device(seat, seat_device->input_device);
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -1321,6 +1321,17 @@ json_object *ipc_json_describe_seat(stru
+ 	json_object_object_add(object, "mouse_keys_button", json_object_new_string(
+ 		mouse_keys_button_name(mouse_keys->button)));
+ 
++	struct locate_pointer_settings locate;
++	locate_pointer_get_settings(seat, &locate);
++	json_object_object_add(object, "locate_pointer", json_object_new_string(
++		locate.enabled ? "enabled" : "disabled"));
++	char key_name[64];
++	if (xkb_keysym_get_name(locate.key, key_name, sizeof(key_name)) < 0) {
++		key_name[0] = '\0';
++	}
++	json_object_object_add(object, "locate_pointer_key",
++		json_object_new_string(key_name));
++
+ 	return object;
+ }
+ 
+--- a/sway/lock.c
++++ b/sway/lock.c
+@@ -301,6 +301,9 @@ static void handle_session_lock(struct w
+ 	wlr_session_lock_v1_send_locked(lock);
+ 	server.session_lock.lock = sway_lock;
+ 
++	// No locate pointer tap may span the lock, and no ripple outlives it.
++	locate_pointer_handle_session_lock();
++
+ 	// The lock screen covers everything, so check if any active inhibition got
+ 	// deactivated due to lost visibility.
+ 	sway_idle_inhibit_v1_check_active();
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -26,6 +26,7 @@ sway_sources = files(
+ 	'input/input-manager.c',
+ 	'input/cursor.c',
+ 	'input/keyboard.c',
++	'input/locate_pointer.c',
+ 	'input/mouse_keys.c',
+ 	'input/pointer_a11y.c',
+ 	'input/seat.c',
+@@ -103,6 +104,7 @@ sway_sources = files(
+ 	'commands/seat/hide_cursor.c',
+ 	'commands/seat/idle.c',
+ 	'commands/seat/keyboard_grouping.c',
++	'commands/seat/locate_pointer.c',
+ 	'commands/seat/pointer_constraint.c',
+ 	'commands/seat/shortcuts_inhibitor.c',
+ 	'commands/seat/xcursor_theme.c',
+--- a/sway/sway-input.5.scd
++++ b/sway/sway-input.5.scd
+@@ -388,6 +388,21 @@ correct seat.
+ 	group. The default is _smart_. To restore the behavior of older versions
+ 	of sway, use _none_.
+ 
++*seat* <name> locate_pointer enabled|disabled
++	Enables or disables locate pointer (disabled by default): pressing and
++	releasing *locate_pointer_key* on its own shows rings spreading out from
++	the seat's cursor for a moment, to show where the pointer is. Using the
++	key together with another key, a pointer button, scrolling or touch
++	shows nothing, so _Control_L_ keeps working as a modifier. Holding the
++	key down makes no difference. Locate pointer only watches input: key
++	bindings and clients get the same events as without it. While the
++	session is locked it shows nothing.
++
++*seat* <name> locate_pointer_key <keysym>
++	Sets the key for *locate_pointer*, as an XKB keysym name, matched
++	against the keysym the key yields in the keyboard's active layout. The
++	default is _Control_L_.
++
+ *seat* <name> mouse_keys enabled|disabled
+ 	Enables or disables mouse keys (disabled by default): while Num Lock is
+ 	off, the numeric keypad of the seat's keyboards drives the seat's pointer,
+--- a/sway/sway-ipc.7.scd
++++ b/sway/sway-ipc.7.scd
+@@ -1475,6 +1475,12 @@ one seat. Each object has the following 
+ :  string
+ :  The button mouse keys currently clicks: _primary_, _middle_ or
+    _secondary_
++|- locate_pointer
++:  string
++:  Whether locate pointer is _enabled_ or _disabled_
++|- locate_pointer_key
++:  string
++:  The XKB keysym name of the locate pointer key
+ 
+ 
+ *Example Reply:*
+@@ -1591,7 +1597,9 @@ one seat. Each object has the following 
+ 		"mouse_keys_init_delay": 300,
+ 		"mouse_keys_accel_time": 300,
+ 		"mouse_keys_max_speed": 10,
+-		"mouse_keys_button": "primary"
++		"mouse_keys_button": "primary",
++		"locate_pointer": "disabled",
++		"locate_pointer_key": "Control_L"
+ 	}
+ ]
+ ```

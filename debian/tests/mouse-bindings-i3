@@ -1,0 +1,186 @@
+#!/bin/sh
+# 35-mouse-binding-scope-and-workspace-clicks: a mouse binding acts on the
+# clicked window only until the first ';', a --release binding runs only when
+# the button comes up over the window it went down on, and presses or wheel
+# steps over a gap or an empty workspace area leave the focus alone on the
+# focused workspace and focus the last used window on another output. As in
+# i3 4.25.1. Clicks are synthetic (seat seat0 cursor), which take the same
+# path through the compositor as a pointer device.
+# The jq programs refer to their own $a, so single quotes are meant:
+# shellcheck disable=SC2016
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+
+JQ_DEFS='
+def win($a): first(.. | objects | select(.app_id? == $a));
+def title($a): . as $t
+	| first(paths(objects | select(.app_id? == $a))) as $p
+	| ($t | getpath($p)) as $n | ($t | getpath($p[:-2])) as $up
+	| "\($up.rect.x + $n.deco_rect.x + ($n.deco_rect.width / 2 | floor)) \($up.rect.y + $n.deco_rect.y + ($n.deco_rect.height / 2 | floor))";
+def focused: first(.. | objects | select(.focused? == true)) | (.app_id // .name);
+def fullscreen: [.. | objects | select(.type? == "con" and .fullscreen_mode? == 1)
+	| if .app_id then .app_id else "[" + ([.nodes[].app_id] | join(",")) + "]" end] | join(" ");
+def marks($a): win($a).marks | join(",");
+'
+
+# new_session [CONFIG LINES...]: restart headless sway with fresh state and
+# two 1280x800 outputs side by side, gaps and title bars.
+new_session() {
+	if [ -n "${SWAY_PID:-}" ]; then
+		kill "$SWAY_PID" 2>/dev/null || true
+		wait "$SWAY_PID" 2>/dev/null || true
+	fi
+	SESSION=$((${SESSION:-0} + 1))
+	export XDG_RUNTIME_DIR="$WORK/run-$SESSION"
+	mkdir -m 700 "$XDG_RUNTIME_DIR"
+	export WLR_HEADLESS_OUTPUTS=2
+	unset SWAYSOCK WAYLAND_DISPLAY
+	cat > "$WORK/config" <<-EOF
+	xwayland disable
+	font monospace 10
+	default_border normal
+	focus_follows_mouse no
+	mouse_warping none
+	tiling_drag disable
+	gaps inner 20
+	gaps outer 20
+	output HEADLESS-1 mode --custom 1280x800 position 0 0
+	output HEADLESS-2 mode --custom 1280x800 position 1280 0
+	workspace 1 output HEADLESS-1
+	workspace 2 output HEADLESS-2
+	EOF
+	for line in "$@"; do
+		echo "$line" >> "$WORK/config"
+	done
+	start_sway "$WORK/config"
+	for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+		case "$socket" in *.lock) continue ;; esac
+		export WAYLAND_DISPLAY="${socket##*/}"
+	done
+	cmd "workspace 2"
+	cmd "workspace 1"
+}
+
+cmd() {
+	swaymsg "$1" > /dev/null || fail "command failed: $1"
+}
+
+# open NAME: open a foot window whose app_id is NAME and wait for its focus.
+open() {
+	foot --app-id "$1" sleep 600 > /dev/null 2>&1 &
+	i=0
+	until swaymsg -t get_tree -r | jq -e --arg n "$1" \
+			'.. | objects | select(.app_id? == $n and .focused)' > /dev/null; do
+		i=$((i + 1))
+		[ "$i" -le 50 ] || fail "window $1 did not appear"
+		sleep 0.2
+	done
+}
+
+# layout: ws1 = splith[A, splitv[B, C]] with the focus on C, ws2 = [W2] on
+# the second output.
+layout() {
+	cmd "workspace 2"
+	open W2
+	cmd "workspace 1"
+	open A
+	open B
+	cmd "splitv"
+	open C
+	settle
+}
+
+# settle: wait until the tree stops changing (windows took their size).
+settle() {
+	last=
+	same=0
+	i=0
+	while [ "$same" -lt 3 ]; do
+		now=$(swaymsg -t get_tree -r | jq -c '[.. | objects | select(.app_id?) | .rect, .deco_rect]')
+		if [ "$now" = "$last" ]; then same=$((same + 1)); else same=0; fi
+		last=$now
+		i=$((i + 1))
+		[ "$i" -le 100 ] || fail "tree did not settle"
+		sleep 0.1
+	done
+}
+
+tree() {
+	swaymsg -t get_tree -r | jq -r --arg a "${2:-}" "$JQ_DEFS $1"
+}
+
+at() { cmd "seat seat0 cursor set $1 $2"; }
+press() { cmd "seat seat0 cursor press $1"; }
+release() { cmd "seat seat0 cursor release $1"; }
+# click X Y BUTTON
+click() { at "$1" "$2"; press "$3"; release "$3"; }
+
+# expect NAME GOT WANT
+expect() {
+	echo "$1: $2"
+	if [ "$2" != "$3" ]; then
+		echo "  expected $3"
+		FAILED="${FAILED:-}${FAILED:+ }$1"
+	fi
+}
+
+# The i3 "maximise" recipe: right-clicking the focused window's title bar
+# fullscreens its parent and keeps the focus on the window.
+new_session "bindsym button3 focus parent; fullscreen; focus child"
+layout
+# shellcheck disable=SC2046
+click $(tree 'title($a)' C) button3
+settle
+expect chain-fullscreen "$(tree fullscreen)" "[B,C]"
+expect chain-focus "$(tree focused)" C
+
+# Only the first command list acts on the clicked window; ',' joins it, the
+# lists after ';' act on the focus, and the binding's own criteria win.
+new_session "bindsym button2 mark --add m1, mark --add m2; mark --add m3; [app_id=B] mark --add m4"
+layout
+# shellcheck disable=SC2046
+click $(tree 'title($a)' A) button2
+expect chain-marks "A=$(tree 'marks($a)' A) B=$(tree 'marks($a)' B) C=$(tree 'marks($a)' C)" \
+	"A=m1,m2 B=m4 C=m3"
+
+# for_window still applies its whole command list to the new window.
+new_session 'for_window [app_id="fw"] mark --add fw1; mark --add fw2'
+open fw
+expect for-window "$(tree 'marks($a)' fw)" "fw1,fw2"
+
+# Workspace areas: a press in an outer gap of the focused workspace keeps the
+# focus on the window; on the other output, a press or a wheel step focuses
+# the last used window there, also when a --whole-window binding runs first.
+new_session "bindsym --whole-window button2 mark --add ww"
+layout
+click 5 400 button1
+expect gap-focused-workspace "$(tree focused)" C
+click 1285 400 button3
+expect gap-other-output "$(tree focused)" W2
+cmd "[app_id=C] focus"
+at 1285 400
+press button5
+expect wheel-other-output "$(tree focused)" W2
+cmd "[app_id=C] focus"
+click 1285 400 button2
+expect whole-window-other-output "$(tree focused) $(tree 'marks($a)' C)" "W2 ww"
+
+# --release bindings run only when the button comes up over the window it
+# went down on.
+new_session "bindsym --release button3 mark --add rel"
+layout
+# shellcheck disable=SC2046
+at $(tree 'title($a)' A)
+press button3
+# shellcheck disable=SC2046
+at $(tree 'title($a)' B)
+release button3
+expect release-elsewhere "A=$(tree 'marks($a)' A) B=$(tree 'marks($a)' B)" "A= B="
+# shellcheck disable=SC2046
+click $(tree 'title($a)' A) button3
+expect release-same-window "$(tree 'marks($a)' A)" rel
+
+[ -z "${FAILED:-}" ] || fail "$FAILED"
+echo "PASS: mouse-bindings-i3"

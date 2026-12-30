@@ -1,0 +1,194 @@
+#!/bin/sh
+# 34-primary-output: a primary output as in i3. "output <name> primary
+# on|off", the primary field of get_outputs, and the output names "primary"
+# and "nonprimary" in workspace assignments, assign, focus output, move to
+# output and the bar's output list. Three 640x480 outputs side by side.
+set -eu
+. debian/tests/lib-headless.sh
+in_dbus_session "$@"
+setup_runtime
+
+FAILED=0
+
+# check NAME GOT WANT
+check() {
+	if [ "$2" = "$3" ]; then
+		echo "PASS $1: $2"
+	else
+		echo "FAIL $1: $2 (expected $3)"
+		FAILED=$((FAILED + 1))
+	fi
+}
+
+# check_eventually NAME WANT COMMAND...: like check, retrying COMMAND for up
+# to 10 s until it prints WANT.
+check_eventually() {
+	name=$1 want=$2
+	shift 2
+	i=0
+	got=$("$@")
+	while [ "$got" != "$want" ] && [ "$i" -lt 50 ]; do
+		sleep 0.2
+		i=$((i + 1))
+		got=$("$@")
+	done
+	check "$name" "$got" "$want"
+}
+
+# new_session EXTRA: restart headless sway with fresh state, three outputs
+# and EXTRA appended to the configuration.
+new_session() {
+	if [ -n "${SWAY_PID:-}" ]; then
+		kill "$SWAY_PID" 2>/dev/null || true
+		wait "$SWAY_PID" 2>/dev/null || true
+	fi
+	SESSION=$((${SESSION:-0} + 1))
+	export XDG_RUNTIME_DIR="$WORK/run-$SESSION"
+	mkdir -m 700 "$XDG_RUNTIME_DIR"
+	export WLR_HEADLESS_OUTPUTS=3
+	unset SWAYSOCK WAYLAND_DISPLAY
+	# No swaynag: its error bar would shrink a workspace like swaybar does
+	cat > "$WORK/config" <<-EOF
+	swaynag_command -
+	xwayland disable
+	focus_follows_mouse no
+	mouse_warping none
+	output HEADLESS-1 mode --custom 640x480 position 0 0
+	output HEADLESS-2 mode --custom 640x480 position 640 0
+	output HEADLESS-3 mode --custom 640x480 position 1280 0
+	$1
+	EOF
+	start_sway "$WORK/config"
+	for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+		case "$socket" in *.lock) continue ;; esac
+		export WAYLAND_DISPLAY="${socket##*/}"
+	done
+}
+
+# run COMMAND: run a sway command, printing "ok" or its error
+run() {
+	swaymsg -r -- "$1" | jq -r 'map(if .success then "ok" else .error end) | join("; ")' || true
+}
+
+primary() {
+	swaymsg -t get_outputs -r | jq -r '[.[] | select(.primary) | .name] | join(",")'
+}
+
+visible() {
+	swaymsg -t get_workspaces -r |
+		jq -r '[.[] | select(.visible)] | sort_by(.rect.x) | map(.output + "=" + .name) | join(" ")'
+}
+
+focused_output() {
+	swaymsg -t get_workspaces -r | jq -r '.[] | select(.focused) | .output'
+}
+
+workspace_output() {
+	swaymsg -t get_workspaces -r | jq -r --arg n "$1" '.[] | select(.name == $n) | .output'
+}
+
+window_output() {
+	swaymsg -t get_tree -r | jq -r --arg a "$1" '
+		[.nodes[] | select(.type == "output") | .name as $o
+		| .. | objects | select(.app_id? == $a) | $o] | join(",")'
+}
+
+# Outputs whose visible workspace is shrunk by a bar at the top
+bars() {
+	swaymsg -t get_workspaces -r |
+		jq -r '[.[] | select(.visible and .rect.y > 0) | .output] | sort | join(",")'
+}
+
+# open APP_ID: open a foot window and wait for it to appear
+open() {
+	foot --app-id "$1" sh -c 'exec sleep 600' > /dev/null 2>&1 &
+	i=0
+	until [ -n "$(window_output "$1")" ]; do
+		i=$((i + 1))
+		[ "$i" -le 50 ] || { echo "FAIL window $1 did not appear"; FAILED=$((FAILED + 1)); return 0; }
+		sleep 0.2
+	done
+}
+
+new_session "output HEADLESS-2 primary on
+workspace 7 output primary
+workspace 8 output nonprimary
+assign [app_id=\"^assigned\$\"] output primary
+bar {
+	id top
+	position top
+	output primary
+	tray_output none
+	workspace_buttons no
+}"
+
+check "get_outputs primary" "$(primary)" "HEADLESS-2"
+check "initial workspaces" "$(visible)" "HEADLESS-1=8 HEADLESS-2=7 HEADLESS-3=1"
+check_eventually "bar output primary" "HEADLESS-2" bars
+
+run "output HEADLESS-3 primary on" > /dev/null
+check "runtime: output HEADLESS-3 primary on" "$(primary)" "HEADLESS-3"
+check "runtime: workspace 7 stays" "$(workspace_output 7)" "HEADLESS-2"
+check_eventually "runtime: the bar follows" "HEADLESS-3" bars
+run "output HEADLESS-2 primary on" > /dev/null
+check_eventually "runtime: the bar comes back" "HEADLESS-2" bars
+
+run "focus output primary" > /dev/null
+seq=""
+for _ in 1 2 3; do
+	run "focus output nonprimary" > /dev/null
+	seq="$seq $(focused_output)"
+done
+check "focus output nonprimary, three times" "$seq" " HEADLESS-1 HEADLESS-3 HEADLESS-1"
+
+run "focus output HEADLESS-1" > /dev/null
+run "workspace 20" > /dev/null
+seq=""
+for _ in 1 2 3; do
+	run "move workspace to output HEADLESS-3 HEADLESS-2" > /dev/null
+	seq="$seq $(workspace_output 20)"
+done
+check "move workspace to output HEADLESS-3 HEADLESS-2, three times" "$seq" \
+	" HEADLESS-3 HEADLESS-2 HEADLESS-3"
+check "move workspace to output primary" \
+	"$(run "move workspace to output primary"; workspace_output 20)" "ok
+HEADLESS-2"
+
+run "focus output HEADLESS-1" > /dev/null
+run "workspace 21" > /dev/null
+open mover
+seq=""
+for _ in 1 2; do
+	run "[app_id=\"^mover\$\"] focus; move container to output nonprimary" > /dev/null
+	seq="$seq $(window_output mover)"
+done
+check "move container to output nonprimary, twice" "$seq" " HEADLESS-3 HEADLESS-1"
+
+run "focus output HEADLESS-1" > /dev/null
+open assigned
+check "assign output primary" "$(window_output assigned)" "HEADLESS-2"
+
+check "output * primary on" "$(run "output * primary on"; primary)" \
+	"Only one output can be primary
+HEADLESS-2"
+check "output primary scale 2" "$(run "output primary scale 2")" \
+	"Output 'primary' can't be configured, name the output instead"
+
+run "output HEADLESS-2 primary off" > /dev/null
+check "runtime: output HEADLESS-2 primary off" "$(primary)" ""
+check_eventually "runtime: no primary, no bar" "" bars
+
+run "output HEADLESS-2 primary on" > /dev/null
+run "output HEADLESS-2 disable" > /dev/null
+check "disabled primary output" "$(primary)" ""
+run "output HEADLESS-2 enable" > /dev/null
+check "re-enabled primary output" "$(primary)" "HEADLESS-2"
+
+# Without a primary output, nonprimary is the leftmost output
+new_session "workspace 5 output nonprimary
+workspace 6 output primary"
+check "no primary: workspace 5 output nonprimary" "$(workspace_output 5)" "HEADLESS-1"
+check "no primary: workspace 6 output primary" "$(workspace_output 6)" ""
+
+[ "$FAILED" -eq 0 ] || fail "$FAILED checks failed"
+echo "PASS: primary-output"
