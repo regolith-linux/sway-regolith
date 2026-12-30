@@ -1,3 +1,43 @@
+sway-regolith (1.12-2) stonking; urgency=medium
+
+  [ rego-port-bot ]
+  * fix: carry the i3-parity patches of 1.11 to sway-regolith 1.12
+  * ci: add the standard workflows for the sway 1.12 packaging branch
+  * feat: make Num Lock and Caps Lock work like i3 in sway 1.12
+  * fix: keep swaybar drawing after a font change with a bar height set (1.12)
+  * feat: drag tiled windows like i3 in sway 1.12 (tiling_drag modes, insert, swap_modifier)
+  * feat: add output mirroring to sway 1.12
+  * fix: keep output mirroring consistent for display configuration tools (1.12)
+  * feat(v1.12): carry the swaynag keyboard control patch to sway 1.12
+  * fix(v1.12): carry the floating-follow-output-resize patch to sway 1.12
+  * test(v1.12): set the new trawl-restart value with --merge, like #117
+  * fix(v1.12): apply the whole Debian series in the Fedora build
+  * fix(v1.12): build against libinput 1.33 (tap button map lrn)
+  * feat(v1.12): carry Locate Pointer to sway 1.12
+  * fix(v1.12): carry i3 new window placement to sway 1.12
+  * fix(v1.12): keep window popups below overlay layer surfaces on sway 1.12
+  * feat(v1.12): carry the i3 tiling resize preview to sway 1.12
+  * fix(v1.12): take the keyboard from unmanaged X11 windows on lock (sway 1.12)
+  * fix(v1.12): let the workspace command leave global fullscreen (sway 1.12)
+  * feat(v1.12): carry i3 scratchpad behaviour to sway 1.12
+  * fedora: build with Packit on package-sway-v1.12 (Fedora 45 and rawhide)
+  * fix(v1.12): escape app_id and class in tabbed and stacked titles (sway 1.12)
+  * fix(v1.12): answer popups opened before their window maps (sway 1.12)
+  * feat(v1.12): carry the AccessX keyboard toggles to sway 1.12
+  * feat(v1.12): honour X11 keyboard grabs from Xwayland on sway 1.12
+  * feat(v1.12): carry font_scale to sway 1.12
+  * feat(v1.12): carry output splitting to sway 1.12
+  * fedora: require wlroots 0.20.3 so outputs power back on after blanking
+
+  [ Carlos Fernandez ]
+  * fedora: carry the libinput 1.32 circular scroll backport as patch 31
+  * fedora: add the generated Fedora packaging for the sway 1.12 line
+
+  [ Carlos Fernandez Sanz ]
+  * feat(v1.12): carry the remaining 1.11 i3-parity patches to sway 1.12 (#120)
+
+ -- Regolith Linux <regolith.linux@gmail.com>  Wed, 30 Dec 2026 08:39:49 -0800
+
 sway-regolith (1.12-1) stonking; urgency=medium
 
   [ Soumya Ranjan Patnaik ]
